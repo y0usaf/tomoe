@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +25,12 @@ struct wl_shm_pool {
     struct wl_shm_view *view;
 };
 
+#define SHM_VIEW_TRIM_BYTES ((size_t)1 << 20)
+
 struct wl_shm_view {
     char *data;
     size_t size;
+    size_t dirty_lo, dirty_hi;
     int refs;
 };
 
@@ -293,8 +297,32 @@ void wl_shm_prepare_threads(void) {
     install_sigbus();
 }
 
+void wl_shm_view_trim(struct wl_shm_view *view, size_t start, size_t end) {
+    if (!view || view->size < SHM_VIEW_TRIM_BYTES || end <= start) return;
+    if (end > view->size) end = view->size;
+    if (start < view->dirty_lo) view->dirty_lo = start;
+    if (end > view->dirty_hi) view->dirty_hi = end;
+}
+
 void wl_shm_view_unref(struct wl_shm_view *view) {
-    if (!view || --view->refs > 0) return;
+    if (!view) return;
+    if (--view->refs > 0) {
+        if (view->refs == 1 && view->dirty_hi > view->dirty_lo) {
+            long page = sysconf(_SC_PAGESIZE);
+            if (page > 0) {
+                uintptr_t base = (uintptr_t)view->data;
+                uintptr_t lo = (base + view->dirty_lo) & ~((uintptr_t)page - 1);
+                uintptr_t hi = (base + view->dirty_hi + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+                uintptr_t limit = base + view->size;
+                if (lo < base) lo = base;
+                if (hi > limit) hi = limit;
+                if (hi > lo) madvise((void *)lo, hi - lo, MADV_DONTNEED);
+            }
+            view->dirty_lo = SIZE_MAX;
+            view->dirty_hi = 0;
+        }
+        return;
+    }
     munmap(view->data, view->size);
     free(view);
 }
@@ -321,6 +349,8 @@ struct wl_shm_view *wl_shm_buffer_view(struct wl_shm_buffer *buffer, size_t *off
             free(view);
             return NULL;
         }
+        view->dirty_lo = SIZE_MAX;
+        view->dirty_hi = 0;
         view->refs = 1;
         wl_shm_view_unref(pool->view);
         pool->view = view;

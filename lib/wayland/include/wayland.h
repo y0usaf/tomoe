@@ -266,6 +266,7 @@ struct wl_shm_view;
 void wl_shm_prepare_threads(void);
 struct wl_shm_view *wl_shm_buffer_view(struct wl_shm_buffer *buffer, size_t *offset);
 void wl_shm_view_unref(struct wl_shm_view *view);
+void wl_shm_view_trim(struct wl_shm_view *view, size_t start, size_t end);
 bool wl_shm_view_copy(const struct wl_shm_view *view, size_t offset, size_t stride, size_t row,
     int rows, void *dst);
 void wl_shm_buffer_post_access_error(struct wl_shm_buffer *buffer);

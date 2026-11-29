@@ -23,7 +23,7 @@ struct shm_buffer {
     struct wl_listener resource_destroy, release;
 };
 
-#define SHM_TRIM_BYTES ((size_t)4 << 20)
+#define SHM_TRIM_BYTES ((size_t)1 << 20)
 
 static void shm_release_pages(void *data, size_t bytes) {
     if (!data || !bytes) return;

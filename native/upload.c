@@ -102,6 +102,20 @@ struct upload *upload_create(void) {
     return u;
 }
 
+static void trim_job_view(const struct upload_job *job) {
+    if (!job->view || job->count <= 0) return;
+    size_t lo = SIZE_MAX, hi = 0;
+    for (int i = 0; i < job->count; i++) {
+        const struct rect *r = &job->rects[i];
+        if (r->y2 <= r->y1 || r->x2 <= r->x1) continue;
+        size_t start = job->offset + (size_t)r->y1 * job->stride + (size_t)r->x1 * 4;
+        size_t end = job->offset + (size_t)(r->y2 - 1) * job->stride + (size_t)r->x2 * 4;
+        if (start < lo) lo = start;
+        if (end > hi) hi = end;
+    }
+    if (hi > lo) wl_shm_view_trim(job->view, lo, hi);
+}
+
 static void release_jobs(struct upload *u) {
     uint32_t head = atomic_load(&u->head);
     for (uint32_t i = u->tail; i != head; i++) {
@@ -124,6 +138,7 @@ static void release_jobs(struct upload *u) {
         struct upload_job *job = slot(u, u->tail);
         int state = atomic_load_explicit(&job->state, memory_order_acquire);
         if (!job->latched || !job->released || (state != UPLOAD_DONE && state != UPLOAD_MAIN)) break;
+        trim_job_view(job);
         wl_shm_view_unref(job->view);
         job->view = NULL;
         u->tail++;
