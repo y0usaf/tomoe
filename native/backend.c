@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "ui.h"
+#include "fttext.h"
 
 #include <fcntl.h>
 #include <malloc.h>
@@ -76,12 +77,17 @@ static int idle_trim_fire(void *data) {
     struct tomoe *s = data;
     if (s->idle_activity != s->idle_trim_seen) {
         s->idle_trim_seen = s->idle_activity;
+        if (s->renderer) render_active_trim(s->renderer);
+        fte_trim();
+        struct mallinfo2 heap = mallinfo2();
+        if (heap.fordblks > (2u << 20)) malloc_trim(0);
         s->idle_trim_armed = wl_event_source_timer_update(s->idle_trim, IDLE_TRIM_MS) == 0;
         return 0;
     }
     s->idle_trim_armed = false;
     bool settled = !s->renderer || render_idle_trim(s->renderer);
     ui_trim(s);
+    fte_trim();
     malloc_trim(0);
     if (!settled && s->idle_trim)
         s->idle_trim_armed = wl_event_source_timer_update(s->idle_trim, IDLE_TRIM_MS) == 0;

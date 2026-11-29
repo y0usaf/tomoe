@@ -291,7 +291,7 @@ void upload_latch_end(struct upload *u, bool frame) {
     u->frame_bytes = 0;
     if (++u->window_latches == UPLOAD_WINDOW) {
         u->window_peak = u->window_max;
-        u->calm = u->window_max <= u->size / 8;
+        u->calm = u->window_max <= u->size / 4;
         u->window_max = 0;
         u->window_latches = 0;
     }

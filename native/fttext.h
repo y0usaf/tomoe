@@ -55,4 +55,6 @@ bool fte_text_draw(const char *font, const char *text, double size, uint32_t *pi
 
 bool fte_text_extents(const char *font, const char *text, double size, struct fte_rect *ink);
 
+void fte_trim(void);
+
 #endif

@@ -3890,6 +3890,40 @@ void gfx_upload_trim(struct render *r) {
     }
 }
 
+void gfx_active_trim(struct render *r) {
+    struct vk *v = V(r);
+    retire(v, false);
+    graves_sweep(v, false);
+    level_pool_drain(v);
+    if (v->staging.chunk && !v->staging.fences && !v->staging.unfenced &&
+            (!r->upload || (upload_idle(r->upload) && !upload_pending(r->upload)))) {
+        staging_free(v);
+        if (r->upload) {
+            r->upload->resume = UPLOAD_MIN_STAGING;
+            r->upload->stats.trims++;
+        }
+    }
+    struct chunk *kept = NULL;
+    while (v->spare) {
+        struct chunk *c = v->spare;
+        v->spare = c->next;
+        if (!kept && c->size <= CHUNK_MIN) {
+            c->next = NULL;
+            kept = c;
+        } else {
+            chunk_free(v, c);
+        }
+    }
+    v->spare = kept;
+    if (v->scene.count == 0 && v->scene.cap > SCENE_RESERVE) {
+        struct scene_item *shrunk = realloc(v->scene.items, SCENE_RESERVE * sizeof(*shrunk));
+        if (shrunk) {
+            v->scene.items = shrunk;
+            v->scene.cap = SCENE_RESERVE;
+        }
+    }
+}
+
 bool gfx_idle_trim(struct render *r) {
     struct vk *v = V(r);
     retire(v, false);

@@ -199,12 +199,51 @@ struct fte_scaled {
     int metric_count, metric_capacity;
     struct fte_glyph *glyphs;
     int glyph_count, glyph_capacity;
+    size_t glyph_bytes;
+    uint64_t last_used;
+};
+
+enum {
+    FTE_GLYPH_CACHE_MAX = 4 << 20,
+    FTE_GLYPH_TRIM_TARGET = 2 << 20,
 };
 
 static FT_Library fte_library;
 static bool fte_library_ready;
 static struct fte_face *fte_faces;
 static struct fte_scaled *fte_scaleds;
+static size_t fte_total_glyph_bytes;
+static uint64_t fte_use_clock;
+
+static void fte_scaled_clear_glyphs(struct fte_scaled *scaled)
+{
+    if (!scaled || !scaled->glyphs) return;
+    for (int i = 0; i < scaled->glyph_capacity; i++) {
+        if (scaled->glyphs[i].used) free(scaled->glyphs[i].data);
+    }
+    free(scaled->glyphs);
+    scaled->glyphs = NULL;
+    scaled->glyph_count = 0;
+    scaled->glyph_capacity = 0;
+    if (fte_total_glyph_bytes >= scaled->glyph_bytes)
+        fte_total_glyph_bytes -= scaled->glyph_bytes;
+    else
+        fte_total_glyph_bytes = 0;
+    scaled->glyph_bytes = 0;
+}
+
+void fte_trim(void)
+{
+    while (fte_total_glyph_bytes > FTE_GLYPH_TRIM_TARGET) {
+        struct fte_scaled *victim = NULL;
+        for (struct fte_scaled *sc = fte_scaleds; sc; sc = sc->next) {
+            if (!sc->glyph_bytes) continue;
+            if (!victim || sc->last_used < victim->last_used) victim = sc;
+        }
+        if (!victim) break;
+        fte_scaled_clear_glyphs(victim);
+    }
+}
 
 static FT_Library fte_ft_library(void)
 {
@@ -1273,12 +1312,19 @@ static unsigned long fte_glyph_key(const struct fte_scaled *scaled, unsigned gly
 static struct fte_glyph *fte_glyph_get(struct fte_scaled *scaled, unsigned glyph,
     unsigned xphase, unsigned yphase, uint32_t colour)
 {
+    scaled->last_used = ++fte_use_clock;
     unsigned long key = fte_glyph_key(scaled, glyph, xphase, yphase, colour);
     struct fte_glyph *entry = fte_glyph_lookup(scaled, key);
     if (entry) return entry;
     entry = fte_glyph_create(scaled, key);
     if (!entry) return NULL;
-    if (!fte_glyph_surface(scaled, entry, colour)) entry->failed = true;
+    if (!fte_glyph_surface(scaled, entry, colour)) {
+        entry->failed = true;
+    } else if (entry->data && entry->stride > 0 && entry->height > 0) {
+        size_t bytes = (size_t)entry->stride * (size_t)entry->height;
+        scaled->glyph_bytes += bytes;
+        fte_total_glyph_bytes += bytes;
+    }
     return entry;
 }
 
@@ -3151,6 +3197,7 @@ bool fte_layout_draw(const struct fte_layout *layout, double layout_width, doubl
             fte_fill_rect_ctm(pixels, stride, clip, &ctm, sg->x, sg->st_y, end,
                 sg->st_y + sg->st_h, colour);
     }
+    if (fte_total_glyph_bytes > FTE_GLYPH_CACHE_MAX) fte_trim();
     return true;
 }
 

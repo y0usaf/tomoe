@@ -1108,6 +1108,10 @@ void render_upload_trim(struct render *r) {
     if (r && r->upload && upload_idle(r->upload) && !upload_pending(r->upload)) gfx_upload_trim(r);
 }
 
+void render_active_trim(struct render *r) {
+    if (r) gfx_active_trim(r);
+}
+
 bool render_idle_trim(struct render *r) {
     return !r || gfx_idle_trim(r);
 }

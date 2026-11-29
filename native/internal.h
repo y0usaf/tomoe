@@ -400,6 +400,7 @@ struct render *render_create(int drm_fd);
 int render_upload_fd(struct render *renderer);
 void render_upload_drain(struct render *renderer);
 void render_upload_trim(struct render *renderer);
+void render_active_trim(struct render *renderer);
 bool render_idle_trim(struct render *renderer);
 void tomoe_note_activity(struct tomoe *s);
 enum { UPLOAD_TRIM_MS = 250, IDLE_TRIM_MS = 2000 };

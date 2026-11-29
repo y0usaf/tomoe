@@ -91,6 +91,17 @@ static uint32_t arena_store(struct tomoe *s, const void *data, size_t length) {
     return handle;
 }
 
+static void arena_reset(struct tomoe *s) {
+    s->event_arena_used = 0;
+    if (s->event_arena_size > 16384) {
+        char *shrunk = realloc(s->event_arena, EVENT_ARENA_BOOTSTRAP);
+        if (shrunk) {
+            s->event_arena = shrunk;
+            s->event_arena_size = EVENT_ARENA_BOOTSTRAP;
+        }
+    }
+}
+
 uint32_t policy_event_string(struct tomoe *s, const char *text, size_t length) {
     if (!s || !text) return EVENT_NO_STRING;
     return arena_store(s, text, length);
@@ -216,7 +227,9 @@ void policy_ring_keep_pending(struct tomoe *s) {
     }
     s->event_count = kept;
     s->observation_barrier = 0;
-    if (!kept) s->event_arena_used = 0;
+    if (!kept) {
+        arena_reset(s);
+    }
 }
 
 void policy_ring_stash(struct tomoe *s, struct policy_ring_saved *saved, struct tomoe_event *scratch,
@@ -257,7 +270,7 @@ void policy_ring_pop(struct tomoe *s) {
     if (s->observation_barrier > s->event_count) s->observation_barrier = s->event_count;
     if (!s->event_count) {
         s->event_head = 0;
-        s->event_arena_used = 0;
+        arena_reset(s);
     }
 }
 
@@ -266,14 +279,7 @@ void policy_ring_consume(struct tomoe *s, size_t consumed) {
         s->event_head = 0;
         s->event_count = 0;
         s->observation_barrier = 0;
-        s->event_arena_used = 0;
-        if (s->event_arena_size > 16384) {
-            char *shrunk = realloc(s->event_arena, EVENT_ARENA_BOOTSTRAP);
-            if (shrunk) {
-                s->event_arena = shrunk;
-                s->event_arena_size = EVENT_ARENA_BOOTSTRAP;
-            }
-        }
+        arena_reset(s);
         return;
     }
     s->event_head = (s->event_head + consumed) % s->event_capacity;
