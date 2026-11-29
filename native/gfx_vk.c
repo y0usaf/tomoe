@@ -2468,11 +2468,11 @@ static bool device_matches(VkPhysicalDevice phys, dev_t node) {
         (drm.hasPrimary && (dev_t)makedev(drm.primaryMajor, drm.primaryMinor) == node);
 }
 
-static void icd_append_dir(char **out, size_t *len, size_t *cap, const char *base,
-        const char *const *prefixes, size_t prefix_count) {
+static void share_append_dir(char **out, size_t *len, size_t *cap, const char *base,
+        const char *subdir, const char *const *terms, size_t term_count, bool contains) {
     if (!base || !*base) return;
     char dirpath[PATH_MAX];
-    int n = snprintf(dirpath, sizeof(dirpath), "%s/vulkan/icd.d", base);
+    int n = snprintf(dirpath, sizeof(dirpath), "%s/%s", base, subdir);
     if (n <= 0 || (size_t)n >= sizeof(dirpath)) return;
     DIR *dir = opendir(dirpath);
     if (!dir) return;
@@ -2482,9 +2482,10 @@ static void icd_append_dir(char **out, size_t *len, size_t *cap, const char *bas
         size_t namelen = strlen(name);
         if (namelen < 6 || strcmp(name + namelen - 5, ".json") != 0) continue;
         bool match = false;
-        for (size_t i = 0; i < prefix_count; i++) {
-            size_t plen = strlen(prefixes[i]);
-            if (namelen >= plen && strncmp(name, prefixes[i], plen) == 0) {
+        for (size_t i = 0; i < term_count; i++) {
+            size_t tlen = strlen(terms[i]);
+            if (contains ? strstr(name, terms[i]) != NULL :
+                    (namelen >= tlen && strncmp(name, terms[i], tlen) == 0)) {
                 match = true;
                 break;
             }
@@ -2510,48 +2511,8 @@ static void icd_append_dir(char **out, size_t *len, size_t *cap, const char *bas
     closedir(dir);
 }
 
-static char *find_icd_files(dev_t rdev, bool software) {
-    const char *prefixes[4];
-    size_t count = 0;
-    if (software) {
-        prefixes[count++] = "lvp_icd";
-    } else {
-        char uevent_path[128];
-        snprintf(uevent_path, sizeof(uevent_path), "/sys/dev/char/%u:%u/device/uevent",
-            major(rdev), minor(rdev));
-        FILE *f = fopen(uevent_path, "r");
-        char driver[64] = "";
-        if (f) {
-            char line[256];
-            while (fgets(line, sizeof(line), f)) {
-                if (strncmp(line, "DRIVER=", 7) == 0) {
-                    char *nl = strchr(line + 7, '\n');
-                    if (nl) *nl = '\0';
-                    snprintf(driver, sizeof(driver), "%.63s", line + 7);
-                    break;
-                }
-            }
-            fclose(f);
-        }
-        if (!strcmp(driver, "nvidia")) {
-            prefixes[count++] = "nvidia_icd";
-        } else if (!strcmp(driver, "amdgpu") || !strcmp(driver, "radeon")) {
-            prefixes[count++] = "radeon_icd";
-        } else if (!strcmp(driver, "i915") || !strcmp(driver, "xe")) {
-            prefixes[count++] = "intel_icd";
-            prefixes[count++] = "intel_hasvk_icd";
-        } else if (!strcmp(driver, "nouveau")) {
-            prefixes[count++] = "nouveau_icd";
-        } else if (!strcmp(driver, "virtio-pci") || !strcmp(driver, "virtio_gpu")) {
-            prefixes[count++] = "virtio_icd";
-        } else if (!strcmp(driver, "panfrost")) {
-            prefixes[count++] = "panfrost_icd";
-        } else if (!strcmp(driver, "msm")) {
-            prefixes[count++] = "freedreno_icd";
-        } else if (!strcmp(driver, "v3d")) {
-            prefixes[count++] = "broadcom_icd";
-        }
-    }
+static char *find_share_files(const char *subdir, const char *const *terms, size_t count,
+        bool contains) {
     if (!count) return NULL;
     char *out = NULL;
     size_t len = 0, cap = 0;
@@ -2562,15 +2523,76 @@ static char *find_icd_files(dev_t rdev, bool software) {
             for (char *tok = copy, *sep; tok; tok = sep) {
                 sep = strchr(tok, ':');
                 if (sep) *sep++ = '\0';
-                icd_append_dir(&out, &len, &cap, tok, prefixes, count);
+                share_append_dir(&out, &len, &cap, tok, subdir, terms, count, contains);
             }
             free(copy);
         }
     }
-    if (!len) icd_append_dir(&out, &len, &cap, "/run/opengl-driver/share", prefixes, count);
-    if (!len) icd_append_dir(&out, &len, &cap, "/etc", prefixes, count);
-    if (!len) icd_append_dir(&out, &len, &cap, "/usr/share", prefixes, count);
+    if (!len) share_append_dir(&out, &len, &cap, "/run/opengl-driver/share", subdir, terms, count, contains);
+    if (!len) share_append_dir(&out, &len, &cap, "/etc", subdir, terms, count, contains);
+    if (!len) share_append_dir(&out, &len, &cap, "/usr/share", subdir, terms, count, contains);
     return out;
+}
+
+static void drm_driver_name(dev_t rdev, char *driver, size_t size) {
+    driver[0] = '\0';
+    char uevent_path[128];
+    snprintf(uevent_path, sizeof(uevent_path), "/sys/dev/char/%u:%u/device/uevent",
+        major(rdev), minor(rdev));
+    FILE *f = fopen(uevent_path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "DRIVER=", 7) == 0) {
+            char *nl = strchr(line + 7, '\n');
+            if (nl) *nl = '\0';
+            snprintf(driver, size, "%.*s", (int)(size - 1), line + 7);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+static char *find_icd_files(const char *driver, bool software) {
+    const char *prefixes[4];
+    size_t count = 0;
+    if (software) {
+        prefixes[count++] = "lvp_icd";
+    } else if (!strcmp(driver, "nvidia")) {
+        prefixes[count++] = "nvidia_icd";
+    } else if (!strcmp(driver, "amdgpu") || !strcmp(driver, "radeon")) {
+        prefixes[count++] = "radeon_icd";
+    } else if (!strcmp(driver, "i915") || !strcmp(driver, "xe")) {
+        prefixes[count++] = "intel_icd";
+        prefixes[count++] = "intel_hasvk_icd";
+    } else if (!strcmp(driver, "nouveau")) {
+        prefixes[count++] = "nouveau_icd";
+    } else if (!strcmp(driver, "virtio-pci") || !strcmp(driver, "virtio_gpu")) {
+        prefixes[count++] = "virtio_icd";
+    } else if (!strcmp(driver, "panfrost")) {
+        prefixes[count++] = "panfrost_icd";
+    } else if (!strcmp(driver, "msm")) {
+        prefixes[count++] = "freedreno_icd";
+    } else if (!strcmp(driver, "v3d")) {
+        prefixes[count++] = "broadcom_icd";
+    }
+    return find_share_files("vulkan/icd.d", prefixes, count, false);
+}
+
+static char *find_egl_vendor_files(const char *driver, bool software) {
+    const char *terms[2];
+    size_t count = 0;
+    if (software) {
+        terms[count++] = "mesa";
+    } else if (!strcmp(driver, "nvidia")) {
+        terms[count++] = "nvidia";
+    } else if (!strcmp(driver, "amdgpu") || !strcmp(driver, "radeon") ||
+            !strcmp(driver, "i915") || !strcmp(driver, "xe") || !strcmp(driver, "nouveau") ||
+            !strcmp(driver, "virtio-pci") || !strcmp(driver, "virtio_gpu") ||
+            !strcmp(driver, "panfrost") || !strcmp(driver, "msm") || !strcmp(driver, "v3d")) {
+        terms[count++] = "mesa";
+    }
+    return find_share_files("glvnd/egl_vendor.d", terms, count, true);
 }
 
 static bool instance_pick(struct vk *v, const VkInstanceCreateInfo *instance, dev_t rdev) {
@@ -2606,16 +2628,28 @@ static bool device_init(struct vk *v) {
         .pApplicationInfo = &app,
     };
     bool filtered = false;
-    if (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) {
-        char *icds = find_icd_files(st.st_rdev, tomoe_test_flag("gfx-software"));
-        if (icds && *icds) {
-            setenv("VK_DRIVER_FILES", icds, 1);
-            filtered = true;
-            instance_pick(v, &instance, st.st_rdev);
-            unsetenv("VK_DRIVER_FILES");
-        }
-        free(icds);
+    bool software = tomoe_test_flag("gfx-software");
+    char driver[64];
+    drm_driver_name(st.st_rdev, driver, sizeof(driver));
+    char *icds = (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) ?
+        find_icd_files(driver, software) : NULL;
+    char *egls = (!getenv("__EGL_VENDOR_LIBRARY_FILENAMES") && !getenv("__EGL_VENDOR_LIBRARY_DIRS")) ?
+        find_egl_vendor_files(driver, software) : NULL;
+    bool set_vk = icds && *icds;
+    bool set_egl = egls && *egls;
+    bool set_layers = !getenv("VK_LOADER_LAYERS_DISABLE");
+    if (set_vk || set_egl || set_layers) {
+        if (set_vk) setenv("VK_DRIVER_FILES", icds, 1);
+        if (set_egl) setenv("__EGL_VENDOR_LIBRARY_FILENAMES", egls, 1);
+        if (set_layers) setenv("VK_LOADER_LAYERS_DISABLE", "~implicit~", 1);
+        filtered = true;
+        instance_pick(v, &instance, st.st_rdev);
+        if (set_vk) unsetenv("VK_DRIVER_FILES");
+        if (set_egl) unsetenv("__EGL_VENDOR_LIBRARY_FILENAMES");
+        if (set_layers) unsetenv("VK_LOADER_LAYERS_DISABLE");
     }
+    free(icds);
+    free(egls);
     if (!v->phys) {
         if (v->instance) {
             vkDestroyInstance(v->instance, NULL);
