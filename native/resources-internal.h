@@ -295,6 +295,9 @@ int tomoe_backlight_set(const char *name, unsigned value);
 unsigned tomoe_nvml_count(void);
 int tomoe_nvml_sample(unsigned index, unsigned *busy, unsigned *used, unsigned *total,
     unsigned *celsius);
+int tomoe_nvml_fd(void);
+void tomoe_nvml_ready(void);
+void tomoe_nvml_finish(void);
 
 void res_timers_service(uint64_t now, uint64_t *next);
 void res_timers_free(void);

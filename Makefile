@@ -96,7 +96,7 @@ POLICY = $(patsubst policy/%.c,build/obj/policy-%.o,$(wildcard policy/*.c)) $(LI
 GLSLANG ?= glslangValidator
 CFLAGS_POLICY = $(CFLAGS_BASE) -DTOMOE_VERSION='"$(VERSION)"' -DTOMOE_GLSLANG='"$(GLSLANG)"' -Ipolicy -Inative -Ilib/lisp/include -Ilib/wayland/include -Ilib/wayland/scanner -Ibuild
 
-all: build/tomoe build/tomoe-portal build/tomoe-xwm build/tomoe-policy
+all: build/tomoe build/tomoe-portal build/tomoe-xwm build/tomoe-policy build/tomoe-nvml
 
 build/tomoe-policy: $(POLICY)
 	$(CC) $(LTO) $^ -o $@ -lm
@@ -108,6 +108,9 @@ build/obj/policy-main.o: $(wildcard lisp/*.lisp)
 
 build/tomoe-xwm: $(XWM)
 	$(CC) $(LTO) $^ -o $@
+
+build/tomoe-nvml: build/nvml.o
+	$(CC) $(LTO) $^ -o $@ -ldl
 
 build/obj/xwm-%.o: native/xwm/%.c native/xwm/xwm.h native/xwm_proto.h | build/obj
 	$(CC) $(CFLAGS_BASE) -Inative -Inative/xwm -c $< -o $@

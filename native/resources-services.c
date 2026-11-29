@@ -498,11 +498,40 @@ static void sensors_refresh(void) {
     sensors.reads = 0;
 }
 
+static struct loop_source *nvml_source;
+
+static void nvml_watch_clear(void) {
+    if (nvml_source) {
+        loop_remove(nvml_source);
+        nvml_source = NULL;
+    }
+}
+
+static void nvml_fd_callback(void *data, int fd, uint32_t mask) {
+    (void)data;
+    (void)fd;
+    (void)mask;
+    tomoe_nvml_ready();
+    if (tomoe_nvml_fd() < 0) nvml_watch_clear();
+}
+
+static void nvml_watch_ensure(void) {
+    int fd = tomoe_nvml_fd();
+    if (fd < 0) {
+        nvml_watch_clear();
+        return;
+    }
+    if (!nvml_source && res.server)
+        nvml_source = loop_watch_fd(res.server, fd, LOOP_READABLE, nvml_fd_callback, NULL);
+}
+
 static void append_gpus(struct res_buffer *text) {
     rb_append(text, "(", 1);
     bool first = true;
     if (access("/proc/driver/nvidia/version", F_OK) == 0) {
+        nvml_watch_clear();
         unsigned devices = tomoe_nvml_count();
+        nvml_watch_ensure();
         for (unsigned index = 0; index < devices; index++) {
             unsigned busy = 0, used = 0, total = 0, celsius = 0;
             if (tomoe_nvml_sample(index, &busy, &used, &total, &celsius) != 1) continue;
@@ -699,6 +728,8 @@ void res_services_stop(void) {
     }
     free(res.system_text);
     res.system_text = NULL;
+    nvml_watch_clear();
+    tomoe_nvml_finish();
     sensors_clear();
 }
 
