@@ -189,6 +189,7 @@ struct ui_op {
     uint32_t stop_rgba[UI_SHAPE_STOPS];
     double shadow[UI_SHAPE_SHADOWS][4];
     uint32_t shadow_rgba[UI_SHAPE_SHADOWS];
+    uint8_t shadow_inset[UI_SHAPE_SHADOWS];
     double *points;
     long point_count;
     union {
@@ -488,7 +489,8 @@ static bool op_same(const struct ui_op *left, const struct ui_op *right) {
                 memcmp(left->stop_at, right->stop_at, (size_t)left->stop_count * sizeof(double)) ||
                 memcmp(left->stop_rgba, right->stop_rgba, (size_t)left->stop_count * sizeof(uint32_t)) ||
                 memcmp(left->shadow, right->shadow, (size_t)left->shadow_count * 4 * sizeof(double)) ||
-                memcmp(left->shadow_rgba, right->shadow_rgba, (size_t)left->shadow_count * sizeof(uint32_t)))
+                memcmp(left->shadow_rgba, right->shadow_rgba, (size_t)left->shadow_count * sizeof(uint32_t)) ||
+                memcmp(left->shadow_inset, right->shadow_inset, (size_t)left->shadow_count * sizeof(uint8_t)))
             return false;
         return left->point_count == right->point_count &&
             (!left->point_count || !memcmp(left->points, right->points,
@@ -1117,11 +1119,16 @@ static bool finite_shape(const struct ui_shape *shape) {
     if (shape->point_count < 0 || shape->point_count > UI_SHAPE_POINTS) return false;
     if (shape->point_count && !shape->points) return false;
     if (shape->point_count % 2) return false;
+    int geom_count = shape->fill == UI_FILL_LINEAR ? 1 : shape->fill == UI_FILL_RADIAL ? 4 : 0;
+    for (int i = 0; i < geom_count; i++)
+        if (!finite_number(shape->geometry[i])) return false;
     for (int i = 0; i < shape->stop_count; i++)
         if (!finite_number(shape->stop_at[i])) return false;
-    for (int i = 0; i < shape->shadow_count; i++)
+    for (int i = 0; i < shape->shadow_count; i++) {
         for (int k = 0; k < 4; k++)
             if (!finite_number(shape->shadow[i][k])) return false;
+        if (shape->shadow[i][2] < 0.0) return false;
+    }
     return true;
 }
 
@@ -1129,9 +1136,14 @@ int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
     struct ui_surface *surface = NULL;
     if (!surface_is_current(s, &surface)) return 0;
     if (!finite_shape(shape)) return 0;
-    double alpha = (shape->rgba & 0xff) / 255.0;
-    bool paint = shape->point_count ? shape->point_count >= 6 && alpha > 0.0
-        : alpha > 0.0 && (shape->stroke > 0.0 ?
+    bool fill_visible = (shape->rgba & 0xff) != 0;
+    if (shape->fill != UI_FILL_SOLID && shape->stop_count >= 2) {
+        fill_visible = false;
+        for (int i = 0; i < shape->stop_count && !fill_visible; i++)
+            fill_visible = (shape->stop_rgba[i] & 0xff) != 0;
+    }
+    bool paint = shape->point_count ? shape->point_count >= 6 && fill_visible
+        : fill_visible && (shape->stroke > 0.0 ?
             (shape->width > shape->stroke && shape->height > shape->stroke)
             : (shape->width > 0.0 && shape->height > 0.0));
     for (int i = 0; i < shape->shadow_count && !paint; i++)
@@ -1152,6 +1164,7 @@ int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
     memcpy(op->stop_rgba, shape->stop_rgba, sizeof(op->stop_rgba));
     memcpy(op->shadow, shape->shadow, sizeof(op->shadow));
     memcpy(op->shadow_rgba, shape->shadow_rgba, sizeof(op->shadow_rgba));
+    memcpy(op->shadow_inset, shape->shadow_inset, sizeof(op->shadow_inset));
     if (shape->point_count) {
         size_t bytes = (size_t)shape->point_count * sizeof(double);
         op->points = malloc(bytes);
@@ -1160,32 +1173,39 @@ int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
         op->point_count = shape->point_count;
     }
     double pad = shape->stroke > 0.0 ? shape->stroke / 2.0 + 2.0 : 2.0;
+    double base_l, base_t, base_r, base_b;
     if (shape->point_count) {
-        double left = shape->x, top = shape->y, right = shape->x, bottom = shape->y;
-        left = shape->x + shape->points[0];
-        top = shape->y + shape->points[1];
-        right = left; bottom = top;
+        base_l = shape->x + shape->points[0];
+        base_t = shape->y + shape->points[1];
+        base_r = base_l;
+        base_b = base_t;
         for (long i = 2; i + 1 < shape->point_count; i += 2) {
             double px = shape->x + shape->points[i], py = shape->y + shape->points[i + 1];
-            if (px < left) left = px;
-            if (px > right) right = px;
-            if (py < top) top = py;
-            if (py > bottom) bottom = py;
+            if (px < base_l) base_l = px;
+            if (px > base_r) base_r = px;
+            if (py < base_t) base_t = py;
+            if (py > base_b) base_b = py;
         }
-        for (int i = 0; i < shape->shadow_count; i++)
-            pad = fmax(pad, fabs(shape->shadow[i][0]) + shape->shadow[i][2] +
-                shape->shadow[i][3] + 2.0);
-        for (int i = 0; i < shape->shadow_count; i++)
-            if (fabs(shape->shadow[i][1]) + shape->shadow[i][2] + shape->shadow[i][3] > pad)
-                pad = fabs(shape->shadow[i][1]) + shape->shadow[i][2] +
-                    shape->shadow[i][3] + 2.0;
-        op->reach = (struct rect){ left - pad, top - pad, right + pad, bottom + pad };
     } else {
-        for (int i = 0; i < shape->shadow_count; i++)
-            pad = fmax(pad, fabs(shape->shadow[i][0]) + shape->shadow[i][2] +
-                shape->shadow[i][3] + 2.0);
-        op->reach = padded_box(shape->x, shape->y, shape->width, shape->height, pad);
+        base_l = shape->x;
+        base_t = shape->y;
+        base_r = shape->x + shape->width;
+        base_b = shape->y + shape->height;
     }
+    double left = base_l - pad, top = base_t - pad;
+    double right = base_r + pad, bottom = base_b + pad;
+    for (int i = 0; i < shape->shadow_count; i++) {
+        if (shape->shadow_inset[i] || !(shape->shadow_rgba[i] & 0xff)) continue;
+        double sx = shape->shadow[i][0], sy = shape->shadow[i][1];
+        double blur = shape->shadow[i][2] > 0.0 ? shape->shadow[i][2] : 0.0;
+        double spread = shape->shadow[i][3] > 0.0 ? shape->shadow[i][3] : 0.0;
+        double ext = spread + ceil(2.0 * blur) + 2.0;
+        left = fmin(left, base_l + sx - ext);
+        top = fmin(top, base_t + sy - ext);
+        right = fmax(right, base_r + sx + ext);
+        bottom = fmax(bottom, base_b + sy + ext);
+    }
+    op->reach = padded_box(left, top, right - left, bottom - top, 0.0);
     return 1;
 }
 
@@ -1286,7 +1306,291 @@ int tomoe_present_ui_arc(struct tomoe *s, double cx, double cy, double radius,
 }
 
 
-static bool shape_shadow(struct ui_canvas *canvas, const struct ui_op *op, int index,
+static struct drect drect_intersect(struct drect a, struct drect b) {
+    struct drect r = {
+        a.x0 > b.x0 ? a.x0 : b.x0,
+        a.y0 > b.y0 ? a.y0 : b.y0,
+        a.x1 < b.x1 ? a.x1 : b.x1,
+        a.y1 < b.y1 ? a.y1 : b.y1
+    };
+    if (r.x0 >= r.x1 || r.y0 >= r.y1) return (struct drect){ 0, 0, 0, 0 };
+    return r;
+}
+
+static double ui_ign(int x, int y) {
+    double v = 0.06711056 * (double)x + 0.00583715 * (double)y;
+    v -= floor(v);
+    v *= 52.9829189;
+    return v - floor(v);
+}
+
+static uint8_t ui_quantize_u8(double v, double n, int max_val) {
+    int q = (int)floor(v + n);
+    if (q < 0) return 0;
+    if (q > max_val) return (uint8_t)max_val;
+    return (uint8_t)q;
+}
+
+static double ui_erfinv(double x) {
+    double s = x < 0.0 ? -1.0 : 1.0;
+    double ax = fabs(x);
+    if (ax > 0.9999999) ax = 0.9999999;
+    double ln = log(1.0 - ax * ax);
+    double t1 = 2.0 / (3.14159265358979323846 * 0.147) + 0.5 * ln;
+    double t2 = ln / 0.147;
+    double inner = sqrt(fmax(0.0, t1 * t1 - t2)) - t1;
+    double y = s * sqrt(fmax(0.0, inner));
+    const double two_over_sqrt_pi = 1.12837916709551257390;
+    for (int i = 0; i < 2; i++) {
+        double err = erf(y) - s * ax;
+        y -= err / (two_over_sqrt_pi * exp(-y * y));
+    }
+    return y;
+}
+
+static double ui_erf_box(double x, double half, double inv_s) {
+    return 0.5 * (erf((x + half) * inv_s) - erf((x - half) * inv_s));
+}
+
+static double rounded_box_sdf(double px, double py, double hx, double hy, double r) {
+    double dx = fabs(px) - (hx - r);
+    double dy = fabs(py) - (hy - r);
+    double ox = dx > 0.0 ? dx : 0.0;
+    double oy = dy > 0.0 ? dy : 0.0;
+    double inside = dx > dy ? dx : dy;
+    if (inside > 0.0) inside = 0.0;
+    return sqrt(ox * ox + oy * oy) + inside - r;
+}
+
+static double shadow_corner_radius(double radius, double expand) {
+    if (radius <= 0.0) return 0.0;
+    if (expand >= 0.0) {
+        if (radius < expand) {
+            double t = radius / expand - 1.0;
+            return radius + expand * (1.0 + t * t * t);
+        }
+        return radius + expand;
+    }
+    double r = radius + expand;
+    return r > 0.0 ? r : 0.0;
+}
+
+static bool shape_fill_opaque(const struct ui_op *op) {
+    if (op->stroke > 0.0) return false;
+    if (op->fill == UI_FILL_SOLID) return (op->rgba & 0xffu) == 0xffu;
+    if (op->stop_count < 2) return false;
+    for (int i = 0; i < op->stop_count; i++)
+        if ((op->stop_rgba[i] & 0xffu) != 0xffu) return false;
+    return true;
+}
+
+static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op, int index,
+        struct drect area, bool inset) {
+    static const double gl8_x[8] = {
+        -0.9602898564975362, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+         0.1834346424956498,  0.5255324099163290,  0.7966664774136267,  0.9602898564975362
+    };
+    static const double gl8_w[8] = {
+        0.1012285362903771, 0.2223810344533744, 0.3137066458778869, 0.3626837833783617,
+        0.3626837833783617, 0.3137066458778869, 0.2223810344533744, 0.1012285362903771
+    };
+    const double *shadow = op->shadow[index];
+    double red, green, blue, alpha;
+    color_components(op->shadow_rgba[index], &red, &green, &blue, &alpha);
+    if (!(alpha > 0.0)) return true;
+    if (inset && !(op->width > 0.0 && op->height > 0.0)) return true;
+
+    double ox = shadow[0], oy = shadow[1];
+    double blur = shadow[2] > 0.0 ? shadow[2] : 0.0;
+    double spread = shadow[3];
+    double base_hx = op->width * 0.5, base_hy = op->height * 0.5;
+    double base_cx = op->x + base_hx, base_cy = op->y + base_hy;
+    double base_r = fmax(0.0, fmin(op->radius, fmin(base_hx, base_hy)));
+
+    double sh_cx = base_cx + ox, sh_cy = base_cy + oy;
+    double expand = inset ? -spread : spread;
+    double sh_hx = base_hx + expand, sh_hy = base_hy + expand;
+    bool sh_empty = !(sh_hx > 0.0 && sh_hy > 0.0);
+    if (sh_empty && !inset) return true;
+    double sh_r = sh_empty ? 0.0 : fmin(shadow_corner_radius(base_r, expand), fmin(sh_hx, sh_hy));
+
+    bool crisp = !(blur > 1e-4);
+    double sigma = crisp ? 0.0 : blur * 0.5;
+    double pad = crisp ? 1.0 : ceil(4.0 * sigma) + 1.0;
+
+    struct drect bounds;
+    if (inset) {
+        bounds = (struct drect){
+            (int)floor(op->x) - 1, (int)floor(op->y) - 1,
+            (int)ceil(op->x + op->width) + 1, (int)ceil(op->y + op->height) + 1
+        };
+    } else {
+        bounds = (struct drect){
+            (int)floor(sh_cx - sh_hx - pad), (int)floor(sh_cy - sh_hy - pad),
+            (int)ceil(sh_cx + sh_hx + pad), (int)ceil(sh_cy + sh_hy + pad)
+        };
+    }
+    struct drect rect = drect_intersect(area, bounds);
+    if (rect.x0 >= rect.x1 || rect.y0 >= rect.y1) return true;
+
+    uint32_t *pixels = (uint32_t *)canvas->pixels;
+    int stride = (int)(canvas->stride / 4);
+    bool opaque_fill = !inset && shape_fill_opaque(op);
+
+    if (crisp) {
+        for (int y = rect.y0; y < rect.y1; y++) {
+            uint32_t *row = pixels + (size_t)y * (size_t)stride;
+            double py = (double)y + 0.5;
+            double by = py - base_cy;
+            double sy = py - sh_cy;
+            for (int x = rect.x0; x < rect.x1; x++) {
+                double px = (double)x + 0.5;
+                double bx = px - base_cx;
+                double bd = rounded_box_sdf(bx, by, base_hx, base_hy, base_r);
+                double mask;
+                if (inset) {
+                    mask = 0.5 - bd;
+                    if (!(mask > 0.0)) continue;
+                    if (mask > 1.0) mask = 1.0;
+                } else if (opaque_fill) {
+                    if (bd <= -1.0) continue;
+                    mask = 1.0;
+                } else {
+                    mask = bd + 0.5;
+                    if (!(mask > 0.0)) continue;
+                    if (mask > 1.0) mask = 1.0;
+                }
+                double val;
+                if (sh_empty) {
+                    val = 1.0;
+                } else {
+                    double sd = rounded_box_sdf(px - sh_cx, sy, sh_hx, sh_hy, sh_r);
+                    val = inset ? (0.5 + sd) : (0.5 - sd);
+                    if (!(val > 0.0)) continue;
+                    if (val > 1.0) val = 1.0;
+                }
+                double ea = alpha * val * mask * 255.0;
+                uint8_t a8 = ui_quantize_u8(ea, 0.5, 255);
+                if (!a8) continue;
+                uint8_t r8 = ui_quantize_u8(red * ea, 0.5, a8);
+                uint8_t g8 = ui_quantize_u8(green * ea, 0.5, a8);
+                uint8_t b8 = ui_quantize_u8(blue * ea, 0.5, a8);
+                uint32_t src = ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
+                    ((uint32_t)g8 << 8) | (uint32_t)b8;
+                row[x] = dp_masked_over(row[x], src, 0xffu);
+            }
+        }
+        return true;
+    }
+
+    const double sqrt2 = 1.41421356237309504880;
+    double s_sqrt2 = sigma * sqrt2;
+    double inv_s = 1.0 / s_sqrt2;
+    double cy_flat = sh_hy - sh_r;
+    double x_flat_limit = sh_hx - sh_r - 3.5 * sigma;
+    double x_reach = sh_hx + 4.0 * sigma;
+
+    for (int y = rect.y0; y < rect.y1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride;
+        double py = (double)y + 0.5;
+        double by = py - base_cy;
+        double ay = fabs(py - sh_cy);
+        double ymid = 0.0;
+        double y_full = 0.0;
+        double tap_w[16], tap_wt[16];
+        int tap_count = 0;
+
+        if (!sh_empty) {
+            if (sh_r <= 0.0 || ay + 3.5 * sigma <= cy_flat) {
+                y_full = ui_erf_box(ay, sh_hy, inv_s);
+            } else {
+                if (cy_flat > 0.0)
+                    ymid = ui_erf_box(ay, cy_flat, inv_s);
+                double cap_sum = 0.0;
+                double caps[2][2] = { { cy_flat, sh_hy }, { -sh_hy, -cy_flat } };
+                for (int c = 0; c < 2; c++) {
+                    double lo = fmax(caps[c][0], ay - 4.0 * sigma);
+                    double hi = fmin(caps[c][1], ay + 4.0 * sigma);
+                    if (!(hi > lo)) continue;
+                    double ca = 0.5 * erf((lo - ay) * inv_s);
+                    double cb = 0.5 * erf((hi - ay) * inv_s);
+                    double dc = cb - ca;
+                    if (dc <= 1e-7) continue;
+                    double mid = 0.5 * (ca + cb);
+                    double half = 0.5 * dc;
+                    for (int k = 0; k < 8; k++) {
+                        double u = mid + half * gl8_x[k];
+                        double yp = ay + s_sqrt2 * ui_erfinv(2.0 * u);
+                        if (yp < lo) yp = lo;
+                        if (yp > hi) yp = hi;
+                        double dy = fabs(yp) - cy_flat;
+                        if (dy < 0.0) dy = 0.0;
+                        if (dy > sh_r) dy = sh_r;
+                        double w = (sh_hx - sh_r) + sqrt(fmax(0.0, sh_r * sh_r - dy * dy));
+                        double wt = gl8_w[k] * half;
+                        tap_w[tap_count] = w;
+                        tap_wt[tap_count] = wt;
+                        cap_sum += wt;
+                        tap_count++;
+                    }
+                }
+                y_full = ymid + cap_sum;
+            }
+            if (!inset && !(y_full > 1e-6)) continue;
+        }
+
+        for (int x = rect.x0; x < rect.x1; x++) {
+            double px = (double)x + 0.5;
+            double bx = px - base_cx;
+            double bd = rounded_box_sdf(bx, by, base_hx, base_hy, base_r);
+            double mask;
+            if (inset) {
+                mask = 0.5 - bd;
+                if (!(mask > 0.0)) continue;
+                if (mask > 1.0) mask = 1.0;
+            } else if (opaque_fill) {
+                if (bd <= -1.0) continue;
+                mask = 1.0;
+            } else {
+                mask = bd + 0.5;
+                if (!(mask > 0.0)) continue;
+                if (mask > 1.0) mask = 1.0;
+            }
+            double val;
+            if (sh_empty) {
+                val = 1.0;
+            } else {
+                double ax = fabs(px - sh_cx);
+                double box_v;
+                if (ax >= x_reach) {
+                    box_v = 0.0;
+                } else if (tap_count == 0 || ax <= x_flat_limit) {
+                    box_v = ui_erf_box(ax, sh_hx, inv_s) * y_full;
+                } else {
+                    box_v = ymid > 0.0 ? ui_erf_box(ax, sh_hx, inv_s) * ymid : 0.0;
+                    for (int k = 0; k < tap_count; k++)
+                        box_v += tap_wt[k] * ui_erf_box(ax, tap_w[k], inv_s);
+                }
+                val = inset ? (1.0 - box_v) : box_v;
+                if (!(val > 0.0)) continue;
+                if (val > 1.0) val = 1.0;
+            }
+            double n = ui_ign(x, y);
+            double ea = alpha * val * mask * 255.0;
+            uint8_t a8 = ui_quantize_u8(ea, n, 255);
+            if (!a8) continue;
+            uint8_t r8 = ui_quantize_u8(red * ea, n, a8);
+            uint8_t g8 = ui_quantize_u8(green * ea, n, a8);
+            uint8_t b8 = ui_quantize_u8(blue * ea, n, a8);
+            uint32_t src = ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
+                ((uint32_t)g8 << 8) | (uint32_t)b8;
+            row[x] = dp_masked_over(row[x], src, 0xffu);
+        }
+    }
+    return true;
+}
+
+static bool polygon_shadow(struct ui_canvas *canvas, const struct ui_op *op, int index,
         struct drect area) {
     const double *shadow = op->shadow[index];
     double red, green, blue, alpha;
@@ -1325,34 +1629,132 @@ static bool shape_shadow(struct ui_canvas *canvas, const struct ui_op *op, int i
     return ok;
 }
 
+static bool shape_gradient(struct ui_canvas *canvas, const struct ui_op *op, struct drect area) {
+    int span = area.x1 - area.x0;
+    int height = area.y1 - area.y0;
+    if (span <= 0 || height <= 0 || op->stop_count < 2) return true;
+    double bx = op->x, by = op->y, bw = op->width, bh = op->height;
+    if (op->point_count >= 6 && (bw <= 0.0 || bh <= 0.0)) {
+        double minx = op->x + op->points[0], maxx = minx;
+        double miny = op->y + op->points[1], maxy = miny;
+        for (long i = 2; i + 1 < op->point_count; i += 2) {
+            double px = op->x + op->points[i], py = op->y + op->points[i + 1];
+            if (px < minx) minx = px;
+            if (px > maxx) maxx = px;
+            if (py < miny) miny = py;
+            if (py > maxy) maxy = py;
+        }
+        bx = minx; by = miny; bw = maxx - minx; bh = maxy - miny;
+    }
+    struct dp_gradient gradient;
+    memset(&gradient, 0, sizeof(gradient));
+    gradient.stop_count = op->stop_count;
+    gradient.extend = DP_EXTEND_PAD;
+    for (int i = 0; i < op->stop_count; i++) {
+        gradient.stops[i].offset = op->stop_at[i];
+        gradient.stops[i].rgba = op->stop_rgba[i];
+    }
+    if (op->fill == UI_FILL_LINEAR) {
+        double angle = op->geometry[0];
+        double dx = sin(angle), dy = -cos(angle);
+        double cx = bx + bw * 0.5, cy = by + bh * 0.5;
+        double half = 0.5 * (fabs(dx) * bw + fabs(dy) * bh);
+        gradient.radial = DP_GRADIENT_LINEAR;
+        gradient.p1x = cx - dx * half;
+        gradient.p1y = cy - dy * half;
+        gradient.p2x = cx + dx * half;
+        gradient.p2y = cy + dy * half;
+        gradient.matrix = (struct dp_pattern){ 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
+    } else {
+        double cx = bx + op->geometry[0] * bw;
+        double cy = by + op->geometry[1] * bh;
+        double rx = op->geometry[2] * bw;
+        double ry = op->geometry[3] * bh;
+        if (!(rx > 0.001)) rx = 0.001;
+        if (!(ry > 0.001)) ry = 0.001;
+        gradient.radial = DP_GRADIENT_RADIAL;
+        gradient.r1 = 0.0;
+        gradient.r2 = 1.0;
+        gradient.matrix = (struct dp_pattern){
+            1.0 / rx, 0.0, 0.0, 1.0 / ry, -cx / rx, -cy / ry
+        };
+    }
+    unsigned char *coverage = calloc((size_t)span * (size_t)height, 1);
+    if (!coverage) return false;
+    struct dpath path;
+    dpath_init(&path);
+    shape_path(&path, op, 0.0, 0.0);
+    bool ok = dp_fill_mask(&path, area, coverage, span, area.x0, area.y0, PX_ANTIALIAS_GRAY);
+    dpath_fini(&path);
+    if (ok) {
+        struct dp_coverage mask = { coverage, span, area.x0, area.y0, NULL };
+        dp_paint_gradient((uint32_t *)canvas->pixels, (int)(canvas->stride / 4), area,
+            &gradient, &mask, canvas->width, canvas->height,
+            area.x0, area.y0, span, height);
+    }
+    free(coverage);
+    return ok;
+}
+
+static bool shape_shadow(struct ui_canvas *canvas, const struct ui_op *op, int index,
+        struct drect area, bool inset) {
+    if (op->point_count >= 6)
+        return inset ? true : polygon_shadow(canvas, op, index, area);
+    return rounded_box_shadow(canvas, op, index, area, inset);
+}
+
 static bool op_paint(struct ui_surface *surface, const struct ui_op *op,
         const struct rect *clip) {
     struct ui_canvas *canvas = surface->canvas;
     struct drect area = { clip->x1, clip->y1, clip->x2, clip->y2 };
     switch (op->kind) {
     case UI_OP_SHAPE: {
-        for (int i = 0; i < op->shadow_count; i++)
-            if (!shape_shadow(canvas, op, i, area)) return false;
-        if (op->stroke > 0.0) {
-            if (!(op->width > op->stroke && op->height > op->stroke)) return true;
-            double inset = op->stroke / 2.0;
-            struct dpath path;
-            dpath_init(&path);
-            rounded_path(&path, op->x + inset, op->y + inset,
-                op->width - op->stroke, op->height - op->stroke,
-                fmax(0.0, op->radius - inset));
-            bool ok = stroke_path(canvas, area, &path, op->stroke,
-                DP_CAP_BUTT, DP_JOIN_MITER, op->rgba);
-            dpath_fini(&path);
-            return ok;
+        struct drect reach = { op->reach.x1, op->reach.y1, op->reach.x2, op->reach.y2 };
+        struct drect bounds = { 0, 0, canvas->width, canvas->height };
+        area = drect_intersect(drect_intersect(area, reach), bounds);
+        if (area.x0 >= area.x1 || area.y0 >= area.y1) return true;
+        struct drect fill_area = area;
+        if (op->point_count == 0) {
+            double pad = op->stroke > 0.0 ? ceil(op->stroke * 0.5) + 1.0 : 1.0;
+            struct drect shape_box = {
+                (int)floor(op->x - pad), (int)floor(op->y - pad),
+                (int)ceil(op->x + op->width + pad), (int)ceil(op->y + op->height + pad)
+            };
+            fill_area = drect_intersect(area, shape_box);
         }
-        struct dpath path;
-        dpath_init(&path);
-        shape_path(&path, op, 0.0, 0.0);
-        uint32_t rgba = op->fill != UI_FILL_SOLID && op->stop_count > 0 ? op->stop_rgba[0] : op->rgba;
-        bool ok = fill_path(canvas, area, &path, rgba);
-        dpath_fini(&path);
-        return ok;
+        for (int i = 0; i < op->shadow_count; i++)
+            if (!op->shadow_inset[i] && !shape_shadow(canvas, op, i, area, false))
+                return false;
+        if (op->stroke > 0.0) {
+            if (fill_area.x0 < fill_area.x1 && fill_area.y0 < fill_area.y1 &&
+                    op->width > op->stroke && op->height > op->stroke) {
+                double inset = op->stroke / 2.0;
+                struct dpath path;
+                dpath_init(&path);
+                rounded_path(&path, op->x + inset, op->y + inset,
+                    op->width - op->stroke, op->height - op->stroke,
+                    fmax(0.0, op->radius - inset));
+                bool ok = stroke_path(canvas, fill_area, &path, op->stroke,
+                    DP_CAP_BUTT, DP_JOIN_MITER, op->rgba);
+                dpath_fini(&path);
+                if (!ok) return false;
+            }
+        } else if (fill_area.x0 < fill_area.x1 && fill_area.y0 < fill_area.y1) {
+            if (op->fill != UI_FILL_SOLID && op->stop_count >= 2) {
+                if (!shape_gradient(canvas, op, fill_area)) return false;
+            } else if (op->rgba & 0xffu) {
+                struct dpath path;
+                dpath_init(&path);
+                shape_path(&path, op, 0.0, 0.0);
+                bool ok = fill_path(canvas, fill_area, &path, op->rgba);
+                dpath_fini(&path);
+                if (!ok) return false;
+            }
+        }
+        for (int i = 0; i < op->shadow_count; i++)
+            if (op->shadow_inset[i] && !shape_shadow(canvas, op, i, fill_area, true))
+                return false;
+        return true;
     }
     case UI_OP_ARC: {
         struct dpath path;

@@ -1403,3 +1403,209 @@ void dp_composite_over(uint32_t *dst, int stride, struct drect rect,
         }
     }
 }
+
+struct dp_grad_stop {
+    double offset;
+    double a, r, g, b;
+};
+
+static double dp_ign(int x, int y)
+{
+    double v = 0.06711056 * (double)x + 0.00583715 * (double)y;
+    v -= floor(v);
+    v *= 52.9829189;
+    return v - floor(v);
+}
+
+static uint8_t dp_dither_u8(double v, double n, int max_val)
+{
+    int q = (int)floor(v + n);
+    if (q < 0) return 0;
+    if (q > max_val) return (uint8_t)max_val;
+    return (uint8_t)q;
+}
+
+static uint32_t dp_pack_dither(double a, double r, double g, double b, int x, int y)
+{
+    double n = dp_ign(x, y);
+    uint8_t a8 = dp_dither_u8(a, n, 255);
+    if (!a8) return 0;
+    uint8_t r8 = dp_dither_u8(r, n, a8);
+    uint8_t g8 = dp_dither_u8(g, n, a8);
+    uint8_t b8 = dp_dither_u8(b, n, a8);
+    return ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) | ((uint32_t)g8 << 8) | (uint32_t)b8;
+}
+
+static bool dp_gradient_sample(const struct dp_grad_stop *stops, int count, double t,
+    int extend, double *oa, double *or_, double *og, double *ob)
+{
+    if (!isfinite(t)) return false;
+    switch (extend) {
+    case DP_EXTEND_NONE:
+        if (t < 0.0 || t > 1.0) return false;
+        break;
+    case DP_EXTEND_REPEAT:
+        t -= floor(t);
+        break;
+    case DP_EXTEND_REFLECT: {
+        double p = t - 2.0 * floor(0.5 * t);
+        t = p > 1.0 ? 2.0 - p : p;
+        break;
+    }
+    default:
+        break;
+    }
+    if (t < stops[0].offset) {
+        *oa = stops[0].a;
+        *or_ = stops[0].r;
+        *og = stops[0].g;
+        *ob = stops[0].b;
+        return true;
+    }
+    if (t >= stops[count - 1].offset) {
+        *oa = stops[count - 1].a;
+        *or_ = stops[count - 1].r;
+        *og = stops[count - 1].g;
+        *ob = stops[count - 1].b;
+        return true;
+    }
+    int idx = 0;
+    while (idx + 1 < count && stops[idx + 1].offset <= t)
+        idx++;
+    double span = stops[idx + 1].offset - stops[idx].offset;
+    double u = (t - stops[idx].offset) / span;
+    double inv = 1.0 - u;
+    *oa = stops[idx].a * inv + stops[idx + 1].a * u;
+    *or_ = stops[idx].r * inv + stops[idx + 1].r * u;
+    *og = stops[idx].g * inv + stops[idx + 1].g * u;
+    *ob = stops[idx].b * inv + stops[idx + 1].b * u;
+    return true;
+}
+
+void dp_paint_gradient(uint32_t *dst, int dst_stride, struct drect clip,
+    const struct dp_gradient *gradient, const struct dp_coverage *coverage,
+    int dst_w, int dst_h, int extents_x, int extents_y, int extents_w, int extents_h)
+{
+    if (!dst || !gradient || gradient->stop_count <= 0) return;
+    int nstops = gradient->stop_count;
+    if (nstops > DP_GRADIENT_STOPS) nstops = DP_GRADIENT_STOPS;
+    struct drect area = clip;
+    if (area.x0 < 0) area.x0 = 0;
+    if (area.y0 < 0) area.y0 = 0;
+    if (area.x1 > dst_w) area.x1 = dst_w;
+    if (area.y1 > dst_h) area.y1 = dst_h;
+    if (coverage && coverage->pixels) {
+        if (area.x0 < coverage->x) area.x0 = coverage->x;
+        if (area.y0 < coverage->y) area.y0 = coverage->y;
+    }
+    if (area.x0 >= area.x1 || area.y0 >= area.y1) return;
+
+    struct dp_grad_stop stops[DP_GRADIENT_STOPS];
+    for (int i = 0; i < nstops; i++) {
+        uint32_t c = gradient->stops[i].rgba;
+        double a = (double)(c & 0xffu);
+        double scale = a / 255.0;
+        stops[i].offset = gradient->stops[i].offset;
+        stops[i].a = a;
+        stops[i].r = (double)((c >> 24) & 0xffu) * scale;
+        stops[i].g = (double)((c >> 16) & 0xffu) * scale;
+        stops[i].b = (double)((c >> 8) & 0xffu) * scale;
+    }
+    for (int i = 1; i < nstops; i++) {
+        struct dp_grad_stop key = stops[i];
+        int j = i - 1;
+        while (j >= 0 && stops[j].offset > key.offset) {
+            stops[j + 1] = stops[j];
+            j--;
+        }
+        stops[j + 1] = key;
+    }
+
+    struct dp_pattern m = gradient->matrix;
+    if (m.xx == 0.0 && m.xy == 0.0 && m.yx == 0.0 && m.yy == 0.0)
+        m = (struct dp_pattern){ 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
+
+    if (!gradient->radial) {
+        double gdx = gradient->p2x - gradient->p1x;
+        double gdy = gradient->p2y - gradient->p1y;
+        double len2 = gdx * gdx + gdy * gdy;
+        double tx = 0.0, ty = 0.0, t0 = 0.0;
+        if (len2 > 1e-18) {
+            double ux = gdx / len2, uy = gdy / len2;
+            tx = m.xx * ux + m.yx * uy;
+            ty = m.xy * ux + m.yy * uy;
+            t0 = (m.x0 - gradient->p1x) * ux + (m.y0 - gradient->p1y) * uy;
+        }
+        for (int y = area.y0; y < area.y1; y++) {
+            uint32_t *row = dst + (size_t)y * (size_t)dst_stride;
+            const unsigned char *mask = coverage && coverage->pixels ?
+                coverage->pixels + (size_t)(y - coverage->y) * (size_t)coverage->stride +
+                (size_t)(area.x0 - coverage->x) : NULL;
+            double row_t = ty * ((double)y + 0.5) + t0 + tx * 0.5;
+            for (int x = area.x0; x < area.x1; x++) {
+                uint8_t cov = mask ? *mask++ : 0xffu;
+                if (!cov) continue;
+                double a, r, g, b;
+                if (!dp_gradient_sample(stops, nstops, row_t + tx * (double)x,
+                        gradient->extend, &a, &r, &g, &b))
+                    continue;
+                uint32_t src = dp_pack_dither(a, r, g, b, x, y);
+                if (!src) continue;
+                row[x] = dp_masked_over(row[x], src, cov);
+            }
+        }
+        return;
+    }
+
+    double cdx = gradient->p2x - gradient->p1x;
+    double cdy = gradient->p2y - gradient->p1y;
+    double dr = gradient->r2 - gradient->r1;
+    bool concentric = cdx == 0.0 && cdy == 0.0 && gradient->r1 == 0.0 && gradient->r2 > 0.0;
+    double inv_r2 = concentric ? 1.0 / gradient->r2 : 0.0;
+    double qa = cdx * cdx + cdy * cdy - dr * dr;
+
+    for (int y = area.y0; y < area.y1; y++) {
+        uint32_t *row = dst + (size_t)y * (size_t)dst_stride;
+        const unsigned char *mask = coverage && coverage->pixels ?
+            coverage->pixels + (size_t)(y - coverage->y) * (size_t)coverage->stride +
+            (size_t)(area.x0 - coverage->x) : NULL;
+        double base_px = m.xy * ((double)y + 0.5) + m.x0 - gradient->p1x + m.xx * 0.5;
+        double base_py = m.yy * ((double)y + 0.5) + m.y0 - gradient->p1y + m.yx * 0.5;
+        for (int x = area.x0; x < area.x1; x++) {
+            uint8_t cov = mask ? *mask++ : 0xffu;
+            if (!cov) continue;
+            double px = base_px + m.xx * (double)x;
+            double py = base_py + m.yx * (double)x;
+            double t;
+            if (concentric) {
+                t = sqrt(px * px + py * py) * inv_r2;
+            } else {
+                double qb = px * cdx + py * cdy + gradient->r1 * dr;
+                double qc = px * px + py * py - gradient->r1 * gradient->r1;
+                if (fabs(qa) < 1e-12) {
+                    if (fabs(qb) < 1e-12) continue;
+                    t = 0.5 * qc / qb;
+                    if (gradient->r1 + t * dr < 0.0) continue;
+                } else {
+                    double disc = qb * qb - qa * qc;
+                    if (disc < 0.0) continue;
+                    double root = sqrt(disc);
+                    double t1 = (qb + root) / qa;
+                    double t2 = (qb - root) / qa;
+                    bool v1 = gradient->r1 + t1 * dr >= 0.0;
+                    bool v2 = gradient->r1 + t2 * dr >= 0.0;
+                    if (v1 && v2) t = t1 > t2 ? t1 : t2;
+                    else if (v1) t = t1;
+                    else if (v2) t = t2;
+                    else continue;
+                }
+            }
+            double a, r, g, b;
+            if (!dp_gradient_sample(stops, nstops, t, gradient->extend, &a, &r, &g, &b))
+                continue;
+            uint32_t src = dp_pack_dither(a, r, g, b, x, y);
+            if (!src) continue;
+            row[x] = dp_masked_over(row[x], src, cov);
+        }
+    }
+}

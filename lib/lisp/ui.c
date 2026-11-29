@@ -17,7 +17,7 @@ enum ui_kind {
 };
 
 enum ui_word {
-    UW_START, UW_CENTER, UW_END, UW_STRETCH, UW_HORIZONTAL, UW_VERTICAL, UW_COUNT
+    UW_START, UW_CENTER, UW_END, UW_STRETCH, UW_HORIZONTAL, UW_VERTICAL, UW_INSET, UW_COUNT
 };
 
 static const char *const key_names[UK_COUNT] = {
@@ -33,7 +33,7 @@ static const char *const kind_names[UI_KIND_COUNT] = {
 };
 
 static const char *const word_names[UW_COUNT] = {
-    "START", "CENTER", "END", "STRETCH", "HORIZONTAL", "VERTICAL"
+    "START", "CENTER", "END", "STRETCH", "HORIZONTAL", "VERTICAL", "INSET"
 };
 
 static const uint8_t common_keys[] = {
@@ -263,7 +263,7 @@ static lisp_value ui_color(lisp_value value, bool nullable)
 
 static lisp_value ui_gradient(lisp_value value)
 {
-    ui_list(value, 14, ui.stops_text);
+    ui_list(value, 5 + 2 * UI_SHAPE_STOPS, ui.stops_text);
     lisp_value kind = CAR(value);
     bool linear = eql_value(kind, keyword("LINEAR"));
     if (!linear && !eql_value(kind, keyword("RADIAL")))
@@ -342,15 +342,21 @@ static lisp_value ui_shadow(lisp_value value)
     lisp_value head = NIL_VAL, last = NIL_VAL;
     for (lisp_value scan = value; consp(scan); scan = CDR(scan)) {
         lisp_value entry = CAR(scan);
-        ui_list(entry, 5, ui.shadow_text);
-        if (list_length(entry) != 5)
-            lisp_fail_format("UI shadows are (X Y BLUR SPREAD COLOR).", 0, NULL);
-        lisp_value shadow = NIL_VAL, tail = NIL_VAL;
+        ui_list(entry, 6, ui.shadow_text);
+        int64_t len = list_length(entry);
+        if (len != 5 && len != 6)
+            lisp_fail_format("UI shadows are (X Y BLUR SPREAD COLOR [:inset]).", 0, NULL);
         lisp_value numbers = entry;
+        bool inset = false;
+        if (len == 6 && eql_value(CAR(numbers), ui.words[UW_INSET])) {
+            inset = true;
+            numbers = CDR(numbers);
+        }
+        lisp_value shadow = NIL_VAL, tail = NIL_VAL;
         for (int i = 0; i < 4; i++) {
             lisp_value number = as_double(CAR(numbers));
-            if (i >= 2 && DBLVAL(number) < 0.0)
-                lisp_fail_format("UI shadow blur and spread are not negative.", 1, &number);
+            if (i == 2 && DBLVAL(number) < 0.0)
+                lisp_fail_format("UI shadow blur is not negative.", 1, &number);
             lisp_value cell = cons(number, NIL_VAL);
             if (nilp(shadow)) shadow = cell; else CDR(tail) = cell;
             tail = cell;
@@ -358,6 +364,17 @@ static lisp_value ui_shadow(lisp_value value)
         }
         lisp_value color = cons(ui_color(CAR(numbers), false), NIL_VAL);
         CDR(tail) = color;
+        tail = color;
+        numbers = CDR(numbers);
+        if (consp(numbers)) {
+            lisp_value mode = CAR(numbers);
+            if (eql_value(mode, ui.words[UW_INSET]) || mode == T_VAL)
+                inset = true;
+            else if (!nilp(mode))
+                lisp_fail_format("UI shadows are (X Y BLUR SPREAD COLOR [:inset]).", 0, NULL);
+        }
+        if (inset)
+            CDR(tail) = cons(ui.words[UW_INSET], NIL_VAL);
         lisp_value wrapper = cons(shadow, NIL_VAL);
         if (nilp(head)) head = wrapper; else CDR(last) = wrapper;
         last = wrapper;

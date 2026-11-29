@@ -60,6 +60,7 @@ struct ui_shape {
     int shadow_count;
     double shadow[UI_SHAPE_SHADOWS][4];
     uint32_t shadow_rgba[UI_SHAPE_SHADOWS];
+    uint8_t shadow_inset[UI_SHAPE_SHADOWS];
     const double *points;
     long point_count;
 };

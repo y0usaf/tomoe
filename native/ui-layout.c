@@ -360,6 +360,7 @@ struct ui_draw {
     uint32_t stop_rgba[UI_SHAPE_STOPS];
     double shadow[UI_SHAPE_SHADOWS][4];
     uint32_t shadow_rgba[UI_SHAPE_SHADOWS];
+    uint8_t shadow_inset[UI_SHAPE_SHADOWS];
     double *points;
     long point_count;
 };
@@ -468,17 +469,30 @@ static bool fill_gradient(struct ui_draw *op, pv background) {
     return true;
 }
 
-static void fill_shadows(struct ui_draw *op, pv shadow) {
+static void fill_shadows(struct ui_draw *op, pv shadow, double scale) {
     for (pv entry = shadow; pv_consp(entry); entry = pv_cdr(entry)) {
         if (op->shadow_count >= UI_SHAPE_SHADOWS) break;
         pv field = pv_car(entry);
-        double *box = op->shadow[op->shadow_count];
-        for (int i = 0; i < 4 && pv_consp(field); i++) {
-            box[i] = pv_get_double(pv_car(field));
+        bool inset = false;
+        if (pv_consp(field) && keyword_is(pv_car(field), "INSET")) {
+            inset = true;
             field = pv_cdr(field);
         }
-        if (!pv_consp(field)) break;
+        double *box = op->shadow[op->shadow_count];
+        int count = 0;
+        for (; count < 4 && pv_consp(field); count++) {
+            box[count] = scale * pv_get_double(pv_car(field));
+            field = pv_cdr(field);
+        }
+        if (count < 4 || !pv_consp(field)) break;
         op->shadow_rgba[op->shadow_count] = (uint32_t)pv_get_uint(pv_car(field));
+        field = pv_cdr(field);
+        if (pv_consp(field)) {
+            pv mode = pv_car(field);
+            if (keyword_is(mode, "INSET") || (!pv_nilp(mode) && !pv_keywordp(mode)))
+                inset = true;
+        }
+        op->shadow_inset[op->shadow_count] = inset ? 1 : 0;
         op->shadow_count++;
     }
 }
@@ -507,7 +521,7 @@ static struct ui_draw *fill_shape(struct ui_builder *builder, double x, double y
     } else if (!pv_nilp(background)) {
         op->rgba = (uint32_t)pv_get_uint(background);
     }
-    if (pv_consp(shadow)) fill_shadows(op, shadow);
+    if (pv_consp(shadow)) fill_shadows(op, shadow, builder->scale);
     if (!(op->rgba & 0xff) && op->stop_count == 0 && op->shadow_count == 0) {
         builder->draw_count--;
         return NULL;
@@ -670,8 +684,9 @@ static void place_node(struct ui_builder *builder, struct ui_lnode *node,
     }
     if (clip.width > 0 && clip.height > 0) {
         add_hit(builder, node, clip);
-        fill_rect(builder, box, plist_get(tree, "BACKGROUND"), plist_get(tree, "SHADOW"),
-                  radius, 0, &clip);
+        pv shadow = plist_get(tree, "SHADOW");
+        fill_rect(builder, box, plist_get(tree, "BACKGROUND"), shadow,
+                  radius, 0, pv_consp(shadow) ? &inherited : &clip);
         if (border > 0)
             fill_rect(builder, box, plist_get(tree, "BORDER-COLOR"), pv_nil(),
                       radius, border, &clip);
@@ -1494,6 +1509,7 @@ static bool stage_surface(pv plan, const char **failed_owner, char *message, siz
             memcpy(shape.stop_rgba, op->stop_rgba, sizeof(op->stop_rgba));
             memcpy(shape.shadow, op->shadow, sizeof(op->shadow));
             memcpy(shape.shadow_rgba, op->shadow_rgba, sizeof(op->shadow_rgba));
+            memcpy(shape.shadow_inset, op->shadow_inset, sizeof(op->shadow_inset));
             shape.points = op->points;
             shape.point_count = op->point_count;
             ok = tomoe_present_ui_shape(ui_server, &shape);
