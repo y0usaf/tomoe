@@ -10,7 +10,7 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      pkgsFor = nixpkgs.lib.genAttrs systems (system: import nixpkgs { inherit system; });
+      pkgsFor = nixpkgs.lib.genAttrs systems (system: nixpkgs.legacyPackages.${system});
       version = "0.1.0";
       packageFrom =
         root: pkgs:
