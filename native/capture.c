@@ -752,7 +752,8 @@ static void serve_session(struct tomoe *s, struct session *session, struct outpu
     enum wl_output_transform transform = WL_OUTPUT_TRANSFORM_NORMAL;
     struct box box = { 0, 0, width, height };
     if (session->source.kind == SOURCE_OUTPUT) {
-        struct buffer *source = session->cursors || scanout ? committed : o->capture_buffer;
+        struct buffer *source = scanout ? committed :
+            session->cursors ? (o->presented_has_cursor ? committed : NULL) : o->capture_buffer;
         if (!source) {
             screen_schedule_frame(o->screen);
             return;
@@ -1162,6 +1163,25 @@ bool capture_wants_cursorless(struct output *o) {
     return false;
 }
 
+bool capture_cursorless_only(const struct output *o) {
+    if (!o) return false;
+    bool cursorless = false;
+    struct copy_frame *frame;
+    wl_list_for_each(frame, &o->server->copy_frames, link) {
+        if (frame->output != o->screen || !frame->buffer) continue;
+        if (frame->cursor) return false;
+        cursorless = true;
+    }
+    struct session *session;
+    wl_list_for_each(session, &o->server->capture_sessions, link) {
+        if (session->cursor || session->source.kind != SOURCE_OUTPUT ||
+                session->source.id != o->id) continue;
+        if (session->cursors) return false;
+        cursorless = true;
+    }
+    return cursorless;
+}
+
 void capture_serve(struct output *o, struct buffer *committed, bool scanout) {
     struct tomoe *s = o->server;
     struct timespec now;
@@ -1183,7 +1203,8 @@ void capture_serve(struct output *o, struct buffer *committed, bool scanout) {
     struct copy_frame *frame, *next;
     wl_list_for_each_safe(frame, next, &s->copy_frames, link) {
         if (frame->output != o->screen || !frame->buffer || !copy_due(frame, o)) continue;
-        struct buffer *source = frame->cursor || scanout ? committed : o->capture_buffer;
+        struct buffer *source = scanout ? committed :
+            frame->cursor ? (o->presented_has_cursor ? committed : NULL) : o->capture_buffer;
         if (!source) {
             screen_schedule_frame(o->screen);
             continue;

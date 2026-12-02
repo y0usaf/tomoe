@@ -492,6 +492,15 @@ void finish_output_capture(struct output *o) {
     buffer_unlock(o->capture_buffer);
     o->capture_buffer = NULL;
 }
+void output_capture_reset(struct output *o) {
+    for (size_t i = 0; i < 2; i++) {
+        if (o->capture_slots[i]) buffer_drop(o->capture_slots[i]);
+        o->capture_slots[i] = NULL;
+        o->capture_frames[i] = 0;
+    }
+    o->capture_width = o->capture_height = 0;
+    o->capture_next = 0;
+}
 
 void finish_captures(struct tomoe *s) {
     struct output *o;
@@ -616,7 +625,7 @@ static size_t ring_slot(const struct ring *ring, const struct buffer *buffer) {
     while (slot < RING_SLOTS && ring->slots[slot] != buffer) slot++;
     return slot;
 }
-static bool cursor_record_ops(struct output *o, const struct frame *data,
+static bool cursor_record_ops(struct output *o, const struct frame *data, bool cursors,
         struct region *changed, bool *complete) {
     struct frame record = *data;
     record.pass = render_record(o->server->renderer, data->buffer, &o->cursor_spare_ops);
@@ -624,7 +633,7 @@ static bool cursor_record_ops(struct output *o, const struct frame *data,
         *complete = false;
         return false;
     }
-    render_cursor(o, &record, NULL);
+    if (cursors) render_cursor(o, &record, NULL);
     *complete = pass_submit(record.pass) &&
         oplist_damage(&o->cursor_ops, &o->cursor_spare_ops, changed);
     struct oplist old = o->cursor_ops;
@@ -633,7 +642,7 @@ static bool cursor_record_ops(struct output *o, const struct frame *data,
     return true;
 }
 static bool scene_record_ops(struct output *o, const struct frame *data, bool locked,
-        struct region *changed, bool *complete) {
+        bool cursors, struct region *changed, bool *complete) {
     struct frame record = *data;
     record.pass = render_record(o->server->renderer, data->buffer, &o->spare_ops);
     if (!record.pass) {
@@ -652,7 +661,7 @@ static bool scene_record_ops(struct output *o, const struct frame *data, bool lo
     struct region cursor;
     region_init(&cursor);
     bool cursor_complete = false;
-    bool cursor_recorded = cursor_record_ops(o, data, &cursor, &cursor_complete);
+    bool cursor_recorded = cursor_record_ops(o, data, cursors, &cursor, &cursor_complete);
     bool whole = scene_complete && cursor_recorded && cursor_complete;
     if (whole) region_union(changed, changed, &cursor);
     region_fini(&cursor);
@@ -693,7 +702,8 @@ static void scene_expand_clip(const struct output *o, const struct buffer *buffe
     }
 }
 static bool scene_commit_damage(struct output *o, const struct buffer *buffer,
-        const struct region *changed, struct region *clip, bool complete, size_t ops_len) {
+        uint64_t *slot_frame, const struct region *changed, struct region *clip,
+        bool complete, size_t ops_len) {
     size_t history = sizeof(o->damage) / sizeof(o->damage[0]);
     uint64_t frame = ++o->frames;
     uint64_t seq = ++o->damage_seq;
@@ -703,9 +713,10 @@ static bool scene_commit_damage(struct output *o, const struct buffer *buffer,
         region_fini(slot_damage);
         region_init_rect(slot_damage, 0, 0, buffer->width, buffer->height);
     }
-    size_t slot = ring_slot(&o->ring, buffer);
-    uint64_t rendered = slot < RING_SLOTS ? o->ring.frames[slot] : 0;
-    if (slot < RING_SLOTS) o->ring.frames[slot] = seq;
+    size_t slot = slot_frame ? RING_SLOTS : ring_slot(&o->ring, buffer);
+    uint64_t rendered = slot_frame ? *slot_frame : slot < RING_SLOTS ? o->ring.frames[slot] : 0;
+    if (slot_frame) *slot_frame = seq;
+    else if (slot < RING_SLOTS) o->ring.frames[slot] = seq;
     o->drawn.frame = frame;
     o->drawn.age = rendered ? seq - rendered : 0;
     o->drawn.ops = ops_len;
@@ -716,17 +727,19 @@ static bool scene_commit_damage(struct output *o, const struct buffer *buffer,
     return true;
 }
 static bool scene_damage(struct output *o, const struct frame *data, bool locked,
-        struct region *changed, struct region *clip, bool *recorded) {
+        bool cursors, uint64_t *slot_frame, struct region *changed, struct region *clip,
+        bool *recorded) {
     bool complete = false;
-    if (!scene_record_ops(o, data, locked, changed, &complete)) return false;
+    if (!scene_record_ops(o, data, locked, cursors, changed, &complete)) return false;
     *recorded = complete;
-    return scene_commit_damage(o, data->buffer, changed, clip, complete,
+    return scene_commit_damage(o, data->buffer, slot_frame, changed, clip, complete,
         o->ops.len + o->cursor_ops.len);
 }
 static bool render_scene_prepared(struct output *o, struct buffer *buffer,
         const struct screen_state *state, const struct presentation *plan,
         bool cursors, bool chrome, bool track, const struct plane_assignment *planes,
-        bool pre_recorded, bool pre_complete, const struct region *pre_changed) {
+        bool pre_recorded, bool pre_complete, const struct region *pre_changed,
+        uint64_t *slot_frame, bool record_cursors, bool *out_complete) {
     struct screen *output = o->screen;
     struct tomoe *s = o->server;
     struct timeline *signal = NULL;
@@ -757,13 +770,15 @@ static bool render_scene_prepared(struct output *o, struct buffer *buffer,
     if (pre_recorded) {
         if (pre_changed) region_copy(&changed, pre_changed);
         recorded = pre_complete;
-        partial = track && scene_commit_damage(o, buffer, &changed, &clip, pre_complete,
-            o->ops.len + o->cursor_ops.len);
+        partial = track && scene_commit_damage(o, buffer, slot_frame, &changed, &clip,
+            pre_complete, o->ops.len + o->cursor_ops.len);
     } else if (track) {
-        partial = scene_damage(o, &data, locked, &changed, &clip, &recorded);
+        partial = scene_damage(o, &data, locked, record_cursors, slot_frame, &changed,
+            &clip, &recorded);
         if (ui_animate_active(o, data.sample, ui_moved, true, recorded)) moving = true;
         o->animating = o->animating || moving;
     }
+    if (out_complete) *out_complete = recorded;
     size_t slot = track ? ring_slot(&o->ring, buffer) : RING_SLOTS;
     uint64_t plane_shape = planes && planes->count ? (planes->shape | 1) : 0;
     bool highlight = track && debug_damage();
@@ -777,6 +792,7 @@ static bool render_scene_prepared(struct output *o, struct buffer *buffer,
     }
     struct pass *pass = render_begin(s->renderer, buffer, signal, s->render_point);
     if (!pass) {
+        if (slot_frame) *slot_frame = 0;
         if (slot < RING_SLOTS) {
             o->ring.frames[slot] = 0;
             o->ring.plane_shapes[slot] = 0;
@@ -792,7 +808,8 @@ static bool render_scene_prepared(struct output *o, struct buffer *buffer,
         for (size_t i = 0; i < planes->count; i++)
             if (!planes->item[i].underlay) skipped = true;
     }
-    if (track && recorded && !highlight && !o->planes.changed && !(planes && planes->count)) {
+    if (track && recorded && !highlight && !o->planes.changed && !(planes && planes->count) &&
+            (cursors || !o->presented_has_cursor)) {
         struct buffer *prev = o->presented[0];
         size_t prev_slot = prev ? ring_slot(&o->ring, prev) : RING_SLOTS;
         if (prev && prev != buffer && prev->width == buffer->width &&
@@ -852,6 +869,7 @@ static bool render_scene_prepared(struct output *o, struct buffer *buffer,
         .color = { 0.25f, 0, 0.25f, 0.25f }, .clip = &changed });
     bool success = pass_submit(pass);
     if (success) tomoe_note_activity(s);
+    if (!success && slot_frame) *slot_frame = 0;
     if (slot < RING_SLOTS) {
         if (success) o->ring.plane_shapes[slot] = plane_shape;
         else {
@@ -876,7 +894,69 @@ static bool render_scene_buffer(struct output *o, struct buffer *buffer,
         const struct screen_state *state, const struct presentation *plan,
         bool cursors, bool chrome, bool track, const struct plane_assignment *planes) {
     return render_scene_prepared(o, buffer, state, plan, cursors, chrome, track, planes,
-        false, false, NULL);
+        false, false, NULL, NULL, cursors, NULL);
+}
+static struct buffer *capture_slot_take(struct tomoe *s, struct output *o,
+        struct ring *ring, size_t *out_slot) {
+    if (o->capture_width != ring->width || o->capture_height != ring->height) {
+        output_capture_reset(o);
+        o->capture_width = ring->width;
+        o->capture_height = ring->height;
+    }
+    size_t idx = o->capture_next;
+    for (size_t k = 0; k < 2; k++) {
+        size_t i = (idx + k) & 1;
+        if (o->capture_slots[i] && o->capture_slots[i]->n_locks == 0) {
+            o->capture_next = i ^ 1;
+            *out_slot = i;
+            return buffer_lock(o->capture_slots[i]);
+        }
+    }
+    for (size_t k = 0; k < 2; k++) {
+        size_t i = (idx + k) & 1;
+        if (!o->capture_slots[i]) {
+            o->capture_slots[i] = ring_create(s, ring);
+            if (!o->capture_slots[i]) return NULL;
+            o->capture_frames[i] = 0;
+            o->capture_next = i ^ 1;
+            *out_slot = i;
+            return buffer_lock(o->capture_slots[i]);
+        }
+    }
+    return NULL;
+}
+static bool render_cursor_overlay(struct output *o, struct buffer *dst,
+        struct buffer *src, const struct screen_state *state,
+        const struct presentation *plan) {
+    struct tomoe *s = o->server;
+    struct screen *output = o->screen;
+    struct timeline *signal = NULL;
+    if (fenced(output)) {
+        if (!s->render_timeline)
+            s->render_timeline = timeline_create(render_drm_fd(s->renderer));
+        if ((signal = s->render_timeline)) ++s->render_point;
+    }
+    struct pass *pass = render_begin(s->renderer, dst, signal, s->render_point);
+    if (!pass) return false;
+    struct region full;
+    region_init_rect(&full, 0, 0, dst->width, dst->height);
+    bool ok = pass_copy_buffer(pass, src, &full);
+    region_fini(&full);
+    if (ok) {
+        const struct presentation_output *planned = plan ? presentation_output_for(plan, output) : NULL;
+        struct frame data = { .server = s, .pass = pass, .x = planned ? planned->box.x : o->x,
+            .y = planned ? planned->box.y : o->y, .buffer = dst,
+            .transform = (state->committed & SCREEN_TRANSFORM) ? state->transform : output->transform,
+            .width = dst->width, .height = dst->height,
+            .view_x = plan ? plan->view_x : s->view_x,
+            .view_y = plan ? plan->view_y : s->view_y,
+            .zoom = plan ? plan->view_zoom : s->view_zoom,
+            .sample = o->sample > 0 ? o->sample : animation_now(),
+            .focused = plan ? plan->focused : s->focused };
+        transform_coords(data.transform, &data.width, &data.height);
+        render_cursor(o, &data, plan);
+    }
+    return pass_submit(pass) && ok;
 }
 
 bool render_output_buffer(struct output *o, struct buffer *buffer) {
@@ -900,6 +980,7 @@ bool render_presentation(struct output *o, struct screen_state *state,
         ring = &o->ring;
         if (ring->width != output->width || ring->height != output->height) {
             o->drawn_buffer = NULL;
+            output_capture_reset(o);
             if (!ring_configure(s, ring, output, output->width, output->height,
                     ring->implicit)) return false;
         }
@@ -908,13 +989,15 @@ bool render_presentation(struct output *o, struct screen_state *state,
         refresh_scene(s);
         pointer_sync_cursors(s);
     }
+    bool omit_cursor = track && output->kind == SCREEN_HEADLESS && capture_cursorless_only(o);
+    bool draw_cursors = !omit_cursor;
+    if (omit_cursor && cursor_glass_holds(s, output)) cursor_glass_release(s);
     bool pre_recorded = false, pre_complete = false;
     struct region pre_changed;
     region_init(&pre_changed);
     if (track && !o->planes.changed && !o->gamma_dirty &&
             o->presented[0] && o->presented[0]->width == output->width &&
-            o->presented[0]->height == output->height &&
-            !capture_wants_cursorless(o) && !debug_damage()) {
+            o->presented[0]->height == output->height && !debug_damage()) {
         struct frame probe = { .server = s, .x = o->x, .y = o->y,
             .buffer = o->presented[0], .planes = o->planes.count ? &o->planes : NULL,
             .transform = (state->committed & SCREEN_TRANSFORM) ?
@@ -929,19 +1012,37 @@ bool render_presentation(struct output *o, struct screen_state *state,
         bool ui_moved = ui_animate_step(s, probe.sample);
         if (screenshot_animate(s, probe.sample)) moving = true;
         if (cursor_motion_advance(s, animation_now())) moving = true;
-        if (scene_record_ops(o, &probe, locked, &pre_changed, &pre_complete))
+        if (scene_record_ops(o, &probe, locked, draw_cursors, &pre_changed, &pre_complete))
             pre_recorded = true;
         if (ui_animate_active(o, probe.sample, ui_moved, true, pre_recorded && pre_complete))
             moving = true;
         o->animating = moving;
-        if (pre_recorded && !moving && pre_complete && !region_not_empty(&pre_changed)) {
+        bool want_cursorless = capture_wants_cursorless(o);
+        struct buffer *reused_buf = o->drawn_buffer && ring_slot(&o->ring, o->drawn_buffer) < RING_SLOTS ?
+            o->drawn_buffer : o->presented[0];
+        struct buffer *reused_cap = NULL;
+        if (want_cursorless && !o->planes.count) {
+            if (!o->presented_has_cursor || (pre_complete && o->cursor_ops.len == 0))
+                reused_cap = reused_buf;
+            else {
+                for (size_t c = 0; c < 2; c++) {
+                    if (o->capture_slots[c] && o->capture_frames[c] == o->damage_seq) {
+                        reused_cap = o->capture_slots[c];
+                        break;
+                    }
+                }
+            }
+        }
+        if (pre_recorded && !moving && pre_complete && !region_not_empty(&pre_changed) &&
+                o->presented_has_cursor == draw_cursors && (!want_cursorless || reused_cap)) {
             o->frames++;
             o->reused++;
             o->reused_present = true;
             o->drawn.age = 0;
             o->drawn.pixels = 0;
             o->drawn.ops = 0;
-            screen_state_set_buffer(state, o->drawn_buffer && ring_slot(&o->ring, o->drawn_buffer) < RING_SLOTS ? o->drawn_buffer : o->presented[0]);
+            if (want_cursorless) o->capture_buffer = buffer_lock(reused_cap);
+            screen_state_set_buffer(state, reused_buf);
             if (s->render_timeline && fenced(output) && o->presented_point)
                 screen_state_set_wait_timeline(state, s->render_timeline, o->presented_point);
             region_fini(&pre_changed);
@@ -958,19 +1059,56 @@ bool render_presentation(struct output *o, struct screen_state *state,
         region_fini(&pre_changed);
         return false;
     }
-    bool success = render_scene_prepared(o, buffer, state, plan, true, true, track,
-        o->planes.count && track ? &o->planes : NULL,
-        pre_recorded, pre_complete, &pre_changed);
+    bool want_cursorless = track && capture_wants_cursorless(o);
+    bool split_cursorless = want_cursorless && draw_cursors && !o->planes.count &&
+        (!pre_recorded || !pre_complete || o->cursor_ops.len > 0);
+    bool success = false;
+    if (split_cursorless) {
+        size_t cslot = 0;
+        struct buffer *capture = capture_slot_take(s, o, ring, &cslot);
+        if (capture) {
+            success = render_scene_prepared(o, capture, state, plan, false, true, track,
+                NULL,
+                pre_recorded, pre_complete, &pre_changed, &o->capture_frames[cslot], true, NULL);
+            if (success) {
+                success = render_cursor_overlay(o, buffer, capture, state, plan);
+                if (success) o->capture_buffer = buffer_lock(capture);
+                else o->capture_frames[cslot] = 0;
+                size_t bslot = ring_slot(&o->ring, buffer);
+                if (bslot < RING_SLOTS) {
+                    o->ring.frames[bslot] = success ? o->damage_seq : 0;
+                    o->ring.plane_shapes[bslot] = 0;
+                }
+            }
+            if (!success && track) o->ops.lost = true;
+            buffer_unlock(capture);
+        } else if (pre_recorded) {
+            scene_discard_record(o);
+        }
+    } else {
+        bool rendered_complete = false;
+        success = render_scene_prepared(o, buffer, state, plan, draw_cursors, true, track,
+            o->planes.count && track ? &o->planes : NULL,
+            pre_recorded, pre_complete, &pre_changed, NULL, draw_cursors, &rendered_complete);
+        if (success && track && capture_wants_cursorless(o)) {
+            if (!o->planes.count && (!draw_cursors || (rendered_complete && o->cursor_ops.len == 0))) {
+                o->capture_buffer = buffer_lock(buffer);
+            } else {
+                size_t cslot = 0;
+                struct buffer *capture = capture_slot_take(s, o, ring, &cslot);
+                if (capture) {
+                    o->capture_frames[cslot] = 0;
+                    if (render_scene_buffer(o, capture, state, plan, false, true, false, NULL))
+                        o->capture_buffer = buffer_lock(capture);
+                    buffer_unlock(capture);
+                }
+            }
+        }
+    }
     region_fini(&pre_changed);
     uint64_t render_point = s->render_point;
     if (success) {
-        if (capture_wants_cursorless(o)) {
-            struct buffer *capture = ring_create(s, ring);
-            if (capture && render_scene_buffer(o, capture, state, plan, false, true, false, NULL)) {
-                o->capture_buffer = buffer_lock(capture);
-            }
-            buffer_drop(capture);
-        }
+        if (track) o->presented_has_cursor = draw_cursors;
         screen_state_set_buffer(state, buffer);
         if (track) o->drawn_buffer = buffer;
         if (s->render_timeline && fenced(output)) {

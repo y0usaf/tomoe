@@ -632,6 +632,7 @@ static bool glass_admits(struct tomoe *s, const struct output *o) {
     return s->settings.cursor_glass_enabled && o && output_is_active(o) &&
         o->screen->transform == WL_OUTPUT_TRANSFORM_NORMAL && !o->scanout &&
         !o->planes.count && (o->screen->hardware_cursor || !o->screen->impl->cursor) &&
+        !(o->screen->kind == SCREEN_HEADLESS && capture_cursorless_only(o)) &&
         !s->cursor_hidden && image->buffer && image->texture &&
         (!s->cursor_surface || s->cursor_surface->current.alpha == UINT32_MAX) &&
         cursor_motion_rest(s);

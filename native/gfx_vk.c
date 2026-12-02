@@ -4595,7 +4595,8 @@ void gfx_blur_passes(struct render *r, struct gfx_level *const *levels, int pass
 }
 
 void gfx_backdrop_grab(struct render *r, struct buffer *buffer, const struct gfx_level *level,
-        struct box need, const struct box *shown, const struct box *clear, int count) {
+        struct box need, const struct box *shown, int shown_count, const struct box *clear,
+        int count) {
     struct vk *v = V(r);
     struct vk_image *source = import(v, buffer), *dest = level_image(level);
     if (!source || !dest || !image_use(v, source)) return;
@@ -4629,21 +4630,76 @@ void gfx_backdrop_grab(struct render *r, struct buffer *buffer, const struct gfx
             vkCmdClearAttachments(v->open->main, 1, &attachment, 1, &rect);
         }
     }
-    if (shown) {
+    if (shown && shown_count > 0) {
         VkCommandBuffer cb = transfer_begin(v);
-        int sx = shown->x, sy = shown->y, dx = shown->x - need.x, dy = shown->y - need.y;
-        int w = shown->width, h = shown->height;
-        if (cb && clip_copy(&sx, &sy, &dx, &dy, &w, &h, source, dest)) {
-            if (can_copy_image(source, dest)) {
-                VkImageCopy region = copy_region(sx, sy, dx, dy, w, h);
-                vkCmdCopyImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
-                    VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-            } else {
-                VkImageBlit region = blit_region(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h);
-                vkCmdBlitImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
-                    VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
+        if (cb) {
+            struct rect clipped_stack[COPY_STACK];
+            struct rect *clipped = shown_count > COPY_STACK ?
+                malloc((size_t)shown_count * sizeof(*clipped)) : clipped_stack;
+            int kept = 0;
+            if (clipped) {
+                for (int i = 0; i < shown_count; i++) {
+                    int sx = shown[i].x, sy = shown[i].y;
+                    int dx = shown[i].x - need.x, dy = shown[i].y - need.y;
+                    int w = shown[i].width, h = shown[i].height;
+                    if (clip_copy(&sx, &sy, &dx, &dy, &w, &h, source, dest))
+                        clipped[kept++] = (struct rect){ dx, dy, dx + w, dy + h };
+                }
             }
-            blit_barrier(v, cb);
+            struct region merged;
+            bool use_merged = kept > 1 && rects_overlap(clipped, kept);
+            const struct rect *rects = clipped;
+            int rcount = kept;
+            if (use_merged) {
+                region_init(&merged);
+                for (int i = 0; i < kept; i++)
+                    region_union_rect(&merged, &merged, clipped[i].x1, clipped[i].y1,
+                        (uint32_t)(clipped[i].x2 - clipped[i].x1),
+                        (uint32_t)(clipped[i].y2 - clipped[i].y1));
+                rects = region_rectangles(&merged, &rcount);
+            }
+            bool direct = can_copy_image(source, dest);
+            VkImageCopy copies[COPY_STACK];
+            VkImageBlit blits[COPY_STACK];
+            uint32_t queued = 0;
+            bool transferred = false;
+            for (int i = 0; i < rcount; i++) {
+                int dx = rects[i].x1, dy = rects[i].y1;
+                int w = rects[i].x2 - dx, h = rects[i].y2 - dy;
+                int sx = dx + need.x, sy = dy + need.y;
+                if (direct) {
+                    copies[queued++] = copy_region(sx, sy, dx, dy, w, h);
+                    if (queued == COPY_STACK) {
+                        vkCmdCopyImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL,
+                            dest->image, VK_IMAGE_LAYOUT_GENERAL, queued, copies);
+                        queued = 0;
+                        transferred = true;
+                    }
+                } else {
+                    blits[queued++] = blit_region(sx, sy, sx + w, sy + h,
+                        dx, dy, dx + w, dy + h);
+                    if (queued == COPY_STACK) {
+                        vkCmdBlitImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL,
+                            dest->image, VK_IMAGE_LAYOUT_GENERAL, queued, blits,
+                            VK_FILTER_NEAREST);
+                        queued = 0;
+                        transferred = true;
+                    }
+                }
+            }
+            if (queued) {
+                if (direct)
+                    vkCmdCopyImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL,
+                        dest->image, VK_IMAGE_LAYOUT_GENERAL, queued, copies);
+                else
+                    vkCmdBlitImage(cb, source->image, VK_IMAGE_LAYOUT_GENERAL,
+                        dest->image, VK_IMAGE_LAYOUT_GENERAL, queued, blits,
+                        VK_FILTER_NEAREST);
+                transferred = true;
+            }
+            if (use_merged) region_fini(&merged);
+            if (clipped != clipped_stack) free(clipped);
+            if (transferred) blit_barrier(v, cb);
         }
     }
     rendering_end(v);

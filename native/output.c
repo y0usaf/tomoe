@@ -1040,6 +1040,7 @@ static const char *commit_outputs(struct tomoe *s,
         wl_list_for_each(o, &s->outputs, link) {
             if (o->screen != states[i].output) continue;
             o->drawn_buffer = NULL;
+            output_capture_reset(o);
             ring_finish(&o->ring);
             o->ring = rings[i];
             ring_reserve(s, &o->ring);
@@ -1448,6 +1449,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     struct tomoe *s = o->server;
     struct screen *wlr = o->screen;
     finish_output_capture(o);
+    output_capture_reset(o);
     buffer_unlock(o->presented[0]);
     buffer_unlock(o->presented[1]);
     o->drawn_buffer = NULL;

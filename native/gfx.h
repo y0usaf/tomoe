@@ -161,7 +161,8 @@ bool gfx_blur_direct(struct render *r, struct buffer *buffer, struct box grown, 
     struct gfx_level *const *levels, int passes, double offset, const struct region *down,
     const struct region *up, float noise, float vibrancy);
 void gfx_backdrop_grab(struct render *r, struct buffer *buffer, const struct gfx_level *level,
-    struct box need, const struct box *shown, const struct box *clear, int count);
+    struct box need, const struct box *shown, int shown_count, const struct box *clear,
+    int count);
 void gfx_shader_draw(struct pass *pass, struct gfx_prog *p, const struct gfx_shader_params *sp,
     const float pos[8], const float local[8]);
 void gfx_glass_draw(struct pass *pass, struct gfx_prog *p, struct texture *map,

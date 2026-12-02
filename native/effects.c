@@ -39,7 +39,8 @@ struct effects {
     struct gfx_level backdrop;
     struct chain glass, frost[FROST_CHAINS];
     int frost_last;
-    uint64_t stamp, blurs, reused, frost_stamp, frost_done;
+    uint64_t stamp, blurs, reused, frost_stamp, frost_done, beneath_done;
+    struct box beneath_need;
     int64_t scratch_used, glass_used;
     struct {
         uint8_t *seen;
@@ -480,6 +481,7 @@ void effects_forget(struct tomoe *s) {
     for (size_t i = 0; i < BLUR_CHAINS; i++) s->effects->chains[i].key = 0;
     for (int i = 0; i < FROST_CHAINS; i++) s->effects->frost[i].key = 0;
     s->effects->frost_done = 0;
+    s->effects->beneath_done = 0;
 }
 
 void effects_counters(struct tomoe *s, uint64_t *blurs, uint64_t *reused) {
@@ -768,17 +770,81 @@ void effect_blur(struct frame *f, struct fbox area, double radius, int passes,
 
 enum { BENEATH_REACH = 32 };
 
-static bool backdrop(struct frame *f, struct fbox box, struct box covered, float beneath[4]) {
+static bool backdrop(struct frame *f, struct fbox box, struct box covered,
+        const struct shader_inputs *inputs, const struct region *frame_clip,
+        float beneath[4]) {
     struct effects *e = f->server->effects;
-    struct box need = { covered.x - BENEATH_REACH, covered.y - BENEATH_REACH,
-        covered.width + 2 * BENEATH_REACH, covered.height + 2 * BENEATH_REACH };
-    if (!e || need.width < 1 || need.height < 1) return false;
+    if (!e) return false;
+    uint64_t stamp = inputs ? inputs->frost_stamp : 0;
+    if (stamp && inputs && inputs->frost_ring && e->beneath_done == stamp &&
+            gfx_level_live(&e->backdrop)) {
+        beneath[0] = e->beneath_need.x - box.x;
+        beneath[1] = box.y + box.height - e->beneath_need.y;
+        beneath[2] = 1.0 / e->backdrop.width;
+        beneath[3] = -1.0 / e->backdrop.height;
+        return true;
+    }
+    struct box bounds = { 0, 0, f->buffer->width, f->buffer->height };
+    struct box shown_list[BLUR_SAMPLES];
+    int shown_count = 0;
+    struct box need = { 0 };
+    bool have_need = false;
+    bool batched = stamp && inputs && inputs->frost_ring &&
+        f->transform == WL_OUTPUT_TRANSFORM_NORMAL;
+    if (batched) {
+        int n = 0;
+        const struct rect *rects = region_rectangles(inputs->frost_ring, &n);
+        if (n > BLUR_SAMPLES) {
+            rects = region_extents(inputs->frost_ring);
+            n = 1;
+        }
+        for (int i = 0; i < n; i++) {
+            struct box part = covering(f, (struct fbox){ box.x + rects[i].x1,
+                box.y + rects[i].y1, rects[i].x2 - rects[i].x1,
+                rects[i].y2 - rects[i].y1 });
+            if (frame_clip) {
+                struct rect pr = { part.x, part.y, part.x + part.width,
+                    part.y + part.height };
+                if (region_contains_rectangle(frame_clip, &pr) == REGION_OUT) continue;
+            }
+            struct box sn = { part.x - BENEATH_REACH, part.y - BENEATH_REACH,
+                part.width + 2 * BENEATH_REACH, part.height + 2 * BENEATH_REACH };
+            if (!have_need) {
+                need = sn;
+                have_need = true;
+            } else {
+                int x2 = fmax(need.x + need.width, sn.x + sn.width);
+                int y2 = fmax(need.y + need.height, sn.y + sn.height);
+                need.x = fmin(need.x, sn.x);
+                need.y = fmin(need.y, sn.y);
+                need.width = x2 - need.x;
+                need.height = y2 - need.y;
+            }
+            if (box_intersection(&shown_list[shown_count], &sn, &bounds))
+                shown_count++;
+        }
+    }
+    if (!have_need) {
+        batched = false;
+        struct box area = covered;
+        if (f->pass->clip) {
+            const struct rect *ext = region_extents((struct region *)f->pass->clip);
+            struct box cb = { ext->x1, ext->y1, ext->x2 - ext->x1, ext->y2 - ext->y1 };
+            if (!box_intersection(&area, &area, &cb)) return false;
+        }
+        need = (struct box){ area.x - BENEATH_REACH, area.y - BENEATH_REACH,
+            area.width + 2 * BENEATH_REACH, area.height + 2 * BENEATH_REACH };
+        if (f->transform == WL_OUTPUT_TRANSFORM_NORMAL &&
+                box_intersection(&shown_list[0], &need, &bounds))
+            shown_count = 1;
+    }
+    if (need.width < 1 || need.height < 1) return false;
     if ((e->backdrop.width < need.width || e->backdrop.height < need.height) &&
             !gfx_level_ensure(&e->backdrop, need.width > e->backdrop.width ? need.width :
                 e->backdrop.width, need.height > e->backdrop.height ? need.height :
                 e->backdrop.height)) return false;
     pass_flush(f->pass);
-    struct box bounds = { 0, 0, f->buffer->width, f->buffer->height }, shown;
+    struct box shown;
     bool inside = f->transform == WL_OUTPUT_TRANSFORM_NORMAL &&
         box_intersection(&shown, &need, &bounds);
     struct box clear[4] = { { 0, 0, need.width, need.height } };
@@ -796,8 +862,14 @@ static bool backdrop(struct frame *f, struct fbox box, struct box covered, float
             count = 4;
         }
     }
-    gfx_backdrop_grab(f->server->renderer, f->buffer, &e->backdrop, need, inside ? &shown : NULL,
-        clear, count);
+    gfx_backdrop_grab(f->server->renderer, f->buffer, &e->backdrop, need,
+        shown_count ? shown_list : NULL, shown_count, clear, count);
+    if (batched) {
+        e->beneath_done = stamp;
+        e->beneath_need = need;
+    } else {
+        e->beneath_done = 0;
+    }
     beneath[0] = need.x - box.x;
     beneath[1] = box.y + box.height - need.y;
     beneath[2] = 1.0 / e->backdrop.width;
@@ -1016,7 +1088,8 @@ void effect_shader(struct frame *f, struct gfx_prog *p, struct fbox area, double
         .marks = inputs ? (struct texture *)inputs->marks : NULL,
         .frost = frost_level, .frost_ok = frost_level != NULL };
     if (beneath) {
-        if (!backdrop(f, box, covered, params_gfx.beneath_box)) {
+        const struct region *frame_clip = clip.limited ? clip.saved : f->pass->clip;
+        if (!backdrop(f, box, covered, inputs, frame_clip, params_gfx.beneath_box)) {
             op_end(f->pass, &clip);
             return;
         }

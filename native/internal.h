@@ -616,6 +616,11 @@ struct output {
     struct profile *profile, *pending_profile;
     const char *profile_error, *pending_profile_error;
     struct buffer *capture_buffer;
+    struct buffer *capture_slots[2];
+    uint64_t capture_frames[2];
+    int capture_width, capture_height;
+    size_t capture_next;
+    bool presented_has_cursor;
     struct texture *gamma_lut;
     struct buffer *presented[2];
     uint64_t presented_point;
@@ -1512,12 +1517,14 @@ bool render_presentation(struct output *o, struct screen_state *state,
     struct ring *ring, const struct presentation *plan);
 bool capture_listen(struct tomoe *s);
 bool capture_wants_cursorless(struct output *o);
+bool capture_cursorless_only(const struct output *o);
 bool capture_wants_output(struct output *o);
 void capture_serve(struct output *o, struct buffer *committed, bool scanout);
 void capture_output_gone(struct tomoe *s, struct output *o);
 void capture_window_gone(struct tomoe *s, uint32_t id);
 void capture_cursor_update(struct tomoe *s);
 void finish_output_capture(struct output *o);
+void output_capture_reset(struct output *o);
 void finish_captures(struct tomoe *s);
 void frame_done(struct output *o, const struct timespec *when);
 void surfaces_textured(struct output *o);
