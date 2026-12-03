@@ -134,6 +134,155 @@ int policy_client(int argc, char **argv) {
                     sizeof(path), error, sizeof(error)))
                 return cli_error("%s", error);
             return client_status(ipc_client(path, method, params, error, sizeof(error)), error);
+        } else if (!strcmp(option, "windows")) {
+            int status = client_verb_allowed(&options, "windows");
+            if (status) return status;
+            if (index < argc) return cli_error("windows takes no arguments.");
+            if (client_values_ready()) return 1;
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "windows", lisp_nil(), error,
+                sizeof(error)), error);
+        } else if (!strcmp(option, "bindings")) {
+            int status = client_verb_allowed(&options, "bindings");
+            if (status) return status;
+            if (index < argc) return cli_error("bindings takes no arguments.");
+            if (client_values_ready()) return 1;
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "bindings", lisp_nil(), error,
+                sizeof(error)), error);
+        } else if (!strcmp(option, "capture")) {
+            int status = client_verb_allowed(&options, "capture");
+            if (status) return status;
+            if (client_values_ready()) return 1;
+            const char *keys[2];
+            lisp_value values[2];
+            int count = 0;
+            if (index < argc) {
+                char *end = NULL;
+                long long id = strtoll(argv[index], &end, 10);
+                if (end && *end == '\0' && id > 0) {
+                    keys[count] = "window";
+                    values[count++] = lisp_int(id);
+                    index++;
+                }
+            }
+            if (index < argc) {
+                keys[count] = "path";
+                values[count++] = lisp_cstring(argv[index++]);
+            }
+            if (index < argc) return cli_error("capture takes [WINDOW] [PATH].");
+            lisp_value params = count ? json_build_object(count, keys, values) : lisp_nil();
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "capture", params, error,
+                sizeof(error)), error);
+        } else if (!strcmp(option, "lease")) {
+            int status = client_verb_allowed(&options, "lease");
+            if (status) return status;
+            if (client_values_ready()) return 1;
+            if (index >= argc) {
+                char path[PATH_MAX], error[512];
+                if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                        sizeof(path), error, sizeof(error)))
+                    return cli_error("%s", error);
+                return client_status(ipc_client(path, "lease_status", lisp_nil(), error,
+                    sizeof(error)), error);
+            }
+            bool supervised = false;
+            long long id = 0;
+            while (index < argc) {
+                const char *arg = argv[index++];
+                if (!strcmp(arg, "--supervised") || !strcmp(arg, "-s")) {
+                    supervised = true;
+                } else if (!id) {
+                    char *end = NULL;
+                    id = strtoll(arg, &end, 10);
+                    if (!end || *end != '\0' || id <= 0)
+                        return cli_error("lease requires a positive WINDOW id, not %s.", arg);
+                } else {
+                    return cli_error("unexpected lease argument: %s", arg);
+                }
+            }
+            if (!id) return cli_error("lease requires a WINDOW id.");
+            const char *keys[2] = { "window", "supervised" };
+            lisp_value values[2] = { lisp_int(id),
+                supervised ? lisp_t() : lisp_keyword("JSON-FALSE") };
+            lisp_value params = json_build_object(2, keys, values);
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "lease", params, error,
+                sizeof(error)), error);
+        } else if (!strcmp(option, "unlease")) {
+            int status = client_verb_allowed(&options, "unlease");
+            if (status) return status;
+            if (index < argc) return cli_error("unlease takes no arguments.");
+            if (client_values_ready()) return 1;
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "unlease", lisp_nil(), error,
+                sizeof(error)), error);
+        } else if (!strcmp(option, "act")) {
+            int status = client_verb_allowed(&options, "act");
+            if (status) return status;
+            if (argc - index < 2)
+                return cli_error("act requires WINDOW ACTION [ARGS...].");
+            if (client_values_ready()) return 1;
+            char *end = NULL;
+            long long id = strtoll(argv[index++], &end, 10);
+            if (!end || *end != '\0' || id <= 0)
+                return cli_error("act requires a positive WINDOW id.");
+            const char *verb = argv[index++];
+            const char *action = !strcmp(verb, "double-click") ? "double_click" : verb;
+            const char *keys[8];
+            lisp_value values[8];
+            int count = 0;
+            keys[count] = "window"; values[count++] = lisp_int(id);
+            keys[count] = "action"; values[count++] = lisp_cstring(action);
+            if (!strcmp(action, "click") || !strcmp(action, "double_click") ||
+                    !strcmp(action, "move")) {
+                if (argc - index < 2)
+                    return cli_error("act %s requires X Y.", verb);
+                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                if (index < argc && strcmp(action, "move") != 0) {
+                    keys[count] = "button"; values[count++] = lisp_cstring(argv[index++]);
+                }
+            } else if (!strcmp(action, "scroll")) {
+                if (argc - index < 4)
+                    return cli_error("act scroll requires X Y DX DY.");
+                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+            } else if (!strcmp(action, "type")) {
+                if (index >= argc) return cli_error("act type requires TEXT.");
+                keys[count] = "text"; values[count++] = lisp_cstring(argv[index++]);
+            } else if (!strcmp(action, "key")) {
+                if (index >= argc) return cli_error("act key requires CHORD.");
+                keys[count] = "key"; values[count++] = lisp_cstring(argv[index++]);
+            } else {
+                return cli_error("unknown act action: %s", verb);
+            }
+            if (index < argc) return cli_error("unexpected act argument: %s", argv[index]);
+            lisp_value params = json_build_object(count, keys, values);
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            return client_status(ipc_client(path, "act", params, error,
+                sizeof(error)), error);
         } else if (!strcmp(option, "commands")) {
             int status = client_verb_allowed(&options, "commands");
             if (status) return status;

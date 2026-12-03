@@ -22,8 +22,10 @@ static void seat_client_free(struct seat_client *c) {
         detach(&seat->pointer_state.surface_destroy);
     }
     if (seat->keyboard_state.focused_client == c) {
-        ime_focus(seat->server, NULL);
-        shortcuts_focus(seat->server, NULL);
+        if (seat == seat->server->seat) {
+            ime_focus(seat->server, NULL);
+            shortcuts_focus(seat->server, NULL);
+        }
         seat->keyboard_state.focused_client = NULL;
         seat->keyboard_state.focused_surface = NULL;
         detach(&seat->keyboard_state.surface_destroy);
@@ -38,6 +40,7 @@ static void seat_client_free(struct seat_client *c) {
             wl_list_init(wl_resource_get_link(resource));
         }
     }
+    agent_client_gone(seat->server, c->client);
     seat_drag_client_gone(seat, c);
     wl_list_remove(&c->link);
     free(c);
@@ -84,7 +87,7 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
         region_clear(&surface->input_region);
         if (surface_has_buffer(surface)) surface_map(surface);
     }
-    if (c == c->seat->pointer_state.focused_client)
+    if (c->seat == c->seat->server->seat && c == c->seat->pointer_state.focused_client)
         cursor_requested(c->seat->server, surface, hotspot_x, hotspot_y);
 }
 
@@ -165,17 +168,18 @@ static void get_keyboard(struct wl_client *client, struct wl_resource *seat_reso
         wl_client_post_no_memory(client);
         return;
     }
-    if (!c || !(c->seat->capabilities & WL_SEAT_CAPABILITY_KEYBOARD)) {
+    if (!c) {
         wl_resource_set_implementation(resource, &keyboard_impl, NULL, NULL);
         return;
     }
     wl_resource_set_implementation(resource, &keyboard_impl, c, unlink_resource);
     wl_list_insert(&c->keyboards, wl_resource_get_link(resource));
+    if (!(c->seat->capabilities & WL_SEAT_CAPABILITY_KEYBOARD)) return;
     struct seat *seat = c->seat;
     send_keymap(seat, resource);
     if (seat->keyboard_state.focused_client != c || !seat->keyboard_state.focused_surface) return;
     uint32_t keys[768];
-    size_t count = keyboard_pressed(seat->server, keys);
+    size_t count = seat == seat->server->seat ? keyboard_pressed(seat->server, keys) : 0;
     struct wl_array array = { .size = count * sizeof(keys[0]), .alloc = 0, .data = keys };
     wl_keyboard_send_enter(resource, wl_display_next_serial(seat->server->display),
         seat->keyboard_state.focused_surface->resource, &array);
@@ -223,7 +227,8 @@ static void bind(struct wl_client *client, void *data, uint32_t version, uint32_
     }
     wl_resource_set_implementation(resource, &seat_impl, c, seat_resource_destroy);
     wl_list_insert(&c->resources, wl_resource_get_link(resource));
-    if (version >= WL_SEAT_NAME_SINCE_VERSION) wl_seat_send_name(resource, "seat0");
+    if (version >= WL_SEAT_NAME_SINCE_VERSION)
+        wl_seat_send_name(resource, seat->name ? seat->name : "seat0");
     wl_seat_send_capabilities(resource, seat->capabilities);
 }
 
@@ -247,17 +252,20 @@ void seat_set_capabilities(struct seat *seat, uint32_t capabilities) {
 
 static void pointer_surface_destroyed(struct wl_listener *listener, void *data) {
     struct seat *seat = wl_container_of(listener, seat, pointer_state.surface_destroy);
-    pointer_gesture_cancel(seat->server);
+    if (seat == seat->server->seat) pointer_gesture_cancel(seat->server);
     detach(listener);
     seat->pointer_state.focused_surface = NULL;
     seat->pointer_state.focused_client = NULL;
-        cursor_default(seat->server);
+    if (seat == seat->server->seat) cursor_default(seat->server);
 }
 
 void seat_pointer_enter(struct seat *seat, struct surface *surface, double sx, double sy) {
     struct seat_pointer_state *state = &seat->pointer_state;
     if (state->focused_surface == surface) return;
-    pointer_gesture_cancel(seat->server);
+    if (seat == seat->server->seat) {
+        agent_before_human_pointer(seat->server, surface);
+        pointer_gesture_cancel(seat->server);
+    }
     struct seat_client *c = surface ?
         seat_client_for(seat, wl_resource_get_client(surface->resource)) : NULL;
     struct surface *old = state->focused_surface;
@@ -285,7 +293,7 @@ void seat_pointer_enter(struct seat *seat, struct surface *surface, double sx, d
     state->frame_pending = false;
     state->sx = surface ? sx : 0;
     state->sy = surface ? sy : 0;
-    if (!surface) cursor_default(seat->server);
+    if (!surface && seat == seat->server->seat) cursor_default(seat->server);
 }
 
 void seat_pointer_clear_focus(struct seat *seat) {
@@ -416,6 +424,9 @@ static const struct seat_pointer_grab_interface default_pointer_grab = {
 };
 
 void seat_pointer_start_grab(struct seat *seat, struct seat_pointer_grab *grab) {
+    if (seat->pointer_state.grab != grab &&
+            seat->pointer_state.grab != &seat->pointer_state.default_grab)
+        seat_pointer_end_grab(seat);
     pointer_gesture_cancel(seat->server);
     grab->seat = seat;
     seat->pointer_state.grab = grab;
@@ -490,8 +501,10 @@ bool seat_validate_pointer_grab_serial(struct seat *seat, struct surface *origin
 static void keyboard_surface_destroyed(struct wl_listener *listener, void *data) {
     struct seat *seat = wl_container_of(listener, seat, keyboard_state.surface_destroy);
     detach(listener);
-    ime_focus(seat->server, NULL);
-    shortcuts_focus(seat->server, NULL);
+    if (seat == seat->server->seat) {
+        ime_focus(seat->server, NULL);
+        shortcuts_focus(seat->server, NULL);
+    }
     seat->keyboard_state.focused_surface = NULL;
     seat->keyboard_state.focused_client = NULL;
 }
@@ -500,8 +513,11 @@ void seat_keyboard_enter(struct seat *seat, struct surface *surface, const uint3
         size_t count, const struct keyboard_modifiers *modifiers) {
     struct seat_keyboard_state *state = &seat->keyboard_state;
     if (state->focused_surface == surface) return;
-    ime_focus(seat->server, surface);
-    shortcuts_focus(seat->server, surface);
+    if (seat == seat->server->seat) {
+        agent_before_human_keyboard(seat->server, surface);
+        ime_focus(seat->server, surface);
+        shortcuts_focus(seat->server, surface);
+    }
     struct seat_client *c = surface ?
         seat_client_for(seat, wl_resource_get_client(surface->resource)) : NULL;
     struct wl_resource *resource;
@@ -568,6 +584,9 @@ static const struct seat_keyboard_grab_interface default_keyboard_grab = {
 };
 
 void seat_keyboard_start_grab(struct seat *seat, struct seat_keyboard_grab *grab) {
+    if (seat->keyboard_state.grab != grab &&
+            seat->keyboard_state.grab != &seat->keyboard_state.default_grab)
+        seat_keyboard_end_grab(seat);
     grab->seat = seat;
     seat->keyboard_state.grab = grab;
 }
@@ -625,10 +644,11 @@ struct keymap_slot *seat_get_keyboard(struct seat *seat) {
     return seat->keyboard_state.keyboard;
 }
 
-struct seat *seat_create(struct tomoe *s) {
+struct seat *seat_create_named(struct tomoe *s, const char *name) {
     struct seat *seat = calloc(1, sizeof(*seat));
     if (!seat) return NULL;
     seat->server = s;
+    seat->name = name ? name : "seat0";
     wl_list_init(&seat->clients);
     wl_list_init(&seat->controls);
     wl_list_init(&seat->drag_offers);
@@ -649,6 +669,10 @@ struct seat *seat_create(struct tomoe *s) {
         return NULL;
     }
     return seat;
+}
+
+struct seat *seat_create(struct tomoe *s) {
+    return seat_create_named(s, "seat0");
 }
 
 void seat_destroy(struct seat *seat) {

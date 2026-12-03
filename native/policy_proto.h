@@ -215,7 +215,12 @@ enum tpl_class { TPL_SYNC = 0, TPL_PIPE = 1, TPL_PIPE1 = 2, TPL_CHECK = 3 };
     X(UI_ASSET_SIZE, "%ui-asset-size", 1, 1, TPL_SYNC) \
     X(UI_ASSETS_DISCARD, "%ui-assets-discard", 0, 0, TPL_PIPE) \
     X(UI_STATS, "%ui-stats", 0, 0, TPL_SYNC) \
-    X(MEMORY, "%memory", 0, 0, TPL_SYNC)
+    X(MEMORY, "%memory", 0, 0, TPL_SYNC) \
+    X(AGENT_LEASE, "%agent-lease", 2, 2, TPL_SYNC) \
+    X(AGENT_UNLEASE, "%agent-unlease", 0, 0, TPL_SYNC) \
+    X(AGENT_STATUS, "%agent-status", 0, 0, TPL_SYNC) \
+    X(AGENT_ACT, "%agent-act", 10, 10, TPL_SYNC) \
+    X(CAPTURE_WINDOW, "%capture-window", 2, 2, TPL_SYNC)
 
 enum tpl_prim {
 #define TPL_ENUM(id, name, min, max, cls) TPL_PRIM_##id,

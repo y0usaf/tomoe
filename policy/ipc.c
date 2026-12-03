@@ -40,7 +40,7 @@ struct ipc_client {
     size_t out_length, out_capacity, out_offset;
     char **events;
     size_t event_count;
-    bool readable, writable, subscribed, read_eof, hangup, dead;
+    bool readable, writable, subscribed, read_eof, hangup, dead, killed;
 };
 
 struct ipc_screencast {
@@ -52,21 +52,46 @@ struct ipc_screencast {
 
 struct ipc_server {
     struct tomoe *server;
+    struct wl_list link;
     struct wl_list clients;
     struct wl_list screencasts;
     struct loop_source *watch;
     char *path;
     int fd;
     bool readable;
+    bool read_only;
     bool screencast_active;
     uint64_t screencast_early_token;
     char *screencast_early_reply;
 };
 
-static struct ipc_server *broadcast_server;
+static struct wl_list ipc_servers = { &ipc_servers, &ipc_servers };
+static bool ipc_request_read_only;
+static bool ipc_read_only_defined;
 
 static void ipc_log(const char *message) {
     fprintf(stderr, "tomoe: JSON IPC %s\n", message);
+}
+
+static lisp_value prim_ipc_read_only(int argc, lisp_value *argv) {
+    return lisp_bool(ipc_request_read_only);
+}
+
+static bool ipc_session_method(const char *method, size_t length) {
+    static const char *const methods[] = {
+        "version", "windows", "outputs", "view", "commands", "bindings", "lease_status",
+        "cursor", "subscribe"
+    };
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        size_t size = strlen(methods[i]);
+        if (size == length && !memcmp(methods[i], method, length)) return true;
+    }
+    return false;
+}
+
+static bool ipc_input_event(const char *name) {
+    return !strcmp(name, "key") || !strcmp(name, "pointer_motion") ||
+        !strcmp(name, "pointer_button");
 }
 
 static void ipc_update_watch(struct ipc_client *client) {
@@ -76,10 +101,11 @@ static void ipc_update_watch(struct ipc_client *client) {
 }
 
 static void ipc_kill(struct ipc_client *client) {
-    if (client->dead) return;
+    client->dead = true;
+    if (client->killed) return;
+    client->killed = true;
     core_unwatch_fd(client->core_watch);
     client->core_watch = 0;
-    client->dead = true;
     if (client->server) {
         struct ipc_screencast *pending, *next;
         wl_list_for_each_safe(pending, next, &client->server->screencasts, link) {
@@ -92,7 +118,6 @@ static void ipc_kill(struct ipc_client *client) {
     client->watch = NULL;
     if (client->fd >= 0) close(client->fd);
     client->fd = -1;
-    wl_list_remove(&client->link);
     free(client->in);
     free(client->out);
     for (size_t i = 0; i < client->event_count; i++) free(client->events[i]);
@@ -100,6 +125,12 @@ static void ipc_kill(struct ipc_client *client) {
     client->in = client->out = NULL;
     client->events = NULL;
     client->event_count = 0;
+}
+
+static void ipc_reap(struct ipc_client *client) {
+    ipc_kill(client);
+    wl_list_remove(&client->link);
+    free(client);
 }
 
 static void ipc_ready(void *data, int fd, uint32_t mask) {
@@ -120,7 +151,7 @@ static bool ipc_queue(struct ipc_client *client, const char *data, size_t length
     if (client->dead) return false;
     if (client->out_length - client->out_offset + length > IPC_FRAME_LIMIT) {
         ipc_log("dropping a client whose output backlog exceeds 1 MiB");
-        ipc_kill(client);
+        client->dead = true;
         return false;
     }
     if (client->out_offset && client->out_offset == client->out_length) {
@@ -136,7 +167,7 @@ static bool ipc_queue(struct ipc_client *client, const char *data, size_t length
         while (capacity < client->out_length + length) capacity *= 2;
         char *buffer = realloc(client->out, capacity);
         if (!buffer) {
-            ipc_kill(client);
+            client->dead = true;
             return false;
         }
         client->out = buffer;
@@ -270,6 +301,11 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
         ipc_log("ignoring a request with an invalid method or ID");
         return;
     }
+    if (server->read_only && !ipc_session_method(method, method_length)) {
+        ipc_log("refusing a privileged method on the session socket");
+        if (has_id) ipc_error_reply(client, id, "The session socket is read-only.");
+        return;
+    }
     lisp_value params = json_get(request, "params");
     if (method_length == 7 && !memcmp(method, "version", 7)) {
         const char *version = getenv("TOMOE_VERSION");
@@ -291,9 +327,12 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
     lisp_value result = lisp_nil();
     lisp_set_limits(5000000, 1000000000ULL);
     char failure[4 * IPC_ERROR_CHARACTERS + 1];
+    bool previous_read_only = ipc_request_read_only;
+    ipc_request_read_only = server->read_only;
     policy_hook_begin(true);
     int failed = policy_call(POLICY_HOOK_JSON, 2, arguments, &result, failure, sizeof(failure));
     policy_hook_end_keep();
+    ipc_request_read_only = previous_read_only;
     if (failed) {
         if (screencast) {
             server->screencast_active = false;
@@ -457,14 +496,31 @@ static bool ipc_drained(struct ipc_client *client) {
     return !memchr(client->in + client->in_start, '\n', client->in_length - client->in_start);
 }
 
+static int ipc_accept(int listener) {
+    int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) return -1;
+    struct ucred peer;
+    socklen_t length = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) < 0 ||
+            peer.uid != getuid()) {
+        close(fd);
+        errno = EACCES;
+        return -1;
+    }
+    return fd;
+}
+
 void ipc_serve(struct ipc_server *server) {
     if (!server) return;
     uint64_t deadline = loop_now_ms() + IPC_SERVE_MS;
     if (server->readable) {
         server->readable = false;
         for (int i = 0; i < IPC_ACCEPT_QUOTA; i++) {
-            int fd = accept4(server->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (fd < 0) break;
+            int fd = ipc_accept(server->fd);
+            if (fd < 0) {
+                if (errno == EACCES) continue;
+                break;
+            }
             if (wl_list_length(&server->clients) >= IPC_CLIENT_LIMIT) {
                 close(fd);
                 continue;
@@ -482,7 +538,7 @@ void ipc_serve(struct ipc_server *server) {
             client->watch = loop_watch_fd(NULL, fd,
                 WL_EVENT_READABLE, ipc_ready, client);
             if (!client->watch) {
-                ipc_kill(client);
+                ipc_reap(client);
                 continue;
             }
             client->readable = true;
@@ -491,48 +547,60 @@ void ipc_serve(struct ipc_server *server) {
     struct ipc_client *client, *next;
     wl_list_for_each_safe(client, next, &server->clients, link) {
         if (client->dead) {
-            free(client);
+            ipc_reap(client);
             continue;
         }
         size_t written = ipc_flush(client, IPC_IO_QUOTA);
         ipc_read_client(server, client, deadline);
         if (!client->dead) ipc_flush(client, IPC_IO_QUOTA - written);
         if (!client->dead && ipc_drained(client)) ipc_kill(client);
-        if (client->dead) free(client);
+        if (client->dead) ipc_reap(client);
         if (loop_now_ms() >= deadline) break;
     }
 }
 
-struct ipc_server *ipc_adopt(int fd) {
+static struct ipc_server *ipc_server_create(int fd, bool read_only) {
     struct ipc_server *result = calloc(1, sizeof(*result));
     if (!result) return NULL;
     wl_list_init(&result->clients);
     wl_list_init(&result->screencasts);
     result->fd = fd;
+    result->read_only = read_only;
     int flags = fcntl(fd, F_GETFL);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     result->watch = loop_watch_fd(NULL, fd, WL_EVENT_READABLE, ipc_server_ready, result);
     if (!result->watch) {
+        close(fd);
         free(result);
         return NULL;
     }
-    broadcast_server = result;
+    if (!ipc_read_only_defined) {
+        lisp_define_primitive("%ipc-read-only-p", prim_ipc_read_only, 0, 0);
+        ipc_read_only_defined = true;
+    }
+    wl_list_insert(&ipc_servers, &result->link);
     return result;
+}
+
+struct ipc_server *ipc_adopt(int fd) {
+    return ipc_server_create(fd, false);
+}
+
+struct ipc_server *ipc_adopt_read_only(int fd) {
+    return ipc_server_create(fd, true);
 }
 
 void ipc_stop(struct ipc_server *server) {
     if (!server) return;
     struct ipc_client *client, *next;
-    wl_list_for_each_safe(client, next, &server->clients, link) {
-        ipc_kill(client);
-        free(client);
-    }
+    wl_list_for_each_safe(client, next, &server->clients, link)
+        ipc_reap(client);
     if (server->watch) loop_remove(server->watch);
     if (server->fd >= 0) close(server->fd);
     free(server->screencast_early_reply);
     server->screencast_early_reply = NULL;
-    if (broadcast_server == server) broadcast_server = NULL;
+    wl_list_remove(&server->link);
     free(server);
 }
 
@@ -552,12 +620,12 @@ void ipc_drain(struct ipc_server *server, uint64_t budget_ms) {
         struct ipc_client *client, *next;
         wl_list_for_each_safe(client, next, &server->clients, link) {
             if (client->dead) {
-                free(client);
+                ipc_reap(client);
                 continue;
             }
             ipc_flush(client, IPC_IO_QUOTA);
             if (!client->dead && ipc_drained(client)) ipc_kill(client);
-            if (client->dead) free(client);
+            if (client->dead) ipc_reap(client);
         }
         if (!ipc_pending(server)) break;
         struct timespec pause = { .tv_sec = 0, .tv_nsec = 1000000 };
@@ -566,31 +634,32 @@ void ipc_drain(struct ipc_server *server, uint64_t budget_ms) {
 }
 
 bool ipc_subscribed(void) {
-    struct ipc_server *server = broadcast_server;
-    if (!server) return false;
-    struct ipc_client *client;
-    wl_list_for_each(client, &server->clients, link)
-        if (!client->dead && client->subscribed) return true;
+    struct ipc_server *server;
+    wl_list_for_each(server, &ipc_servers, link) {
+        struct ipc_client *client;
+        wl_list_for_each(client, &server->clients, link)
+            if (!client->dead && client->subscribed) return true;
+    }
     return false;
 }
 
 void ipc_screencast_answer(uint64_t token, lisp_value result) {
-    struct ipc_server *server = broadcast_server;
-    if (!server) return;
-    struct ipc_screencast *pending, *next;
-    wl_list_for_each_safe(pending, next, &server->screencasts, link) {
-        if (pending->token != token) continue;
-        struct ipc_client *client = pending->client;
-        uint64_t id = pending->id;
-        wl_list_remove(&pending->link);
-        free(pending);
-        if (!client->dead) {
-            ipc_reply(client, lisp_uint(id), result);
-            ipc_flush(client, IPC_IO_QUOTA);
+    struct ipc_server *server;
+    wl_list_for_each(server, &ipc_servers, link) {
+        struct ipc_screencast *pending, *next;
+        wl_list_for_each_safe(pending, next, &server->screencasts, link) {
+            if (pending->token != token) continue;
+            struct ipc_client *client = pending->client;
+            uint64_t id = pending->id;
+            wl_list_remove(&pending->link);
+            free(pending);
+            if (!client->dead) {
+                ipc_reply(client, lisp_uint(id), result);
+                ipc_flush(client, IPC_IO_QUOTA);
+            }
+            return;
         }
-        return;
-    }
-    if (server->screencast_active) {
+        if (!server->screencast_active) continue;
         char error[256];
         char *text = json_write(result, false, error, sizeof(error));
         if (!text) {
@@ -600,12 +669,11 @@ void ipc_screencast_answer(uint64_t token, lisp_value result) {
         free(server->screencast_early_reply);
         server->screencast_early_token = token;
         server->screencast_early_reply = text;
+        return;
     }
 }
 
 void ipc_broadcast(const char *name, lisp_value payload) {
-    struct ipc_server *server = broadcast_server;
-    if (!server) return;
     const char *keys[2] = { "event", "payload" };
     lisp_value values[2] = { lisp_cstring(name), payload };
     lisp_value event = json_build_object(2, keys, values);
@@ -616,17 +684,22 @@ void ipc_broadcast(const char *name, lisp_value payload) {
         return;
     }
     size_t length = strlen(text);
-    struct ipc_client *client;
-    wl_list_for_each(client, &server->clients, link) {
-        if (client->dead || !client->subscribed) continue;
-        if (client->event_count) {
-            bool wanted = false;
-            for (size_t i = 0; i < client->event_count; i++)
-                if (!strcmp(client->events[i], name)) wanted = true;
-            if (!wanted) continue;
+    bool input = ipc_input_event(name);
+    struct ipc_server *server;
+    wl_list_for_each(server, &ipc_servers, link) {
+        if (server->read_only && input) continue;
+        struct ipc_client *client, *next;
+        wl_list_for_each_safe(client, next, &server->clients, link) {
+            if (client->dead || !client->subscribed) continue;
+            if (client->event_count) {
+                bool wanted = false;
+                for (size_t i = 0; i < client->event_count; i++)
+                    if (!strcmp(client->events[i], name)) wanted = true;
+                if (!wanted) continue;
+            }
+            if (!ipc_queue(client, text, length) || !ipc_queue(client, "\n", 1)) continue;
+            ipc_flush(client, IPC_IO_QUOTA);
         }
-        if (!ipc_queue(client, text, length) || !ipc_queue(client, "\n", 1)) continue;
-        ipc_flush(client, IPC_IO_QUOTA);
     }
     free(text);
 }
@@ -634,42 +707,50 @@ void ipc_broadcast(const char *name, lisp_value payload) {
 struct reader {
     int fd;
     char *data;
-    size_t length, capacity;
+    size_t start, length, capacity;
 };
 
 static int reader_line(struct reader *reader, char **line, size_t *length, char *error,
         size_t error_size) {
     for (;;) {
-        char *newline = memchr(reader->data, '\n', reader->length);
+        char *newline = NULL;
+        if (reader->length > reader->start)
+            newline = memchr(reader->data + reader->start, '\n', reader->length - reader->start);
         if (newline) {
-            size_t size = (size_t)(newline - reader->data);
+            size_t size = (size_t)(newline - (reader->data + reader->start));
             char *copy = malloc(size + 1);
             if (!copy) {
                 snprintf(error, error_size, "Cannot allocate the IPC line.");
                 return -1;
             }
-            memcpy(copy, reader->data, size);
+            memcpy(copy, reader->data + reader->start, size);
             copy[size] = '\0';
-            memmove(reader->data, newline + 1, reader->length - size - 1);
-            reader->length -= size + 1;
+            reader->start += size + 1;
             *line = copy;
             *length = size;
             return 1;
         }
-        if (reader->length > IPC_FRAME_LIMIT) {
+        if (reader->length - reader->start > IPC_FRAME_LIMIT) {
             snprintf(error, error_size, "IPC response exceeds 1 MiB.");
             return -1;
         }
         if (reader->length + 4096 > reader->capacity) {
-            size_t capacity = reader->capacity ? reader->capacity * 2 : 8192;
-            while (capacity < reader->length + 4096) capacity *= 2;
-            char *data = realloc(reader->data, capacity);
-            if (!data) {
-                snprintf(error, error_size, "Cannot allocate the IPC line.");
-                return -1;
+            if (reader->start) {
+                memmove(reader->data, reader->data + reader->start, reader->length - reader->start);
+                reader->length -= reader->start;
+                reader->start = 0;
             }
-            reader->data = data;
-            reader->capacity = capacity;
+            if (reader->length + 4096 > reader->capacity) {
+                size_t capacity = reader->capacity ? reader->capacity * 2 : 8192;
+                while (capacity < reader->length + 4096) capacity *= 2;
+                char *data = realloc(reader->data, capacity);
+                if (!data) {
+                    snprintf(error, error_size, "Cannot allocate the IPC line.");
+                    return -1;
+                }
+                reader->data = data;
+                reader->capacity = capacity;
+            }
         }
         ssize_t count = read(reader->fd, reader->data + reader->length, 4096);
         if (count < 0) {

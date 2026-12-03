@@ -260,6 +260,7 @@ void tomoe_destroy(struct tomoe *s) {
     kms_destroy(s);
     session_finish(s);
     keyboard_logical_finish(s);
+    agent_unlease(s);
     seat_destroy(s->seat);
     settings_finish(&s->settings);
     if (s->render_timeline) timeline_unref(s->render_timeline);

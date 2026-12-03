@@ -244,7 +244,8 @@ static char *absolute_source(const char *path, char *error, size_t error_size) {
 }
 
 static bool client_verb(const char *name) {
-    static const char *const verbs[] = { "msg", "commands", "command", "inspect", "reload",
+    static const char *const verbs[] = { "msg", "windows", "bindings", "commands", "command",
+        "capture", "lease", "unlease", "act", "inspect", "reload",
         "mount", "unmount", "event", "hit-test", "frames", "animation", "memory", "timings",
         "quit" };
     for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++)
@@ -336,10 +337,14 @@ static int run_cli(int argc, char **argv) {
 }
 
 static void session_signals_ready(void *data, int fd, uint32_t mask) {
-    (void)data;
+    struct tomoe *server = data;
     (void)mask;
     struct signalfd_siginfo info;
     while (read(fd, &info, sizeof(info)) == (ssize_t)sizeof(info)) {
+        if (info.ssi_signo == SIGUSR1) {
+            tomoe_panic(server);
+            continue;
+        }
         loop_state.quit = true;
         snprintf(loop_state.quit_reason, sizeof(loop_state.quit_reason),
             "it received %s from pid %u", info.ssi_signo == SIGTERM ? "SIGTERM" :
@@ -352,8 +357,9 @@ static int session_signals_block(char *error, size_t error_size) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGUSR1);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
-        snprintf(error, error_size, "Cannot block SIGTERM and SIGINT.");
+        snprintf(error, error_size, "Cannot block SIGTERM, SIGINT, and SIGUSR1.");
         return -1;
     }
     return 0;
@@ -365,12 +371,13 @@ static int session_signals_start(struct tomoe *server, struct loop_source **watc
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGUSR1);
     int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     if (fd < 0) {
         snprintf(error, error_size, "Cannot create the signal descriptor.");
         return -1;
     }
-    *watch = loop_watch_fd(server, fd, WL_EVENT_READABLE, session_signals_ready, NULL);
+    *watch = loop_watch_fd(server, fd, WL_EVENT_READABLE, session_signals_ready, server);
     if (!*watch) {
         close(fd);
         snprintf(error, error_size, "Cannot wake the event loop for SIGTERM and SIGINT.");

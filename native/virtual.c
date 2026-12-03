@@ -40,7 +40,7 @@ struct screen *virtual_pointer_output(struct tomoe *s, struct input_device *devi
 static void pointer_motion(struct wl_client *client, struct wl_resource *resource, uint32_t time,
         wl_fixed_t dx, wl_fixed_t dy) {
     struct virtual_pointer *p = wl_resource_get_user_data(resource);
-    if (!p) return;
+    if (!p || lock_shields_input(p->server)) return;
     input_pointer_motion(&(struct pointer_motion){ .device = p->device, .time_msec = time,
         .delta_x = wl_fixed_to_double(dx), .delta_y = wl_fixed_to_double(dy),
         .unaccel_dx = wl_fixed_to_double(dx), .unaccel_dy = wl_fixed_to_double(dy) });
@@ -49,7 +49,7 @@ static void pointer_motion(struct wl_client *client, struct wl_resource *resourc
 static void pointer_motion_absolute(struct wl_client *client, struct wl_resource *resource,
         uint32_t time, uint32_t x, uint32_t y, uint32_t x_extent, uint32_t y_extent) {
     struct virtual_pointer *p = wl_resource_get_user_data(resource);
-    if (!p || !x_extent || !y_extent) return;
+    if (!p || !x_extent || !y_extent || lock_shields_input(p->server)) return;
     input_pointer_absolute(&(struct pointer_absolute){ .device = p->device, .time_msec = time,
         .x = (double)x / x_extent, .y = (double)y / y_extent });
 }
@@ -57,7 +57,7 @@ static void pointer_motion_absolute(struct wl_client *client, struct wl_resource
 static void pointer_button(struct wl_client *client, struct wl_resource *resource, uint32_t time,
         uint32_t button, uint32_t state) {
     struct virtual_pointer *p = wl_resource_get_user_data(resource);
-    if (!p) return;
+    if (!p || lock_shields_input(p->server)) return;
     input_pointer_button(&(struct pointer_button){ .device = p->device, .time_msec = time,
         .button = button,
         .state = state ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED });
@@ -71,7 +71,7 @@ static struct virtual_pointer *pending_axis(struct wl_resource *resource, uint32
         return NULL;
     }
     struct virtual_pointer *p = wl_resource_get_user_data(resource);
-    if (!p) return NULL;
+    if (!p || lock_shields_input(p->server)) return NULL;
     struct pointer_axis *event = &p->axis[axis];
     event->device = p->device;
     event->time_msec = time;
@@ -153,6 +153,9 @@ static void create_pointer_with_output(struct wl_client *client, struct wl_resou
     }
     p->server = s;
     p->resource = resource;
+    p->device->client = client;
+    p->device->injected = true;
+    wl_list_init(&p->link);
     wl_resource_set_implementation(resource, &pointer_impl_requests, p, pointer_resource_destroy);
     wl_list_insert(&s->virtual_pointers, &p->link);
     struct screen *target = output ? screen_from_resource(output) : NULL;
@@ -161,6 +164,7 @@ static void create_pointer_with_output(struct wl_client *client, struct wl_resou
         if (o->screen != target) continue;
         p->output = target;
         listen(&p->output_destroy, &target->events.destroy, output_destroyed);
+        break;
     }
 }
 
@@ -195,14 +199,14 @@ static struct virtual_keyboard *keyboard_ready(struct wl_resource *resource) {
 static void keyboard_key(struct wl_client *client, struct wl_resource *resource, uint32_t time,
         uint32_t key, uint32_t state) {
     struct virtual_keyboard *k = keyboard_ready(resource);
-    if (!k) return;
+    if (!k || lock_shields_input(k->device->server)) return;
     input_key(k->device, time, key, state);
 }
 
 static void keyboard_modifiers(struct wl_client *client, struct wl_resource *resource,
         uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
     struct virtual_keyboard *k = keyboard_ready(resource);
-    if (!k) return;
+    if (!k || lock_shields_input(k->device->server)) return;
     struct keyboard_modifiers mods = { depressed, latched, locked, group };
     if (!ime_virtual_modifiers(k->device, &mods)) input_modifiers(k->device, &mods);
 }
@@ -234,6 +238,7 @@ static void create_keyboard(struct wl_client *client, struct wl_resource *manage
     }
     k->resource = resource;
     k->device->client = client;
+    k->device->injected = true;
     wl_resource_set_implementation(resource, &keyboard_requests, k, keyboard_resource_destroy);
     input_add(s, k->device);
 }

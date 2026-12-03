@@ -960,6 +960,7 @@ static void unmapped(struct wl_listener *listener, void *data) {
     window_retire(w);
     w->mapped = false;
     w->configured = false;
+    agent_window_gone(w->server, w->target.id);
     if (w->server->grab_id == w->target.id) grab_clear(w->server);
     node_set_enabled(w->tree, false);
     if (w->server->focused == w->target.id) update_keyboard_focus(w->server);
@@ -1066,6 +1067,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     if (s->focused == w->target.id) tomoe_focus(s, 0);
     window_retire(w);
     bool admitted = w->admitted;
+    agent_window_gone(s, w->target.id);
     capture_window_gone(s, w->target.id);
     foreign_forget(s, w->target.id);
     wl_list_remove(&w->link);

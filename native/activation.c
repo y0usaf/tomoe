@@ -157,7 +157,7 @@ static void activate(struct wl_client *client, struct wl_resource *resource,
     bool accepted = found->accepted, activate = found->activate;
     uint64_t deadline = found->deadline_msec;
     token_destroy(found);
-    if (!accepted || deadline_expired(deadline)) return;
+    if (!accepted || deadline_expired(deadline) || lock_shields_input(s)) return;
     uint32_t id = find_window_id_for_surface(s, surface);
     if (id && window_surface_mapped(s, surface)) {
         emit_request(s, id, activate);

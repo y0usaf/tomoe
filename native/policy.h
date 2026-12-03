@@ -185,6 +185,13 @@ void resources_stop(struct tomoe *server);
 int tomoe_service_run_begin(const char *runtime, int *cleared, char *error, size_t error_size);
 void tomoe_service_run_end(void);
 pv tomoe_memory_report(struct tomoe *server);
+pv agent_lease_pv(struct tomoe *server, uint32_t window_id, bool supervised);
+pv agent_unlease_pv(struct tomoe *server);
+pv agent_status_pv(struct tomoe *server);
+pv agent_act_pv(struct tomoe *server, uint32_t window_id, const char *action,
+        double x, double y, double dx, double dy, const char *button,
+        int count, const char *text, const char *key);
+pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path);
 pv resources_describe(struct tomoe *server, const char *kind);
 
 void loop_request_quit(struct tomoe *server);

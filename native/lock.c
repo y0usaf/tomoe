@@ -181,6 +181,10 @@ static void begin_locking(struct tomoe *s) {
     }
     node_set_enabled(s->lock_tree, true);
     input_lock_begin(s);
+    seat_pointer_end_grab(s->seat);
+    seat_keyboard_end_grab(s->seat);
+    agent_unlease(s);
+    capture_lock(s);
     update_keyboard_focus(s);
     schedule_scene(s);
     if (!any) confirm(s);
@@ -304,8 +308,15 @@ static const struct ext_session_lock_v1_interface lock_impl = {
 static void lock_resource_destroy(struct wl_resource *resource) {
     struct tomoe *s = wl_resource_get_user_data(resource);
     if (!s || s->session_lock != resource) return;
+    bool waiting = s->lock_state == LOCK_WAITING;
     lock_forget(s);
-    if (s->lock_state == LOCK_WAITING) begin_locking(s);
+    if (!waiting) return;
+    if (s->lock_deadline_source) wl_event_source_remove(s->lock_deadline_source);
+    s->lock_deadline_source = NULL;
+    s->lock_state = LOCK_UNLOCKED;
+    node_set_enabled(s->lock_tree, false);
+    update_keyboard_focus(s);
+    schedule_scene(s);
 }
 
 static void lock(struct wl_client *client, struct wl_resource *manager, uint32_t id) {

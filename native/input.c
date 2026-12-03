@@ -35,6 +35,7 @@ struct keyboard {
     struct wl_list link;
     struct tomoe *server;
     struct input_device *device;
+    struct wl_client *owner;
     struct keymap_slot xkb;
     uint64_t id;
     struct wl_listener destroy;
@@ -192,9 +193,10 @@ static uint32_t keyboard_leds(const struct keymap_slot *keyboard) {
 static bool keyboard_has_pressed(struct tomoe *s,
         const struct keyboard *ignore, uint32_t keycode) {
     if (!s || keycode >= TOMOE_KEYCODE_COUNT) return false;
+    struct wl_client *owner = ignore ? ignore->owner : NULL;
     struct keyboard *keyboard;
     wl_list_for_each(keyboard, &s->keyboards, link) {
-        if (keyboard != ignore && keyboard->pressed[keycode]) return true;
+        if (keyboard != ignore && keyboard->owner == owner && keyboard->pressed[keycode]) return true;
     }
     return false;
 }
@@ -632,6 +634,7 @@ bool keyboard_profile_publish(struct tomoe *s, struct presentation *plan) {
             seat_keyboard_keymap_changed(s->seat);
         if (active_modifiers_changed) seat_keyboard_notify_modifiers(s->seat, &active->modifiers);
     }
+
     return true;
 }
 
@@ -678,6 +681,7 @@ void keyboard_logical_finish(struct tomoe *s) {
     struct logical_keyboard *logical = s->logical_keyboard;
     if (s->seat && seat_get_keyboard(s->seat) == &logical->xkb)
         seat_set_keyboard(s->seat, NULL);
+
     txkb_state_unref(logical->projection_state);
     logical->projection_state = NULL;
     keymap_slot_finish(&logical->xkb);
@@ -1639,6 +1643,8 @@ static void input_pointer_button_body(struct pointer_button *input) {
     idle_notify_activity(s);
     input_stream_button(s, input->time_msec, input->button,
         input->state == WL_POINTER_BUTTON_STATE_PRESSED);
+    if (!input->device->client && input->state == WL_POINTER_BUTTON_STATE_PRESSED)
+        agent_human_input(s);
     if (input->state == WL_POINTER_BUTTON_STATE_PRESSED) sound_play(s, SOUND_BUTTON);
     if (s->screenshot && !lock_active(s)) {
         screenshot_button(s, input->button, input->state == WL_POINTER_BUTTON_STATE_PRESSED);
@@ -1787,9 +1793,10 @@ static void binding_event(struct keyboard *keyboard, const struct binding *bindi
 static bool keyboard_has_unconsumed(struct tomoe *s,
         const struct keyboard *ignore, uint32_t keycode) {
     if (!s || keycode >= TOMOE_KEYCODE_COUNT) return false;
+    struct wl_client *owner = ignore ? ignore->owner : NULL;
     struct keyboard *keyboard;
     wl_list_for_each(keyboard, &s->keyboards, link) {
-        if (keyboard == ignore) continue;
+        if (keyboard == ignore || keyboard->owner != owner) continue;
         if (keyboard->pressed[keycode] &&
                 !keyboard->latches[keycode].consumed) return true;
     }
@@ -1925,8 +1932,12 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
     }
 
     struct logical_keyboard *logical = s->logical_keyboard;
+    bool physical = !k->device->client;
+    bool privileged = physical || tomoe_test_flag("virtual-bindings");
+    if (physical && input->state == WL_KEYBOARD_KEY_STATE_PRESSED)
+        agent_human_input(s);
     const txkb_keysym_t *syms = NULL;
-    if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && logical && logical->xkb.xkb_state) {
+    if (physical && input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && logical && logical->xkb.xkb_state) {
         int raw = txkb_state_key_get_syms(logical->xkb.xkb_state, input->keycode + 8, &syms);
         for (int i = 0; i < raw; i++) {
             if (syms[i] < TXKB_KEY_XF86Switch_VT_1 || syms[i] > TXKB_KEY_XF86Switch_VT_12) continue;
@@ -1937,10 +1948,20 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
         }
     }
     int count = keyboard_binding_syms(logical, input->keycode, &syms);
-    uint32_t mods = logical ? keymap_slot_modifiers(&logical->xkb) : 0;
+    uint32_t mods = (physical && logical) ? keymap_slot_modifiers(&logical->xkb) :
+        keymap_slot_modifiers(&k->xkb);
     mods &= MOD_SHIFT | MOD_CTRL |
         MOD_ALT | MOD_LOGO;
-    if (s->screenshot && tracked && !lock_active(s)) {
+    if (physical && input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked &&
+            (mods & (MOD_CTRL | MOD_ALT | MOD_LOGO)) == (MOD_CTRL | MOD_ALT | MOD_LOGO)) {
+        for (int i = 0; i < count; i++) {
+            if (syms[i] != TXKB_KEY_BackSpace) continue;
+            k->latches[input->keycode].consumed = true;
+            tomoe_panic(s);
+            return;
+        }
+    }
+    if (privileged && s->screenshot && tracked && !lock_active(s)) {
         if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
             txkb_keysym_t typed = logical && logical->xkb.xkb_state ?
                 txkb_state_key_get_one_sym(logical->xkb.xkb_state, input->keycode + 8) :
@@ -1953,7 +1974,7 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
         logical_key_event_done(s, input->keycode, input->state, first_global, last_global);
         return;
     }
-    if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && !lock_active(s) &&
+    if (privileged && input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && !lock_active(s) &&
             !shortcuts_inhibited(s) && !policy_link_up(s)) {
         struct binding *b = NULL;
         for (int i = 0; i < count; i++) {
@@ -1966,7 +1987,7 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
             return;
         }
     }
-    if (s->grab_owner && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
+    if (privileged && s->grab_owner && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
         if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
             struct binding_latch *latch = &k->latches[input->keycode];
             latch->consumed = true;
@@ -1993,7 +2014,7 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
         logical_key_event_done(s, input->keycode, input->state, first_global, last_global);
         return;
     }
-    if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
+    if (privileged && input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
         struct binding *b = NULL;
         for (int i = 0; i < count; i++) {
             struct binding *candidate = binding_find(s, mods, syms[i], NULL);
@@ -2010,22 +2031,24 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
             return;
         }
     }
-    if (tracked && input->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-        bool duplicate = keyboard_has_unconsumed(s, k, input->keycode);
-        if (!duplicate && logical)
+    if (k->owner == NULL) {
+        if (tracked && input->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+            bool duplicate = keyboard_has_unconsumed(s, k, input->keycode);
+            if (!duplicate && logical)
+                seat_keyboard_notify_key(s->seat, input->time_msec,
+                    input->keycode, input->state);
+        } else if (tracked && input->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            bool held_elsewhere = keyboard_has_unconsumed(s, k, input->keycode);
+            if (!held_elsewhere && logical)
+                seat_keyboard_notify_key(s->seat, input->time_msec,
+                    input->keycode, input->state);
+        } else if (logical) {
             seat_keyboard_notify_key(s->seat, input->time_msec,
                 input->keycode, input->state);
-    } else if (tracked && input->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
-        bool held_elsewhere = keyboard_has_unconsumed(s, k, input->keycode);
-        if (!held_elsewhere && logical)
-            seat_keyboard_notify_key(s->seat, input->time_msec,
-                input->keycode, input->state);
-    } else if (logical) {
-        seat_keyboard_notify_key(s->seat, input->time_msec,
-            input->keycode, input->state);
+        }
+        logical_key_event_done(s, input->keycode, input->state,
+            first_global, last_global);
     }
-    logical_key_event_done(s, input->keycode, input->state,
-        first_global, last_global);
 }
 
 void input_key(struct input_device *device, uint32_t time_msec, uint32_t keycode,
@@ -2070,7 +2093,7 @@ void input_modifiers(struct input_device *device, const struct keyboard_modifier
 }
 
 static void capabilities(struct tomoe *s) {
-    bool keyboard = !wl_list_empty(&s->keyboards);
+    bool keyboard = s->logical_keyboard != NULL || !wl_list_empty(&s->keyboards);
     seat_set_capabilities(s->seat, WL_SEAT_CAPABILITY_POINTER |
         (keyboard ? WL_SEAT_CAPABILITY_KEYBOARD : 0));
     if (keyboard) update_keyboard_focus(s);
@@ -2140,6 +2163,7 @@ void input_add(struct tomoe *s, struct input_device *device) {
     if (!k) { fail(s, "keyboard allocation failed"); return; }
     k->server = s;
     k->device = device;
+    k->owner = device->client;
     k->xkb.keymap_fd = -1;
     bool ok = s->keyboard_profile && s->keyboard_profile->keymap &&
         keymap_slot_set(&k->xkb, s->keyboard_profile->keymap);
@@ -2186,5 +2210,33 @@ void input_listen(struct tomoe *s) {
         return;
     }
     s->keyboard_profile = profile;
+    if (s->logical_keyboard) seat_set_keyboard(s->seat, &s->logical_keyboard->xkb);
     capabilities(s);
+}
+
+struct keymap_slot *input_logical_keymap(struct tomoe *s) {
+    return s && s->logical_keyboard ? &s->logical_keyboard->xkb : NULL;
+}
+
+void input_release_all(struct tomoe *s) {
+    if (!s) return;
+    struct keyboard *k;
+    wl_list_for_each(k, &s->keyboards, link) keyboard_latches_finish(k);
+    pointer_release_client_buttons(s, 0);
+    ui_input_finish(s);
+    memset(s->pointer_latches, 0, sizeof(s->pointer_latches));
+}
+
+void tomoe_panic(struct tomoe *s) {
+    if (!s) return;
+    agent_unlease(s);
+    grab_clear(s);
+    seat_pointer_end_grab(s->seat);
+    seat_keyboard_end_grab(s->seat);
+    input_release_all(s);
+    ime_reset(s);
+    if (tomoe_test_flag("panic-capture")) capture_lock(s);
+    update_keyboard_focus(s);
+    pointer_refresh(s);
+    schedule_scene(s);
 }

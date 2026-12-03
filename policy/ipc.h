@@ -7,6 +7,7 @@
 struct tomoe;
 struct ipc_server;
 
+struct ipc_server *ipc_adopt_read_only(int fd);
 void ipc_stop(struct ipc_server *server);
 void ipc_serve(struct ipc_server *server);
 bool ipc_pending(struct ipc_server *server);

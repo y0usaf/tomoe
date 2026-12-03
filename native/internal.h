@@ -313,6 +313,7 @@ struct input_device {
     struct libinput_device *libinput;
     struct keyboard *keyboard;
     struct wl_client *client;
+    bool injected;
     void *data;
     struct {
         struct wl_signal destroy;
@@ -1118,6 +1119,7 @@ struct selection_slot {
 };
 struct seat {
     struct tomoe *server;
+    const char *name;
     struct wl_global *global;
     uint32_t capabilities;
     struct wl_list clients, controls, drag_offers;
@@ -1158,6 +1160,17 @@ struct tomoe {
     int cursor_theme_fd;
     struct wl_event_source *cursor_theme_source;
     struct seat *seat;
+    struct {
+        bool active;
+        bool supervised;
+        uint32_t window_id;
+        struct surface *ptr_surface;
+        struct surface *kbd_surface;
+        struct wl_listener ptr_destroy;
+        struct wl_listener kbd_destroy;
+        double pointer_x, pointer_y;
+        uint32_t capture_seq;
+    } agent;
     struct logical_keyboard *logical_keyboard;
     struct keyboard_profile *keyboard_profile;
     struct ime *ime;
@@ -1648,6 +1661,10 @@ void drag_icons_refresh(struct tomoe *s);
 bool ime_listen(struct tomoe *s);
 bool input_method_listen(struct tomoe *s);
 void ime_focus(struct tomoe *s, struct surface *surface);
+void ime_reset(struct tomoe *s);
+void capture_lock(struct tomoe *s);
+void input_release_all(struct tomoe *s);
+void tomoe_panic(struct tomoe *s);
 bool ime_key(struct input_device *device, uint32_t time, uint32_t key, uint32_t state);
 void ime_keymap(struct tomoe *s);
 bool ime_modifiers(struct tomoe *s, const struct keyboard_modifiers *modifiers);
@@ -1688,7 +1705,15 @@ void screenshot_finish(struct tomoe *s);
 struct surface *lock_keyboard_surface(struct tomoe *s);
 
 struct seat *seat_create(struct tomoe *s);
+struct seat *seat_create_named(struct tomoe *s, const char *name);
 void seat_destroy(struct seat *seat);
+struct keymap_slot *input_logical_keymap(struct tomoe *s);
+void agent_unlease(struct tomoe *s);
+void agent_window_gone(struct tomoe *s, uint32_t id);
+void agent_human_input(struct tomoe *s);
+void agent_before_human_pointer(struct tomoe *s, struct surface *surface);
+void agent_before_human_keyboard(struct tomoe *s, struct surface *surface);
+void agent_client_gone(struct tomoe *s, struct wl_client *client);
 struct seat_client *seat_client_for(struct seat *seat, struct wl_client *client);
 struct seat_client *seat_client_from_resource(struct wl_resource *resource);
 void seat_set_capabilities(struct seat *seat, uint32_t capabilities);

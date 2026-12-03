@@ -146,6 +146,17 @@ void ime_focus(struct tomoe *s, struct surface *surface) {
         zwp_text_input_v3_send_enter(t->resource, surface->resource);
     }
 }
+void ime_reset(struct tomoe *s) {
+    struct ime *ime = s ? s->ime : NULL;
+    if (!ime) return;
+    deactivate(ime);
+    ime_focus(s, NULL);
+    struct input_method *m = ime->method;
+    if (m && m->grab) {
+        wl_resource_set_user_data(m->grab, NULL);
+        m->grab = NULL;
+    }
+}
 static void text_destroy(struct wl_resource *resource) {
     struct text_input *t = wl_resource_get_user_data(resource);
     if (t->ime->enabled == t) deactivate(t->ime);
@@ -208,17 +219,24 @@ static void rectangle(struct wl_client *client, struct wl_resource *resource,
 static void text_commit(struct wl_client *client, struct wl_resource *resource) {
     struct text_input *t = wl_resource_get_user_data(resource);
     t->serial++;
-    if (!t->surface) return;
+    if (!t->surface) {
+        zwp_text_input_v3_send_done(t->resource, t->serial);
+        return;
+    }
     if (t->enable < 0) {
         if (t->ime->enabled == t) deactivate(t->ime);
         state_clear(&t->current);
         state_clear(&t->pending);
         t->enable = 0;
+        zwp_text_input_v3_send_done(t->resource, t->serial);
         return;
     }
     bool enable = t->enable > 0;
     t->enable = 0;
-    if (enable && t->ime->enabled && t->ime->enabled != t) return;
+    if (enable && t->ime->enabled && t->ime->enabled != t) {
+        zwp_text_input_v3_send_done(t->resource, t->serial);
+        return;
+    }
     char *text = t->pending.text;
     if (enable || text) {
         free(t->current.text);
@@ -238,7 +256,10 @@ static void text_commit(struct wl_client *client, struct wl_resource *resource) 
             zwp_input_method_v2_send_activate(m->resource);
         }
     }
-    if (t->ime->enabled != t || !m) return;
+    if (t->ime->enabled != t || !m) {
+        zwp_text_input_v3_send_done(t->resource, t->serial);
+        return;
+    }
     method_state(m, t);
     method_done(m);
 }
@@ -464,7 +485,7 @@ bool input_method_listen(struct tomoe *s) {
 bool ime_key(struct input_device *device, uint32_t time, uint32_t key, uint32_t state) {
     struct tomoe *s = device->server;
     struct input_method *m = s->ime ? s->ime->method : NULL;
-    if (!m || !m->grab || lock_active(s)) return false;
+    if (!m || !m->grab || lock_shields_input(s)) return false;
     if (device->client == wl_resource_get_client(m->resource)) {
         seat_keyboard_send_key(s->seat, time, key, state);
     } else {
@@ -475,14 +496,15 @@ bool ime_key(struct input_device *device, uint32_t time, uint32_t key, uint32_t 
 }
 bool ime_modifiers(struct tomoe *s, const struct keyboard_modifiers *mods) {
     struct input_method *m = s->ime ? s->ime->method : NULL;
-    if (!m || !m->grab || lock_active(s)) return false;
+    if (!m || !m->grab || lock_shields_input(s)) return false;
     zwp_input_method_keyboard_grab_v2_send_modifiers(m->grab,
         wl_display_next_serial(s->display), mods->depressed, mods->latched, mods->locked, mods->group);
     return true;
 }
 bool ime_virtual_modifiers(struct input_device *device, const struct keyboard_modifiers *mods) {
     struct ime *ime = device->server->ime;
-    if (!ime || !ime->method || device->client != wl_resource_get_client(ime->method->resource)) return false;
+    if (!ime || !ime->method || lock_shields_input(device->server) ||
+            device->client != wl_resource_get_client(ime->method->resource)) return false;
     seat_keyboard_send_modifiers(device->server->seat, mods);
     return true;
 }

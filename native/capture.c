@@ -124,6 +124,10 @@ static void capture(struct wl_client *client, struct wl_resource *manager, uint3
         return;
     }
     wl_resource_set_implementation(resource, &frame_impl, NULL, frame_resource_destroy);
+    if (lock_shields_input(s)) {
+        zwlr_screencopy_frame_v1_send_failed(resource);
+        return;
+    }
     struct screen *output = screen_from_resource(output_resource);
     struct output *o = NULL, *candidate;
     wl_list_for_each(candidate, &s->outputs, link)
@@ -451,6 +455,19 @@ static void session_stop(struct session *session) {
     ext_image_copy_capture_session_v1_send_stopped(session->resource);
     wl_list_remove(&session->link);
     wl_list_init(&session->link);
+}
+
+void capture_lock(struct tomoe *s) {
+    struct copy_frame *frame, *next_frame;
+    wl_list_for_each_safe(frame, next_frame, &s->copy_frames, link) frame_fail(frame);
+    struct session *session, *next_session;
+    wl_list_for_each_safe(session, next_session, &s->capture_sessions, link) session_stop(session);
+    struct cursor_session *cursor;
+    wl_list_for_each(cursor, &s->cursor_sessions, link) {
+        if (!cursor->entered) continue;
+        ext_image_copy_capture_cursor_session_v1_send_leave(cursor->resource);
+        cursor->entered = false;
+    }
 }
 
 static void image_frame_resource_destroy(struct wl_resource *resource) {
@@ -873,6 +890,10 @@ static void create_session(struct wl_client *client, struct wl_resource *manager
     }
     struct wl_resource *resource = session_resource(client, id);
     if (!resource) return;
+    if (lock_shields_input(s)) {
+        ext_image_copy_capture_session_v1_send_stopped(resource);
+        return;
+    }
     struct source *source = wl_resource_get_user_data(source_resource);
     struct session *session = source ? calloc(1, sizeof(*session)) : NULL;
     if (!session || !source_size(s, source, &session->width, &session->height,
@@ -905,7 +926,7 @@ static void cursor_update(struct cursor_session *cursor) {
     bool entered = false;
     int x = 0, y = 0, hotspot_x = 0, hotspot_y = 0, width = 0, height = 0;
     enum wl_output_transform transform = WL_OUTPUT_TRANSFORM_NORMAL;
-    if (o && image->texture && !s->cursor_hidden) {
+    if (o && image->texture && !s->cursor_hidden && !lock_shields_input(s)) {
         double ratio = snapped_scale(o->screen->scale) / image->scale;
         int display_width = pixel_round(image->texture->width * ratio);
         int display_height = pixel_round(image->texture->height * ratio);
@@ -970,7 +991,11 @@ static void cursor_session_capture(struct wl_client *client, struct wl_resource 
     }
     struct wl_resource *capture_resource = session_resource(client, id);
     if (!capture_resource) return;
-    struct session *session = cursor && source_output(cursor->server, &cursor->source) ?
+    if (!cursor || lock_shields_input(cursor->server)) {
+        ext_image_copy_capture_session_v1_send_stopped(capture_resource);
+        return;
+    }
+    struct session *session = source_output(cursor->server, &cursor->source) ?
         calloc(1, sizeof(*session)) : NULL;
     if (!session) {
         ext_image_copy_capture_session_v1_send_stopped(capture_resource);
@@ -1184,6 +1209,10 @@ bool capture_cursorless_only(const struct output *o) {
 
 void capture_serve(struct output *o, struct buffer *committed, bool scanout) {
     struct tomoe *s = o->server;
+    if (lock_shields_input(s)) {
+        capture_lock(s);
+        return;
+    }
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     struct session *session, *next_session;

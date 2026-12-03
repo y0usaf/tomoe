@@ -865,6 +865,28 @@ static pv prim_memory(int argc, pv *argv) {
     return tomoe_memory_report(server());
 }
 
+static pv prim_agent_lease(int argc, pv *argv) {
+    return agent_lease_pv(server(), (uint32_t)unsigned_integer(argv[0]), truth(argv[1]));
+}
+
+static pv prim_agent_unlease(int argc, pv *argv) {
+    return agent_unlease_pv(server());
+}
+
+static pv prim_agent_status(int argc, pv *argv) {
+    return agent_status_pv(server());
+}
+
+static pv prim_agent_act(int argc, pv *argv) {
+    return agent_act_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]),
+        real(argv[2]), real(argv[3]), real(argv[4]), real(argv[5]),
+        string(argv[6]), (int)integer(argv[7]), string(argv[8]), string(argv[9]));
+}
+
+static pv prim_capture_window(int argc, pv *argv) {
+    return agent_capture_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]));
+}
+
 static const struct primitive {
     const char *name;
     prim_fn fn;
@@ -927,6 +949,11 @@ static const struct primitive {
     { "%native-errors", prim_native_errors, 0, 0 },
     { "%fence", prim_fence, 0, 0 },
     { "%memory", prim_memory, 0, 0 },
+    { "%agent-lease", prim_agent_lease, 2, 2 },
+    { "%agent-unlease", prim_agent_unlease, 0, 0 },
+    { "%agent-status", prim_agent_status, 0, 0 },
+    { "%agent-act", prim_agent_act, 10, 10 },
+    { "%capture-window", prim_capture_window, 2, 2 },
     { "%present-apply", prim_present_apply, 0, 0 },
     { "%present-stack", prim_present_stack, 1, 1 },
     { "%present-abort", prim_present_abort, 0, 0 },

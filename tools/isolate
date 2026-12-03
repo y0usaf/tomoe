@@ -49,14 +49,18 @@ if [[ ${1:-} == --inside ]]; then
 	if [[ -d $home ]]; then
 		mount --rbind -o ro=recursive "$home" "$home"
 	fi
-	mount -t tmpfs -o mode=1777 tomoe-isolate /tmp/.X11-unix
+	mount -t tmpfs -o mode=1777 tomoe-isolate /tmp
+	mkdir -p /tmp/.X11-unix
+	chmod 1777 /tmp/.X11-unix
+	mount -t tmpfs -o mode=1777 tomoe-isolate /dev/shm
 	mount -t tmpfs -o mode=0755 tomoe-isolate /dev/input
-	for node in /dev/uinput /dev/uhid; do
+	for node in /dev/uinput /dev/uhid /dev/dri/card*; do
 		[[ -e $node ]] && mount --bind /dev/null "$node"
 	done
 	mkdir -p "$dir"
 	mount --no-canonicalize --bind /proc/self/fd/3 "$dir"
 	exec 3<&-
+	cd "$dir"
 	set +e
 	exec unshare --user --map-user="$uid" --map-group="$gid" -- \
 		env -i "HOME=$dir/home" "USER=$(id -un "$uid" 2>/dev/null || echo "$uid")" "PATH=$path" \
@@ -97,7 +101,7 @@ mkdir -p "$dir/home" "$dir/run" || die "cannot make $dir"
 chmod 0700 "$dir/run"
 uid=$(id -u) gid=$(id -g)
 [[ $dir == "/run/user/$uid" || $dir == "/run/user/$uid/"* || $dir != /run/user/* ]] || die "$dir is another user's runtime directory"
-[[ $dir != "/run/user/$uid" && $dir != /tmp/.X11-unix* && $dir != /dev/* ]] || die "$dir would be hidden by the isolation itself"
+[[ $dir != "/run/user/$uid" && $dir != /tmp && $dir != /tmp/.X11-unix* && $dir != /dev/* ]] || die "$dir would be hidden by the isolation itself"
 
-exec unshare --map-root-user --mount --net --pid --fork --kill-child --mount-proc -- \
+exec unshare --map-root-user --mount --ipc --net --pid --fork --kill-child --mount-proc -- \
 	bash "$(realpath "$0")" --inside "$dir" "$uid" "$gid" "$PATH" "${LANG:-C.UTF-8}" "$(getent passwd "$uid" | cut -d: -f6)" "$@"

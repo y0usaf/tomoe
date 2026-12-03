@@ -49,6 +49,8 @@ static struct test_flag {
     { "policy-ring", NULL, false },
     { "policy-crash-before-flush", NULL, false },
     { "policy-crash-before-done", NULL, false },
+    { "virtual-bindings", NULL, false },
+    { "panic-capture", NULL, false },
 };
 
 static struct test_flag *flag_for(const char *name) {

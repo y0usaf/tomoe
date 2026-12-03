@@ -398,6 +398,8 @@ static void selection_destroyed(struct wl_listener *listener, void *data) {
     detach(listener);
     seat->selection.source = NULL;
     selection_changed(seat, false);
+    if (seat->server && seat->server->xwayland && seat == seat->server->seat)
+        xwm_wayland_selection(seat->server, false, false);
 }
 
 static void primary_destroyed(struct wl_listener *listener, void *data) {
@@ -405,6 +407,8 @@ static void primary_destroyed(struct wl_listener *listener, void *data) {
     detach(listener);
     seat->primary.source = NULL;
     selection_changed(seat, true);
+    if (seat->server && seat->server->xwayland && seat == seat->server->seat)
+        xwm_wayland_selection(seat->server, true, false);
 }
 
 static void slot_set(struct selection_slot *slot, struct source *src, wl_notify_func_t destroyed) {
@@ -420,7 +424,8 @@ static void set_selection(struct seat *seat, struct source *src, bool primary) {
     if (slot->source == src) return;
     slot_set(slot, src, primary ? primary_destroyed : selection_destroyed);
     selection_changed(seat, primary);
-    if (seat->server && seat->server->xwayland) xwm_wayland_selection(seat->server, primary, src != NULL);
+    if (seat->server && seat->server->xwayland && seat == seat->server->seat)
+        xwm_wayland_selection(seat->server, primary, src != NULL);
 }
 bool selection_source_info(struct tomoe *s, bool primary, bool *x11,
         const char *const **mimes, size_t *count) {
@@ -781,7 +786,8 @@ static void primary_set_selection(struct wl_client *client, struct wl_resource *
         struct wl_resource *source_resource, uint32_t serial) {
     struct seat_client *c = wl_resource_get_user_data(device);
     struct source *src = source_from(source_resource);
-    if (src) src->used = true;
+    if (c && src && c->seat->primary.source == src) return;
+    if (!claim(device, src, 0)) return;
     if (!c) {
         if (src) source_free(src, true);
         return;

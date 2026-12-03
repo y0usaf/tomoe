@@ -215,18 +215,137 @@ report a session command returned."
                  (when (getf spec :default-p)
                    (list (cons "default" (ipc-command-value (getf spec :default))))))))
 
+(defun ipc-binding-modifiers (mask)
+  (let ((mods nil))
+    (when (logtest 64 mask) (push "Super" mods))
+    (when (logtest 8 mask) (push "Alt" mods))
+    (when (logtest 4 mask) (push "Ctrl" mods))
+    (when (logtest 1 mask) (push "Shift" mods))
+    (nreverse mods)))
+
+(defun ipc-binding-chord (binding)
+  (let* ((mods (ipc-binding-modifiers (getf binding :modifiers 0)))
+         (parts (append mods (list (or (getf binding :keysym) ""))))
+         (result ""))
+    (dolist (part parts result)
+      (setf result (if (zerop (length result)) part
+                       (concatenate 'string result "+" part))))))
+
+(defun ipc-binding-arguments-json (args)
+  (apply #'json-object
+         (loop for (key value) on args by #'cddr
+               collect (cons (string-downcase key) (ipc-command-value value)))))
+
+(defun ipc-bindings (context)
+  (apply #'json-array
+         (loop for binding in (sort (copy-list (getf context :bindings)) #'<
+                                    :key (lambda (b) (getf b :order 0)))
+               for call = (getf binding :call)
+               for is-callback = (and (consp call) (eq (first call) :callback))
+               for cmd = (if is-callback nil (first call))
+               for args = (if is-callback nil (rest call))
+               collect (apply #'json-object
+                              (append
+                               (list (cons "chord" (ipc-binding-chord binding))
+                                     (cons "modifiers"
+                                           (apply #'json-array
+                                                  (ipc-binding-modifiers (getf binding :modifiers 0))))
+                                     (cons "keysym" (or (getf binding :keysym) ""))
+                                     (cons "owner" (or (getf binding :owner) ""))
+                                     (cons "description" (or (getf binding :description) "")))
+                               (when cmd
+                                 (list (cons "command" cmd)
+                                       (cons "arguments" (ipc-binding-arguments-json args)))))))))
+
+(defun ipc-command-keys (context name)
+  (loop for binding in (sort (copy-list (getf context :bindings)) #'<
+                             :key (lambda (b) (getf b :order 0)))
+        for call = (getf binding :call)
+        when (and (consp call) (stringp (first call)) (equal (first call) name))
+          collect (ipc-binding-chord binding)))
+
 (defun ipc-commands (context)
-  "Every registered command, its owner, description and typed arguments."
   (apply #'json-array
          (loop for entry in (getf context :commands)
                collect (json-object
                         (cons "name" (getf entry :name))
                         (cons "owner" (getf entry :owner))
                         (cons "description" (getf entry :description))
+                        (cons "keys" (apply #'json-array
+                                            (ipc-command-keys context (getf entry :name))))
                         (cons "arguments"
                               (apply #'json-array
                                      (loop for spec in (getf entry :arguments)
                                            collect (ipc-command-argument-json spec))))))))
+
+(defun ipc-lease-json (status)
+  (json-object (cons "active" (json-boolean (getf status :active)))
+               (cons "window" (getf status :window 0))
+               (cons "supervised" (json-boolean (getf status :supervised)))
+               (cons "mode" (or (getf status :mode) "none"))))
+
+(defun ipc-lease (params)
+  (unless (json-object-p params) (error "lease needs an object with window."))
+  (let* ((window (json-get params "window"))
+         (supervised (let ((v (json-get params "supervised")))
+                       (and v (not (eq v +json-false+)))))
+         (status nil)
+         (payload nil))
+    (unless (integerp window) (error "lease requires an integer window id."))
+    (setf status (%agent-lease window supervised))
+    (setf payload (ipc-lease-json status))
+    (when (%json-subscribed-p)
+      (%json-broadcast "lease_change" payload))
+    payload))
+
+(defun ipc-unlease ()
+  (let ((payload (ipc-lease-json (%agent-unlease))))
+    (when (%json-subscribed-p)
+      (%json-broadcast "lease_change" payload))
+    payload))
+
+(defun ipc-lease-status ()
+  (ipc-lease-json (%agent-status)))
+
+(defun ipc-number-param (params key &optional (default 0d0))
+  (let ((value (json-get params key)))
+    (if (numberp value) (float value 1d0) default)))
+
+(defun ipc-act (params)
+  (unless (json-object-p params) (error "act needs an object with window and action."))
+  (let* ((window (json-get params "window"))
+         (action (json-get params "action"))
+         (x (ipc-number-param params "x" 0d0))
+         (y (ipc-number-param params "y" 0d0))
+         (dx (ipc-number-param params "dx" 0d0))
+         (dy (ipc-number-param params "dy" 0d0))
+         (button (or (and (stringp (json-get params "button")) (json-get params "button")) "left"))
+         (count (let ((c (json-get params "count"))) (if (integerp c) c 1)))
+         (text (or (and (stringp (json-get params "text")) (json-get params "text")) ""))
+         (key (or (and (stringp (json-get params "key")) (json-get params "key")) "")))
+    (unless (integerp window) (error "act requires an integer window id."))
+    (unless (stringp action) (error "act requires an action string."))
+    (let ((res (%agent-act window action x y dx dy button count text key)))
+      (json-object (cons "ok" (json-boolean (getf res :ok)))
+                   (cons "window" (getf res :window 0))
+                   (cons "action" (or (getf res :action) action))
+                   (cons "mode" (or (getf res :mode) ""))))))
+
+(defun ipc-capture (params)
+  (let* ((window (and (json-object-p params) (json-get params "window")))
+         (path (or (and (json-object-p params) (stringp (json-get params "path"))
+                        (json-get params "path"))
+                   ""))
+         (target (if (integerp window) window (focused-window))))
+    (unless (and (integerp target) (plusp target))
+      (error "capture requires a window id (or a focused window)."))
+    (let ((res (%capture-window target path)))
+      (json-object (cons "path" (or (getf res :path) ""))
+                   (cons "window" (getf res :window 0))
+                   (cons "width" (getf res :width 0))
+                   (cons "height" (getf res :height 0))
+                   (cons "logical_width" (getf res :logical-width 0))
+                   (cons "logical_height" (getf res :logical-height 0))))))
 
 (defun ipc-command (params)
   (unless (json-object-p params)
@@ -297,8 +416,14 @@ The reply's \"events\" lets the core record the filter."
     (unless (or all (and (consp events) (eq (first events) :json-array)
                          (every #'stringp (second events))))
       (error "invalid subscribe params (expected {~S: [~S]})" "events" "..."))
-    (let ((names (unless all (second events))))
-      (when (or all (some (lambda (name) (member name *input-events* :test #'equal)) names))
+    (let* ((names (unless all (second events)))
+           (wants-input (or all (some (lambda (name)
+                                        (member name *input-events* :test #'equal))
+                                      names)))
+           (session (and (fboundp '%ipc-read-only-p) (%ipc-read-only-p))))
+      (when (and session names wants-input)
+        (error "the session socket does not carry input events."))
+      (when (and wants-input (not session))
         (%input-stream 1))
       (unless (%r :ipc-baseline-sent)
         (%r! :ipc-baseline-sent t)
@@ -332,7 +457,13 @@ mounted extensions own."
     ((equal method "cursor") (ipc-cursor params))
     ((equal method "view") (ipc-view (runtime-effective)))
     ((equal method "commands") (ipc-commands (runtime-effective)))
+    ((equal method "bindings") (ipc-bindings (runtime-effective)))
     ((equal method "command") (ipc-command params))
+    ((equal method "lease") (ipc-lease params))
+    ((equal method "unlease") (ipc-unlease))
+    ((equal method "lease_status") (ipc-lease-status))
+    ((equal method "act") (ipc-act params))
+    ((equal method "capture") (ipc-capture params))
     ((equal method "subscribe") (ipc-subscribe params))
     ((equal method "quit") (%quit) t)
     ((equal method "screencast_select") (ipc-screencast-select params))
