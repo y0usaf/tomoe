@@ -12,6 +12,8 @@
 #define TOMOE_XKB_NAMES_MAX (TOMOE_XKB_NAME_MAX * 5)
 #define TOMOE_KEYCODE_COUNT 768
 
+static void grab_repeat_cancel(struct tomoe *s);
+
 struct keyboard_profile;
 
 struct key_input {
@@ -1287,6 +1289,10 @@ void presentation_input_publish(struct tomoe *s, struct presentation *plan) {
     if (s->grab_id != plan->grab_id || s->grab_mode != plan->grab_mode)
         tomoe_grab(s, plan->grab_id, plan->grab_mode);
     if (plan->grab_staged) {
+        bool owner_changed = (!s->grab_owner != !plan->grab_owner) ||
+            (s->grab_owner && plan->grab_owner &&
+             strcmp(s->grab_owner, plan->grab_owner) != 0);
+        if (owner_changed) grab_repeat_cancel(s);
         free(s->grab_owner);
         free(s->grab_otherwise);
         s->grab_owner = plan->grab_owner;
@@ -1703,6 +1709,26 @@ static void input_pointer_button_body(struct pointer_button *input) {
     event->y = (uint32_t)pixel_round(y);
     event->modifiers = modifiers;
 }
+static bool ui_scroll_deliver(struct tomoe *s, const struct pointer_axis *axis,
+        const struct ui_hit *hit) {
+    if (!hit || !hit->command || !hit->callback_id || axis->delta == 0) return false;
+    struct tomoe_event *event = policy_event_push(s, EV_UI);
+    if (!event) return false;
+    event->source_id = hit->source_id;
+    event->binding_or_callback_id = hit->callback_id;
+    event->button = 0;
+    event->modifiers = input_modifier_mask(s) & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_LOGO);
+    event->delta = axis->delta;
+    event->fx = hit->x;
+    event->fy = hit->y;
+    event->str[0] = policy_event_cstring(s, hit->owner);
+    event->str[1] = policy_event_cstring(s, hit->name);
+    event->str[2] = policy_event_cstring(s, hit->output);
+    event->str[3] = policy_event_cstring(s, hit->key);
+    event->time_us = policy_event_cstring(s, hit->command);
+    return true;
+}
+
 static void input_pointer_axis_body(struct pointer_axis *event) {
     struct tomoe *s = event->device->server;
     s->solo_mod_dirty = true;
@@ -1710,6 +1736,11 @@ static void input_pointer_axis_body(struct pointer_axis *event) {
     idle_notify_activity(s);
     if (s->grab_mode != 0) return;
     pointer_motion(s, event->time_msec, false);
+    if (!lock_active(s)) {
+        struct ui_hit hit;
+        if (ui_hit_at(s, s->pointer_x, s->pointer_y, &hit) &&
+                ui_scroll_deliver(s, event, &hit)) return;
+    }
     if (!lock_active(s) && pointer_binding_axis(s, event)) return;
     seat_pointer_notify_axis(s->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
@@ -1778,20 +1809,73 @@ static int keyboard_binding_syms(struct logical_keyboard *keyboard,
         keycode + 8, layout, 0, syms);
 }
 
-static void grab_event(struct keyboard *keyboard, uint32_t keycode, txkb_keysym_t sym) {
+static txkb_keysym_t grab_typed_sym(struct tomoe *s, uint32_t keycode) {
+    struct logical_keyboard *logical = s->logical_keyboard;
+    if (!logical || !logical->xkb.xkb_state) return TXKB_KEY_NoSymbol;
+    return txkb_state_key_get_one_sym(logical->xkb.xkb_state, keycode + 8);
+}
+
+static void grab_event(struct keyboard *keyboard, uint32_t keycode, txkb_keysym_t sym,
+        bool repeat) {
     struct tomoe *s = keyboard->server;
+    txkb_keysym_t typed = grab_typed_sym(s, keycode);
+    if (typed == TXKB_KEY_NoSymbol) typed = sym;
     char name[64] = "";
-    if (txkb_keysym_get_name(sym, name, sizeof(name)) <= 0) name[0] = 0;
+    if (txkb_keysym_get_name(typed, name, sizeof(name)) <= 0) name[0] = 0;
+    char utf8[32] = "";
+    if (txkb_keysym_to_utf8(typed, utf8, sizeof(utf8)) < 0) utf8[0] = 0;
     struct tomoe_event *event = policy_event_push(s, EV_KEY);
     if (!event) return;
     event->flags |= POLICY_KEY_KEYSYM;
+    if (repeat) event->flags |= POLICY_KEY_REPEAT;
     event->keycode = keycode;
     event->state = POLICY_KEY_PRESSED;
+    event->modifiers = input_modifier_mask(s) & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_LOGO);
     event->source_id = s->grab_source;
     event->time_us = keyboard->id;
     event->str[0] = policy_event_cstring(s, s->grab_owner);
     event->str[1] = policy_event_cstring(s, s->grab_otherwise);
     event->str[2] = policy_event_cstring(s, name);
+    event->str[3] = policy_event_cstring(s, utf8);
+}
+
+static int grab_repeat_fire(void *data) {
+    struct tomoe *s = data;
+    struct keyboard *k = s->grab_repeat_kbd;
+    if (!k || !s->grab_owner || !s->grab_repeat_keycode) {
+        grab_repeat_cancel(s);
+        return 0;
+    }
+    struct logical_keyboard *logical = s->logical_keyboard;
+    const txkb_keysym_t *syms = NULL;
+    int count = keyboard_binding_syms(logical, s->grab_repeat_keycode, &syms);
+    uint32_t keycode = s->grab_repeat_keycode;
+    txkb_keysym_t sym = count > 0 ? syms[0] : grab_typed_sym(s, keycode);
+    if (sym != TXKB_KEY_NoSymbol) grab_event(k, keycode, sym, true);
+    int rate = k->xkb.repeat_info.rate > 0 ? k->xkb.repeat_info.rate : 30;
+    wl_event_source_timer_update(s->grab_repeat_timer, 1000 / rate);
+    return 0;
+}
+
+static void grab_repeat_cancel(struct tomoe *s) {
+    if (!s) return;
+    if (s->grab_repeat_timer)
+        wl_event_source_timer_update(s->grab_repeat_timer, 0);
+    s->grab_repeat_keycode = 0;
+    s->grab_repeat_kbd = NULL;
+}
+
+static void grab_repeat_arm(struct tomoe *s, struct keyboard *k, uint32_t keycode) {
+    if (!s || !k) return;
+    if (!s->grab_repeat_timer) {
+        struct wl_event_loop *loop = wl_display_get_event_loop(s->display);
+        s->grab_repeat_timer = wl_event_loop_add_timer(loop, grab_repeat_fire, s);
+        if (!s->grab_repeat_timer) return;
+    }
+    s->grab_repeat_kbd = k;
+    s->grab_repeat_keycode = keycode;
+    int delay = k->xkb.repeat_info.delay > 0 ? k->xkb.repeat_info.delay : 300;
+    wl_event_source_timer_update(s->grab_repeat_timer, delay);
 }
 static void binding_event(struct keyboard *keyboard, const struct binding *binding,
         const char *command, uint32_t state, uint32_t keycode) {
@@ -2022,14 +2106,18 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
                     if (match) break;
                 }
             }
+            grab_repeat_cancel(s);
             if (match) {
                 binding_ref(match);
                 latch->binding = match;
                 binding_event(k, match, match->press, POLICY_KEY_PRESSED, input->keycode);
             } else if (s->grab_otherwise && count && !((syms[0] >= TXKB_KEY_Shift_L && syms[0] <= TXKB_KEY_Hyper_R) ||
                     (syms[0] >= TXKB_KEY_ISO_Lock && syms[0] <= TXKB_KEY_ISO_Level5_Lock))) {
-                grab_event(k, input->keycode, syms[0]);
+                grab_event(k, input->keycode, syms[0], false);
+                grab_repeat_arm(s, k, input->keycode);
             }
+        } else if (s->grab_repeat_keycode == input->keycode) {
+            grab_repeat_cancel(s);
         }
         logical_key_event_done(s, input->keycode, input->state, first_global, last_global);
         return;
@@ -2194,6 +2282,7 @@ static void keyboard_destroy(struct wl_listener *listener, void *data) {
     struct keyboard *k = wl_container_of(listener, k, destroy);
     struct tomoe *s = k->server;
     detach(&k->destroy);
+    if (s->grab_repeat_kbd == k) grab_repeat_cancel(s);
     keyboard_latches_finish(k);
     wl_list_remove(&k->link);
     txkb_state_unref(k->shadow_state);

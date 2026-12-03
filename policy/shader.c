@@ -31,7 +31,7 @@ enum {
     SHADER_CACHE_KEEP = 192
 };
 
-static const rlim_t SHADER_MEMORY = (rlim_t)512 << 20;
+static const rlim_t SHADER_MEMORY = (rlim_t)1536 << 20;
 
 struct shader_job {
     struct shader_job *next;
@@ -233,7 +233,15 @@ static void errors(const struct shader_job *job, char *out, size_t size) {
         }
         at = nl ? nl + 1 : end;
     }
-    if (!lines) snprintf(out, size, "glslang failed without an error line");
+    if (!lines) {
+        size_t length = job->log_length < size - 1 ? job->log_length : size - 1, used_len = 0;
+        for (size_t i = 0; i < length; i++) {
+            char c = job->log[i];
+            out[used_len++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+        }
+        out[used_len] = '\0';
+        if (!used_len) snprintf(out, size, "glslang exited without a message");
+    }
 }
 
 static void pump(void);
@@ -355,6 +363,7 @@ static bool job_start(struct shader_job *job) {
         char **argv = hang_test ? argv_hang : argv_build;
         if (strchr(program, '/')) execv(program, argv);
         else execvp(program, argv);
+        dprintf(2, "cannot exec %s: %s\n", program, strerror(errno));
         _exit(127);
     }
     close(pipefd[1]);

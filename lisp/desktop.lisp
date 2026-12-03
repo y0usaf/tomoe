@@ -972,7 +972,8 @@ void mainImage(out vec4 color, in vec2 p) {
             vec4 bc = vec4(iData[0].rgb, 1.0);
             out_col = bc + out_col * (1.0 - bc.a);
         } else if ((llama_tip_row(row) & bit) != 0) {
-            vec3 tip = iData[0].rgb * 0.58;
+            vec3 tip = iData[2].rgb;
+            if (dot(tip, tip) < 0.001) tip = iData[0].rgb * 0.58;
             vec4 tc = vec4(tip, 1.0);
             out_col = tc + out_col * (1.0 - tc.a);
         }
@@ -1098,119 +1099,205 @@ void mainImage(out vec4 color, in vec2 p) {
                         (ui :text :text (agent-overlay--toast-text reason)
                                   :font font :size 12 :color ink)))))))
 
+(defun agent-overlay--lease-json (lease)
+  (json-object (cons "agent" (getf lease :agent))
+               (cons "color" (getf lease :color))
+               (cons "tip" (getf lease :tip))
+               (cons "window" (getf lease :window 0))
+               (cons "supervised" (json-boolean (getf lease :supervised)))
+               (cons "paused" (json-boolean (getf lease :paused)))
+               (cons "action" (or (getf lease :action) ""))
+               (cons "detail" (or (getf lease :detail) ""))))
+
+(defun agent-overlay--lease-state-json (leases)
+  (json-object (cons "leases"
+                     (apply #'json-array (mapcar #'agent-overlay--lease-json leases)))))
+
+(defun agent-overlay--lease-pill (lease snapshot palette look)
+  (let* ((font (or (getf look :font) "sans"))
+         (mode-color (or (getf lease :color) (theme :accent palette)))
+         (plate (or (getf look :plate) (theme :base palette)))
+         (ink (or (getf look :ink) (theme :text palette)))
+         (muted (or (getf look :muted) (theme :subtext0 palette)))
+         (chip-bg (or (getf look :chip) (theme :surface1 palette)))
+         (danger (or (getf look :danger) (theme :error palette)))
+         (radius (or (getf look :radius) 999))
+         (rim (or (getf look :rim-width) 2))
+         (win-label (agent-overlay--window-label snapshot (getf lease :window 0)))
+         (agent (getf lease :agent))
+         (label (if (plusp (length agent)) agent "agent"))
+         (state-text (cond ((getf lease :paused) "paused")
+                           ((getf lease :supervised) "supervised")
+                           (t "background"))))
+    (ui :row :padding rim :radius radius :background mode-color
+        :children
+        (list (ui :row :padding '(6 8 6 12) :gap 10 :align :center
+                  :radius (if (>= radius 900) 999 (max 0 (- radius rim)))
+                  :background plate
+                  :children
+                  (list (ui :rect :width 8 :height 8 :radius 4 :background mode-color)
+                        (ui :text :text label :font font :size 12 :color mode-color)
+                        (ui :text :text win-label :font font :size 12 :color ink)
+                        (ui :text :text state-text :font font :size 11 :color muted)
+                        (ui :row :padding '(3 10 3 10) :radius 999 :background danger
+                            :on-click (intern (format nil "AGENT-STOP-~A" label) :keyword)
+                            :children (list (ui :text :text "Stop" :font font
+                                                :size 11 :color "#ffffff")))))))))
+
 (define-extension "agent-overlay"
     (:reads (:agent :windows :window-geometry :outputs :ui :command :data)
      :state nil)
     (snapshot state event)
   (let* ((etype (getf event :type))
          (owner-hit (equal (getf event :owner) "agent-overlay"))
+         (command (getf event :command))
          (commands nil)
          (next state))
     (cond
       ((eq etype :agent)
-       (if (getf event :active)
-           (setf next (list :active t
-                            :window (getf event :window 0)
-                            :supervised (getf event :supervised)
-                            :action (or (getf event :action) "")
-                            :detail (or (getf event :detail) "")
-                            :pointer-valid (getf event :pointer-valid)
-                            :x (getf event :x 0d0)
-                            :y (getf event :y 0d0)
-                            :time (getf event :time 0d0)
-                            :seq (getf event :seq 0)))
-           (setf next (list :toast (or (getf event :kind) :unlease)
-                            :window (getf event :window 0)
-                            :seq (getf event :seq 0)))))
+       (let* ((name (or (getf event :agent) ""))
+              (leases (getf next :leases))
+              (existing (and (plusp (length name))
+                             (find name leases :test #'equal
+                                   :key (lambda (lease) (getf lease :agent)))))
+              (kind (string-downcase
+                     (format nil "~A" (or (getf event :kind) :unlease)))))
+         (if (getf event :active)
+             (let ((lease (list :agent name
+                                :color (or (getf event :color) "")
+                                :tip (or (getf event :tip) "")
+                                :window (getf event :window 0)
+                                :supervised (getf event :supervised)
+                                :paused (equal kind "pause")
+                                :action (or (getf event :action) "")
+                                :detail (or (getf event :detail) "")
+                                :pointer-valid (getf event :pointer-valid)
+                                :x (getf event :x 0d0)
+                                :y (getf event :y 0d0)
+                                :time (getf event :time 0d0))))
+               (setf next (list :leases (cons lease (remove existing leases)))))
+             (setf next (list :leases (if (plusp (length name))
+                                          (remove existing leases)
+                                          nil)
+                              :toast (or (getf event :kind) :unlease))))))
       ((and (eq etype :timer) (eq (getf event :name) :agent-toast))
-       (when (getf next :toast) (setf next nil)))
-      ((and owner-hit (eq etype :ui) (equal (getf event :command) "agent-release"))
+       (when (getf next :toast) (setf (getf next :toast) nil)))
+      ((and owner-hit (eq etype :ui)
+            (stringp command)
+            (>= (length command) 11)
+            (string= "agent-stop-" command :end2 11))
+       (%agent-unlease (subseq command 11)))
+      ((and owner-hit (eq etype :ui) (equal command "agent-release"))
        (push (agent-unlease) commands))
       ((and owner-hit (eq etype :command) (equal (getf event :name) "agent-release"))
        (push (agent-unlease) commands)))
-    (when (and (getf next :active)
-               (not (find (getf next :window) (context snapshot :windows)
-                          :key (lambda (w) (getf w :id)))))
-      (setf next nil))
     (let* ((palette (or (state-value snapshot :theme) +agent-overlay-theme+))
            (look (state-value snapshot :agent-look))
            (outputs (context snapshot :outputs))
-           (effects (list (define-command "agent-release"
-                            :description "Stop active agent window lease"))))
-      (cond
-        ((getf next :active)
-         (let* ((win-id (getf next :window 0))
-                (box (find win-id (context snapshot :window-geometry)
-                           :key (lambda (entry) (getf entry :id))))
-                (output (agent-overlay--output-for outputs box))
-                (out-name (and output (getf output :name)))
-                (supervised (getf next :supervised))
-                (mode-color (if supervised
-                                (or (getf look :supervised-color) "#ffb44c")
-                                (or (getf look :bg-color) (theme :accent palette))))
-                (rgba (agent-overlay--rgba mode-color 0.95d0))
-                (halo-reach 16))
-           (when (and box out-name)
-             (push (shell-surface :agent-halo (ui :stack)
-                                  :output out-name
-                                  :anchors '(:top :right :bottom :left)
-                                  :layer :overlay :click-through t
-                                  :background (list :glsl +agent-halo-glsl+
-                                                    :windows (list win-id)
-                                                    :reach halo-reach
-                                                    :fps 60
-                                                    :data (append rgba
-                                                                  (list 3.5d0 14.0d0
-                                                                        (float (or (getf look :window-radius) 8) 1d0)
-                                                                        (if supervised 3.2d0 1.8d0)))))
-                   effects)
-             (when (getf next :pointer-valid)
-               (let* ((scale (/ (max 1 (getf output :scale-120 120)) 120d0))
-                      (ox (getf output :x 0)) (oy (getf output :y 0))
-                      (ow (getf output :width 0)) (oh (getf output :height 0))
-                      (bx (getf box :x 0)) (by (getf box :y 0))
-                      (bw (getf box :width 0)) (bh (getf box :height 0))
-                      (lx (max 0 (min bw (round (* (getf next :x 0d0) scale)))))
-                      (ly (max 0 (min bh (round (* (getf next :y 0d0) scale)))))
-                      (px (max 0 (min ow (+ (- bx ox) lx))))
-                      (py (max 0 (min oh (+ (- by oy) ly))))
-                      (act (getf next :action ""))
-                      (ripple (if (member act '("click" "double_click" "drag" "scroll" "key" "type")
-                                          :test #'equal)
-                                  1d0 0d0)))
-                 (push (shell-surface :agent-cursor (ui :stack)
-                                      :output out-name
-                                      :anchors '(:top :left)
-                                      :width 64 :height 64
-                                      :margin (list (- py 32) 0 0 (- px 32))
-                                      :attach win-id
-                                      :layer :overlay :click-through t
-                                      :background (list :glsl +agent-cursor-glsl+
-                                                        :clock (float (getf next :time 0d0) 1d0)
-                                                        :until 0.75d0
-                                                        :fps 60
-                                                        :data (append rgba (list ripple 0d0 0d0 0d0))))
-                       effects))))
-           (when (and out-name (if (member :show-pill look) (getf look :show-pill) t))
-             (push (shell-surface :agent-pill
-                                  (agent-overlay--pill next snapshot palette look (null box))
-                                  :output out-name
-                                  :anchors '(:top) :margin 14
-                                  :layer :overlay :background "#00000000"
-                                  :click-through t :placement :view
-                                  :blur (getf look :blur))
-                   effects))))
-        ((getf next :toast)
-         (let* ((output (first outputs))
-                (out-name (and output (getf output :name))))
-           (push (once :agent-toast 2000) effects)
-           (when (and out-name (if (member :show-pill look) (getf look :show-pill) t))
-             (push (shell-surface :agent-pill
-                                  (agent-overlay--toast-pill (getf next :toast) palette look)
-                                  :output out-name
-                                  :anchors '(:top) :margin 14
-                                  :layer :overlay :background "#00000000"
-                                  :click-through t :placement :view
-                                  :blur (getf look :blur))
-                   effects)))))
-      (values next (nreverse effects) commands))))
+           (windows (context snapshot :windows))
+           (leases (remove-if-not
+                    (lambda (lease)
+                      (find (getf lease :window) windows :key (lambda (w) (getf w :id))))
+                    (getf next :leases))))
+      (when (getf next :leases) (setf (getf next :leases) leases))
+      (let ((effects (list (define-command "agent-release"
+                             :description "Stop active agent window lease")
+                           (publish-state :agent-leases leases)
+                           (announce "agent_lease" (agent-overlay--lease-state-json leases)))))
+        (loop for lease in leases
+              for index from 0
+              do (let* ((win-id (getf lease :window 0))
+                        (box (find win-id (context snapshot :window-geometry)
+                                   :key (lambda (entry) (getf entry :id))))
+                        (output (agent-overlay--output-for outputs box))
+                        (out-name (and output (getf output :name)))
+                        (agent (getf lease :agent))
+                        (suffix (if (plusp (length agent)) agent (format nil "~D" win-id)))
+                        (supervised (getf lease :supervised))
+                        (paused (getf lease :paused))
+                        (mode-color (let ((value (getf lease :color)))
+                                      (if (and (stringp value) (plusp (length value)))
+                                          value
+                                          (if supervised
+                                              (or (getf look :supervised-color) "#ffb44c")
+                                              (or (getf look :bg-color) (theme :accent palette))))))
+                        (tip-color (let ((value (getf lease :tip)))
+                                     (if (and (stringp value) (plusp (length value)))
+                                         value "#000000")))
+                        (alpha (if paused 0.42d0 0.95d0))
+                        (rgba (agent-overlay--rgba mode-color alpha))
+                        (tip-rgba (agent-overlay--rgba tip-color))
+                        (halo-reach 16))
+                    (when (and box out-name)
+                      (push (shell-surface (intern (format nil "AGENT-HALO-~A" suffix) :keyword)
+                                           (ui :stack)
+                                           :output out-name
+                                           :anchors '(:top :right :bottom :left)
+                                           :layer :overlay :click-through t
+                                           :background (list :glsl +agent-halo-glsl+
+                                                             :windows (list win-id)
+                                                             :reach halo-reach
+                                                             :fps 60
+                                                             :data (append rgba
+                                                                           (list 3.5d0 14.0d0
+                                                                                 (float (or (getf look :window-radius) 8) 1d0)
+                                                                                 (cond (paused 1.0d0)
+                                                                                       (supervised 3.2d0)
+                                                                                       (t 1.8d0))))))
+                            effects)
+                      (when (and (getf lease :pointer-valid) (not paused))
+                        (let* ((scale (/ (max 1 (getf output :scale-120 120)) 120d0))
+                               (ox (getf output :x 0)) (oy (getf output :y 0))
+                               (ow (getf output :width 0)) (oh (getf output :height 0))
+                               (bx (getf box :x 0)) (by (getf box :y 0))
+                               (bw (getf box :width 0)) (bh (getf box :height 0))
+                               (lx (max 0 (min bw (round (* (getf lease :x 0d0) scale)))))
+                               (ly (max 0 (min bh (round (* (getf lease :y 0d0) scale)))))
+                               (px (max 0 (min ow (+ (- bx ox) lx))))
+                               (py (max 0 (min oh (+ (- by oy) ly))))
+                               (act (getf lease :action ""))
+                               (ripple (if (member act '("click" "double_click" "drag"
+                                                         "scroll" "key" "type")
+                                                  :test #'equal)
+                                           1d0 0d0)))
+                          (push (shell-surface (intern (format nil "AGENT-CURSOR-~A" suffix) :keyword)
+                                               (ui :stack)
+                                               :output out-name
+                                               :anchors '(:top :left)
+                                               :width 64 :height 64
+                                               :margin (list (- py 32) 0 0 (- px 32))
+                                               :attach win-id
+                                               :layer :overlay :click-through t
+                                               :background (list :glsl +agent-cursor-glsl+
+                                                                 :clock (float (or (getf lease :time) 0d0) 1d0)
+                                                                 :until 0.75d0
+                                                                 :fps 60
+                                                                 :data (append rgba (list ripple 0d0 0d0 0d0)
+                                                                               tip-rgba)))
+                                effects)))
+                      (when (if (member :show-pill look) (getf look :show-pill) t)
+                        (push (shell-surface (intern (format nil "AGENT-PILL-~A" suffix) :keyword)
+                                             (agent-overlay--lease-pill lease snapshot palette look)
+                                             :output out-name
+                                             :anchors '(:top) :margin (+ 14 (* index 34))
+                                             :layer :overlay :background "#00000000"
+                                             :click-through t :placement :view
+                                             :blur (getf look :blur))
+                              effects)))))
+        (when (getf next :toast)
+          (let* ((output (first outputs))
+                 (out-name (and output (getf output :name))))
+            (push (once :agent-toast 2000) effects)
+            (when (and out-name (if (member :show-pill look) (getf look :show-pill) t))
+              (push (shell-surface :agent-pill
+                                   (agent-overlay--toast-pill (getf next :toast) palette look)
+                                   :output out-name
+                                   :anchors '(:top) :margin 14
+                                   :layer :overlay :background "#00000000"
+                                   :click-through t :placement :view
+                                   :blur (getf look :blur))
+                    effects))))
+        (values next (nreverse effects) commands)))))
+
+
+(load-policy "agent-shell")

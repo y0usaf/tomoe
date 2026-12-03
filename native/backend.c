@@ -270,6 +270,8 @@ void tomoe_destroy(struct tomoe *s) {
     s->upload_source = s->upload_trim = s->idle_trim = NULL;
     if (s->renderer) render_destroy(s->renderer);
     if (s->grab_release) wl_event_source_remove(s->grab_release);
+    if (s->grab_repeat_timer) wl_event_source_remove(s->grab_repeat_timer);
+    s->grab_repeat_timer = NULL;
     buffers_finish();
     if (s->display) wl_display_destroy(s->display);
     tomoe_clear_bindings(s);

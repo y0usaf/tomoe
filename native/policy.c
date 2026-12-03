@@ -312,6 +312,9 @@ static pv convert_key(struct tomoe *s, const struct tomoe_event *e) {
     if (e->flags & POLICY_KEY_KEYSYM) {
         list = put(list, "KEYCODE", pv_uint(e->keycode));
         list = put(list, "KEYSYM", optional_text(s, e->str[2]));
+        list = put(list, "UTF8", optional_text(s, e->str[3]));
+        list = put(list, "MODIFIERS", pv_uint(e->modifiers));
+        list = put(list, "REPEAT", boolean((e->flags & POLICY_KEY_REPEAT) != 0));
     } else if (e->flags & POLICY_KEY_POINTER) {
         list = put(list, "BUTTON", pv_uint(e->button));
         list = put(list, "WINDOW", pv_uint(e->id));
@@ -473,6 +476,16 @@ static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
     list = put(list, "KIND", pv_keyword(kind[0] ? kind : "unlease"));
     list = put(list, "ACTION", text_of(s, e->str[1], ""));
     list = put(list, "DETAIL", text_of(s, e->str[2], ""));
+    char look[96] = "";
+    text_copy(s, e->str[3], look, sizeof(look));
+    char *name = look;
+    char *color = strchr(look, '|');
+    if (color) *color++ = 0;
+    char *tip = color ? strchr(color, '|') : NULL;
+    if (tip) *tip++ = 0;
+    list = put(list, "AGENT", pv_cstring(name));
+    list = put(list, "COLOR", pv_cstring(color ? color : ""));
+    list = put(list, "TIP", pv_cstring(tip ? tip : ""));
     list = put(list, "POINTER-VALID", boolean(pointer_valid));
     list = put(list, "X", pv_double(e->fx));
     list = put(list, "Y", pv_double(e->fy));
@@ -495,6 +508,7 @@ static pv convert_ui(struct tomoe *s, const struct tomoe_event *e) {
     list = put(list, "Y", pv_double(e->fy));
     list = put(list, "BUTTON", pv_uint(e->button));
     list = put(list, "MODIFIERS", pv_uint(e->modifiers));
+    list = put(list, "DELTA", pv_double(e->delta));
     return pv_nreverse(list);
 }
 
@@ -891,25 +905,30 @@ static pv prim_memory(int argc, pv *argv) {
 }
 
 static pv prim_agent_lease(int argc, pv *argv) {
-    return agent_lease_pv(server(), (uint32_t)unsigned_integer(argv[0]), truth(argv[1]));
+    return agent_lease_pv(server(), (uint32_t)unsigned_integer(argv[0]), truth(argv[1]),
+        argc > 2 ? nullable_string(argv[2]) : NULL,
+        argc > 3 ? nullable_string(argv[3]) : NULL,
+        argc > 4 ? nullable_string(argv[4]) : NULL);
 }
 
 static pv prim_agent_unlease(int argc, pv *argv) {
-    return agent_unlease_pv(server());
+    return agent_unlease_pv(server(), argc > 0 ? nullable_string(argv[0]) : NULL);
 }
 
 static pv prim_agent_status(int argc, pv *argv) {
-    return agent_status_pv(server());
+    return agent_status_pv(server(), argc > 0 ? nullable_string(argv[0]) : NULL);
 }
 
 static pv prim_agent_act(int argc, pv *argv) {
     return agent_act_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]),
         real(argv[2]), real(argv[3]), real(argv[4]), real(argv[5]),
-        string(argv[6]), (int)integer(argv[7]), string(argv[8]), string(argv[9]));
+        string(argv[6]), (int)integer(argv[7]), string(argv[8]), string(argv[9]),
+        argc > 10 ? nullable_string(argv[10]) : NULL);
 }
 
 static pv prim_capture_window(int argc, pv *argv) {
-    return agent_capture_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]));
+    return agent_capture_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]),
+        argc > 2 ? (int)integer(argv[2]) : 0);
 }
 
 static const struct primitive {
@@ -974,11 +993,11 @@ static const struct primitive {
     { "%native-errors", prim_native_errors, 0, 0 },
     { "%fence", prim_fence, 0, 0 },
     { "%memory", prim_memory, 0, 0 },
-    { "%agent-lease", prim_agent_lease, 2, 2 },
-    { "%agent-unlease", prim_agent_unlease, 0, 0 },
-    { "%agent-status", prim_agent_status, 0, 0 },
-    { "%agent-act", prim_agent_act, 10, 10 },
-    { "%capture-window", prim_capture_window, 2, 2 },
+    { "%agent-lease", prim_agent_lease, 2, 5 },
+    { "%agent-unlease", prim_agent_unlease, 0, 1 },
+    { "%agent-status", prim_agent_status, 0, 1 },
+    { "%agent-act", prim_agent_act, 10, 11 },
+    { "%capture-window", prim_capture_window, 2, 3 },
     { "%present-apply", prim_present_apply, 0, 0 },
     { "%present-stack", prim_present_stack, 1, 1 },
     { "%present-abort", prim_present_abort, 0, 0 },

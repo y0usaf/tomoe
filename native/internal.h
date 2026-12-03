@@ -1132,6 +1132,20 @@ struct seat {
 enum { POINTER_TRAIL = 64 };
 struct pointer_sample { double x, y, t; };
 
+struct tomoe;
+
+#define TOMOE_AGENT_MAX 8
+
+struct agent_lease {
+    struct tomoe *server;
+    bool active, supervised, paused, pointer_valid;
+    uint32_t window_id;
+    double pointer_x, pointer_y;
+    char name[32], color[16], tip[16];
+    struct surface *ptr_surface, *kbd_surface;
+    struct wl_listener ptr_destroy, kbd_destroy;
+};
+
 struct tomoe {
     struct wl_display *display;
     struct output_manager *output_manager;
@@ -1161,19 +1175,13 @@ struct tomoe {
     struct wl_event_source *cursor_theme_source;
     struct seat *seat;
     struct {
-        bool active;
-        bool supervised;
-        bool paused;
-        uint32_t window_id;
-        struct surface *ptr_surface;
-        struct surface *kbd_surface;
-        struct wl_listener ptr_destroy;
-        struct wl_listener kbd_destroy;
-        double pointer_x, pointer_y;
-        bool pointer_valid;
+        struct agent_lease leases[TOMOE_AGENT_MAX];
         uint32_t seq;
         uint32_t capture_seq;
     } agent;
+    struct wl_event_source *grab_repeat_timer;
+    struct keyboard *grab_repeat_kbd;
+    uint32_t grab_repeat_keycode;
     struct logical_keyboard *logical_keyboard;
     struct keyboard_profile *keyboard_profile;
     struct ime *ime;
@@ -1717,6 +1725,7 @@ void seat_destroy(struct seat *seat);
 struct keymap_slot *input_logical_keymap(struct tomoe *s);
 void agent_unlease(struct tomoe *s);
 void agent_unlease_reason(struct tomoe *s, const char *reason);
+void agent_agent_unlease_reason(struct tomoe *s, const char *agent, const char *reason);
 void agent_window_gone(struct tomoe *s, uint32_t id);
 void agent_human_input(struct tomoe *s);
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface);
