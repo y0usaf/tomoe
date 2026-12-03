@@ -266,6 +266,24 @@ int policy_client(int argc, char **argv) {
                 keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
                 keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
                 keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+            } else if (!strcmp(action, "drag")) {
+                if (argc - index < 4)
+                    return cli_error("act drag requires X1 Y1 X2 Y2 [STEPS] [BUTTON].");
+                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                if (index < argc) {
+                    char *send = NULL;
+                    long long st = strtoll(argv[index], &send, 10);
+                    if (send && *send == '\0' && st > 0) {
+                        keys[count] = "count"; values[count++] = lisp_int(st);
+                        index++;
+                    }
+                }
+                if (index < argc) {
+                    keys[count] = "button"; values[count++] = lisp_cstring(argv[index++]);
+                }
             } else if (!strcmp(action, "type")) {
                 if (index >= argc) return cli_error("act type requires TEXT.");
                 keys[count] = "text"; values[count++] = lisp_cstring(argv[index++]);

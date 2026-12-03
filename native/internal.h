@@ -1253,6 +1253,10 @@ struct tomoe {
     char *event_arena;
     size_t event_arena_used, event_arena_size;
     struct binding_index *binding_index;
+    int solo_mod_active;
+    bool solo_mod_dirty;
+    int solo_mod_last;
+    uint64_t solo_mod_last_ms;
     struct motion_state motion;
     int press_world_x, press_world_y;
     bool grab_held;

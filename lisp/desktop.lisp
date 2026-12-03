@@ -917,17 +917,21 @@ the arrow HEAD, the label SIZE and FONT, and the KEYS that pick each tool."
 ")
 
 (defparameter +agent-cursor-glsl+
-  "float agent_sd_tri(vec2 p, vec2 a, vec2 b, vec2 c) {
-    vec2 e0 = b - a, e1 = c - b, e2 = a - c;
-    vec2 v0 = p - a, v1 = p - b, v2 = p - c;
-    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
-    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
-    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
-    float s = sign(e0.x * e2.y - e0.y * e2.x);
-    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
-                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
-                     vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
-    return -sqrt(d.x) * sign(d.y);
+  "int llama_body_row(int r) {
+    if (r == 1) return 1920;
+    if (r == 2) return 3712;
+    if (r == 3) return 1920;
+    if (r == 4 || r == 5) return 384;
+    if (r == 6) return 385;
+    if (r == 7 || r == 8) return 511;
+    if (r == 9) return 510;
+    if (r == 10) return 330;
+    return 0;
+}
+int llama_tip_row(int r) {
+    if (r == 0) return 640;
+    if (r == 11) return 330;
+    return 0;
 }
 void mainImage(out vec4 color, in vec2 p) {
     vec2 center = 0.5 * iResolution.xy;
@@ -937,27 +941,42 @@ void mainImage(out vec4 color, in vec2 p) {
     if (iData[1].x > 0.5 && iTime < 0.72) {
         float t = clamp(iTime / 0.65, 0.0, 1.0);
         float ease = 1.0 - pow(1.0 - t, 3.0);
-        float rr = mix(4.0, 26.0, ease);
+        float rr = mix(4.0, 28.0, ease);
         float rd = abs(length(u) - rr);
-        float ring = (1.0 - smoothstep(0.6, 2.2, rd)) * (1.0 - t) * (1.0 - t) * 0.9;
-        vec3 rc = mix(iData[0].rgb, vec3(1.0), 0.25);
+        float ring = (1.0 - smoothstep(0.6, 2.2, rd)) * (1.0 - t) * (1.0 - t) * 0.92;
+        vec3 rc = mix(iData[0].rgb, vec3(1.0), 0.22);
         out_col = vec4(rc * ring, ring);
     }
-    vec2 a = vec2(0.0, 0.0);
-    vec2 b = vec2(0.0, 17.0);
-    vec2 c = vec2(4.8, 12.8);
-    vec2 d = vec2(12.6, 11.8);
-    float td = min(agent_sd_tri(v, a, b, c), agent_sd_tri(v, a, c, d));
-    float halo = (1.0 - smoothstep(0.0, 5.5, max(td, 0.0))) * 0.35;
-    vec4 hc = vec4(iData[0].rgb * halo, halo);
-    out_col = hc + out_col * (1.0 - hc.a);
-    float border = 1.0 - smoothstep(0.7, 1.8, td);
-    vec4 bc = vec4(vec3(0.05, 0.06, 0.09) * border * 0.95, border * 0.95);
-    out_col = bc + out_col * (1.0 - bc.a);
-    float fill = 1.0 - smoothstep(-0.7, 0.3, td);
-    vec3 fc_rgb = mix(iData[0].rgb, vec3(1.0), 0.18);
-    vec4 fc = vec4(fc_rgb * fill, fill);
-    out_col = fc + out_col * (1.0 - fc.a);
+    if (v.x >= -1.0 && v.x <= 8.0 && v.y >= -1.0 && v.y <= 8.0) {
+        bool in_corner = (v.x >= 0.0 && v.y >= 0.0 && ((v.x <= 7.0 && v.y <= 2.2) || (v.y <= 7.0 && v.x <= 2.2)));
+        bool in_outline = (v.x >= -1.0 && v.y >= -1.0 && ((v.x <= 8.0 && v.y <= 3.2) || (v.y <= 8.0 && v.x <= 3.2)));
+        if (in_corner) {
+            vec4 pc = vec4(iData[0].rgb, 1.0);
+            out_col = pc + out_col * (1.0 - pc.a);
+        } else if (in_outline) {
+            vec4 oc = vec4(vec3(0.09, 0.08, 0.06) * 0.92, 0.92);
+            out_col = oc + out_col * (1.0 - oc.a);
+        }
+    }
+    float px = 2.0;
+    vec2 origin = vec2(4.0, 4.0);
+    vec2 lp = floor((v - origin) / px);
+    int col = int(lp.x);
+    int row = int(lp.y);
+    if (col >= 0 && col < 12 && row >= 0 && row < 12) {
+        int bit = 1 << (11 - col);
+        if (col == 2 && row == 2) {
+            vec4 ec = vec4(vec3(0.09, 0.08, 0.06), 1.0);
+            out_col = ec + out_col * (1.0 - ec.a);
+        } else if ((llama_body_row(row) & bit) != 0) {
+            vec4 bc = vec4(iData[0].rgb, 1.0);
+            out_col = bc + out_col * (1.0 - bc.a);
+        } else if ((llama_tip_row(row) & bit) != 0) {
+            vec3 tip = iData[0].rgb * 0.58;
+            vec4 tc = vec4(tip, 1.0);
+            out_col = tc + out_col * (1.0 - tc.a);
+        }
+    }
     color = out_col;
 }
 ")
@@ -1156,7 +1175,7 @@ void mainImage(out vec4 color, in vec2 p) {
                       (px (max 0 (min ow (+ (- bx ox) lx))))
                       (py (max 0 (min oh (+ (- by oy) ly))))
                       (act (getf next :action ""))
-                      (ripple (if (member act '("click" "double_click" "scroll" "key" "type")
+                      (ripple (if (member act '("click" "double_click" "drag" "scroll" "key" "type")
                                           :test #'equal)
                                   1d0 0d0)))
                  (push (shell-surface :agent-cursor (ui :stack)
@@ -1172,7 +1191,7 @@ void mainImage(out vec4 color, in vec2 p) {
                                                         :fps 60
                                                         :data (append rgba (list ripple 0d0 0d0 0d0))))
                        effects))))
-           (when out-name
+           (when (and out-name (if (member :show-pill look) (getf look :show-pill) t))
              (push (shell-surface :agent-pill
                                   (agent-overlay--pill next snapshot palette look (null box))
                                   :output out-name
@@ -1185,7 +1204,7 @@ void mainImage(out vec4 color, in vec2 p) {
          (let* ((output (first outputs))
                 (out-name (and output (getf output :name))))
            (push (once :agent-toast 2000) effects)
-           (when out-name
+           (when (and out-name (if (member :show-pill look) (getf look :show-pill) t))
              (push (shell-surface :agent-pill
                                   (agent-overlay--toast-pill (getf next :toast) palette look)
                                   :output out-name

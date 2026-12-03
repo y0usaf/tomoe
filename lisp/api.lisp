@@ -1505,6 +1505,10 @@ carries :BUTTON, :WINDOW under the pointer, world :X :Y and screen :SX :SY."
   "Own scrolling in DIRECTION (:UP :DOWN :LEFT :RIGHT); the event carries :DELTA."
   (check-type direction (member :up :down :left :right))
   (bind-key modifiers (format nil "scroll-~A" (%lower direction)) command))
+(defun bind-double-tap (modifier command &key description)
+  "Own a solo double-tap of MODIFIER (:SUPER :ALT :CONTROL :SHIFT) without consuming modifier chords."
+  (check-type modifier (member :super :alt :control :shift))
+  (bind-key nil (format nil "double-tap-~A" (%lower modifier)) command :description description))
 (defun keyboard-grab (&key otherwise)
   "Own the keyboard: only this extension's bindings fire, whatever the held
 modifiers, and no key reaches a client. OTHERWISE, a command name or (INVOKE ...),

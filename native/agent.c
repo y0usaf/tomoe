@@ -414,7 +414,8 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     if (!c) pv_error("window %u has no seat binding.", window_id);
 
     bool is_pointer = !strcmp(action, "move") || !strcmp(action, "click") ||
-        !strcmp(action, "double_click") || !strcmp(action, "scroll");
+        !strcmp(action, "double_click") || !strcmp(action, "scroll") ||
+        !strcmp(action, "drag");
     bool is_keyboard = !strcmp(action, "key") || !strcmp(action, "type");
     if (!is_pointer && !is_keyboard) pv_error("unknown action: %s", action);
 
@@ -487,6 +488,36 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
                         dx > 0 ? 120 : -120);
                 bg_pointer_frame(c);
             }
+        } else if (!strcmp(action, "drag")) {
+            uint32_t code = parse_button(button);
+            int steps = count > 1 ? count : 12;
+            if (steps > 64) steps = 64;
+            if (supervised) {
+                seat_pointer_send_button(s->seat, now, code, WL_POINTER_BUTTON_STATE_PRESSED);
+                seat_pointer_send_frame(s->seat);
+                for (int i = 1; i <= steps; i++) {
+                    double t = (double)i / (double)steps;
+                    double px = x + (dx - x) * t;
+                    double py = y + (dy - y) * t;
+                    seat_pointer_send_motion(s->seat, now + (uint32_t)i, px, py);
+                    seat_pointer_send_frame(s->seat);
+                }
+                seat_pointer_send_button(s->seat, now + (uint32_t)(steps + 1), code,
+                    WL_POINTER_BUTTON_STATE_RELEASED);
+                seat_pointer_send_frame(s->seat);
+            } else {
+                bg_pointer_button(s, c, now, code, WL_POINTER_BUTTON_STATE_PRESSED);
+                for (int i = 1; i <= steps; i++) {
+                    double t = (double)i / (double)steps;
+                    double px = x + (dx - x) * t;
+                    double py = y + (dy - y) * t;
+                    bg_pointer_enter_or_move(s, c, surface, px, py, now + (uint32_t)i);
+                }
+                bg_pointer_button(s, c, now + (uint32_t)(steps + 1), code,
+                    WL_POINTER_BUTTON_STATE_RELEASED);
+            }
+            s->agent.pointer_x = dx;
+            s->agent.pointer_y = dy;
         }
     } else {
         if (wl_list_empty(&c->keyboards))

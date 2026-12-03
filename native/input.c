@@ -993,10 +993,19 @@ int tomoe_grab_mode(struct tomoe *s) {
 }
 #define POINTER_BINDING 0x40000000u
 #define SCROLL_BINDING (POINTER_BINDING + 0x10000u)
+#define DOUBLE_TAP_BINDING (SCROLL_BINDING + 0x10000u)
+static int solo_mod_for_sym(txkb_keysym_t sym) {
+    if (sym == 0xffebU || sym == 0xffecU) return 1;
+    if (sym == 0xffe9U || sym == 0xffeaU) return 2;
+    if (sym == 0xffe3U || sym == 0xffe4U) return 3;
+    if (sym == 0xffe1U || sym == 0xffe2U) return 4;
+    return 0;
+}
 uint32_t tomoe_keysym(const char *name) {
     static const char *const buttons[] = { "left", "right", "middle", "side", "extra",
         "forward", "back" };
     static const char *const scrolls[] = { "up", "down", "left", "right" };
+    static const char *const double_taps[] = { "super", "alt", "control", "shift" };
     if (strncmp(name, "button-", 7) == 0) {
         for (uint32_t i = 0; i < 7; i++)
             if (strcmp(name + 7, buttons[i]) == 0) return POINTER_BINDING + 272 + i;
@@ -1007,6 +1016,11 @@ uint32_t tomoe_keysym(const char *name) {
     if (strncmp(name, "scroll-", 7) == 0) {
         for (uint32_t i = 0; i < 4; i++)
             if (strcmp(name + 7, scrolls[i]) == 0) return SCROLL_BINDING + i;
+        return 0;
+    }
+    if (strncmp(name, "double-tap-", 11) == 0) {
+        for (uint32_t i = 0; i < 4; i++)
+            if (strcmp(name + 11, double_taps[i]) == 0) return DOUBLE_TAP_BINDING + i;
         return 0;
     }
     return txkb_keysym_from_name(name, TXKB_KEYSYM_CASE_INSENSITIVE);
@@ -1645,6 +1659,10 @@ static void input_pointer_button_body(struct pointer_button *input) {
         input->state == WL_POINTER_BUTTON_STATE_PRESSED);
     if (!input->device->client && input->state == WL_POINTER_BUTTON_STATE_PRESSED)
         agent_human_input(s);
+    if (input->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        s->solo_mod_dirty = true;
+        s->solo_mod_last = 0;
+    }
     if (input->state == WL_POINTER_BUTTON_STATE_PRESSED) sound_play(s, SOUND_BUTTON);
     if (s->screenshot && !lock_active(s)) {
         screenshot_button(s, input->button, input->state == WL_POINTER_BUTTON_STATE_PRESSED);
@@ -1687,6 +1705,8 @@ static void input_pointer_button_body(struct pointer_button *input) {
 }
 static void input_pointer_axis_body(struct pointer_axis *event) {
     struct tomoe *s = event->device->server;
+    s->solo_mod_dirty = true;
+    s->solo_mod_last = 0;
     idle_notify_activity(s);
     if (s->grab_mode != 0) return;
     pointer_motion(s, event->time_msec, false);
@@ -2013,6 +2033,39 @@ static void input_key_body(struct input_device *device, uint32_t time_msec, uint
         }
         logical_key_event_done(s, input->keycode, input->state, first_global, last_global);
         return;
+    }
+    if (privileged && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
+        int sm = count > 0 ? solo_mod_for_sym(syms[0]) : 0;
+        uint32_t self_mod = sm == 1 ? MOD_LOGO : sm == 2 ? MOD_ALT :
+            sm == 3 ? MOD_CTRL : sm == 4 ? MOD_SHIFT : 0;
+        if (input->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+            if (sm > 0 && (mods & ~self_mod) == 0 && s->solo_mod_active == 0) {
+                s->solo_mod_active = sm;
+                s->solo_mod_dirty = false;
+            } else {
+                s->solo_mod_dirty = true;
+                s->solo_mod_last = 0;
+            }
+        } else if (input->state == WL_KEYBOARD_KEY_STATE_RELEASED && sm > 0 && s->solo_mod_active == sm) {
+            bool clean = !s->solo_mod_dirty;
+            s->solo_mod_active = 0;
+            s->solo_mod_dirty = false;
+            if (clean) {
+                uint64_t now_ms = (uint64_t)(monotonic_ns() / 1000000);
+                if (s->solo_mod_last == sm && now_ms >= s->solo_mod_last_ms &&
+                        (now_ms - s->solo_mod_last_ms) <= 340) {
+                    s->solo_mod_last = 0;
+                    s->solo_mod_last_ms = 0;
+                    struct binding *db = binding_find(s, 0, DOUBLE_TAP_BINDING + (uint32_t)(sm - 1), NULL);
+                    if (db) binding_event(k, db, db->press, POLICY_KEY_PRESSED, input->keycode);
+                } else {
+                    s->solo_mod_last = sm;
+                    s->solo_mod_last_ms = now_ms;
+                }
+            } else {
+                s->solo_mod_last = 0;
+            }
+        }
     }
     if (privileged && input->state == WL_KEYBOARD_KEY_STATE_PRESSED && tracked && !lock_active(s) && !shortcuts_inhibited(s)) {
         struct binding *b = NULL;
