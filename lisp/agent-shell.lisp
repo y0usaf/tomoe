@@ -682,8 +682,6 @@
                              (ui :text :text (getf active :name) :font font :size 13
                                  :line-height 18 :color ink)
                              (ui :rect :width 7 :height 7 :radius 4 :background status-color)
-                             (ui :text :text (agent-shell--state-text active) :font font
-                                 :size 11 :line-height 18 :color muted)
                              (when lease
                                (ui :row :padding '(1 7 1 7) :radius 999 :background chip
                                    :on-click (intern (format nil "AGENT-RECALL-~D"
