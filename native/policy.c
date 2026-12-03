@@ -49,7 +49,7 @@ static const char *const policy_keys[] = {
     "view", "layout", "stacking", "focus", "bindings", "commands", "keyboard",
     "settings", "layers", "surfaces", "command", "button", "pointer", "grab",
     "request", "screenshot", "screencast", "ipc", "ui", "activity", "system",
-    "cursors"
+    "cursors", "agent"
 };
 
 enum policy_key_index {
@@ -58,7 +58,7 @@ enum policy_key_index {
     PK_VIEW, PK_LAYOUT, PK_STACKING, PK_FOCUS, PK_BINDINGS, PK_COMMANDS, PK_KEYBOARD,
     PK_SETTINGS, PK_LAYERS, PK_SURFACES, PK_COMMAND, PK_BUTTON, PK_POINTER, PK_GRAB,
     PK_REQUEST, PK_SCREENSHOT, PK_SCREENCAST, PK_IPC, PK_UI, PK_ACTIVITY, PK_SYSTEM,
-    PK_CURSORS, POLICY_KEY_COUNT
+    PK_CURSORS, PK_AGENT, POLICY_KEY_COUNT
 };
 
 enum { POLICY_ALWAYS = -1, POLICY_TRANSPORT = -2 };
@@ -93,7 +93,8 @@ static const struct event_policy {
     [EV_SYSTEM] = { PK_SYSTEM, PK_SYSTEM, 0 },
     [EV_SOURCE] = { POLICY_ALWAYS, POLICY_ALWAYS, 0 },
     [EV_TEXT] = { POLICY_ALWAYS, POLICY_TRANSPORT, EVF_OPTIONAL },
-    [EV_SELECTOR] = { PK_SCREENSHOT, PK_SCREENSHOT, 0 }
+    [EV_SELECTOR] = { PK_SCREENSHOT, PK_SCREENSHOT, 0 },
+    [EV_AGENT] = { POLICY_ALWAYS, POLICY_ALWAYS, 0 }
 };
 
 static bool key_read(struct tomoe *s, int key) {
@@ -457,6 +458,29 @@ static pv convert_selector(struct tomoe *s, const struct tomoe_event *e) {
     return pv_nreverse(list);
 }
 
+static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
+    bool active = (e->state & 1u) != 0;
+    bool supervised = (e->state & 2u) != 0;
+    bool pointer_valid = (e->state & 4u) != 0;
+    char kind[32] = "unlease";
+    text_copy(s, e->str[0], kind, sizeof(kind));
+    pv list = pv_nil();
+    list = put(list, "TYPE", pv_keyword("agent"));
+    list = put(list, "ACTIVE", boolean(active));
+    list = put(list, "WINDOW", pv_uint(e->id));
+    list = put(list, "SUPERVISED", boolean(supervised));
+    list = put(list, "MODE", pv_cstring(!active ? "none" : (supervised ? "supervised" : "background")));
+    list = put(list, "KIND", pv_keyword(kind[0] ? kind : "unlease"));
+    list = put(list, "ACTION", text_of(s, e->str[1], ""));
+    list = put(list, "DETAIL", text_of(s, e->str[2], ""));
+    list = put(list, "POINTER-VALID", boolean(pointer_valid));
+    list = put(list, "X", pv_double(e->fx));
+    list = put(list, "Y", pv_double(e->fy));
+    list = put(list, "TIME", pv_double(e->delta));
+    list = put(list, "SEQ", pv_uint(e->keycode));
+    return pv_nreverse(list);
+}
+
 static pv convert_ui(struct tomoe *s, const struct tomoe_event *e) {
     pv list = pv_nil();
     list = put(list, "TYPE", pv_keyword("ui"));
@@ -489,6 +513,7 @@ static policy_converter converters[EV_TYPE_COUNT] = {
     [EV_REQUEST] = convert_request,
     [EV_SCREENSHOT] = convert_screenshot,
     [EV_SELECTOR] = convert_selector,
+    [EV_AGENT] = convert_agent,
     [EV_UI] = convert_ui
 };
 

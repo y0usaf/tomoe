@@ -39,6 +39,7 @@ enum tomoe_event_type {
     EV_SOURCE,
     EV_TEXT,
     EV_SELECTOR,
+    EV_AGENT,
     EV_TYPE_COUNT
 };
 

@@ -877,3 +877,321 @@ the arrow HEAD, the label SIZE and FONT, and the KEYS that pick each tool."
                    :anchors '(:top) :margin 8 :layer :top
                    :exclusive-zone 0 :background "#00000000" :placement :view)))
               nil))))
+
+
+(defparameter +agent-overlay-theme+
+  '(:base "#181a22" :text "#eef2ff" :subtext0 "#9aa4bf" :accent "#57c8ff"
+    :error "#e05263" :surface1 "#2a2f3d"))
+
+(defparameter +agent-halo-glsl+
+  "void mainImage(out vec4 color, in vec2 p) {
+    if (iWindowCount < 1 || iWindow[0].z <= 0.5 || iWindow[0].w <= 0.5) {
+        color = vec4(0.0);
+        return;
+    }
+    vec2 lo = iWindow[0].xy;
+    vec2 sz = iWindow[0].zw;
+    vec2 half_sz = 0.5 * sz;
+    vec2 center = lo + half_sz;
+    vec2 rel = p - center;
+    float rad = min(iData[1].z, min(half_sz.x, half_sz.y));
+    vec2 q = abs(rel) - (half_sz - vec2(rad));
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+    float rim_w = max(1.5, iData[1].x);
+    float glow_w = max(rim_w + 2.0, iData[1].y);
+    if (d < -1.5 || d > glow_w + 1.5) {
+        color = vec4(0.0);
+        return;
+    }
+    float ang = atan(rel.y, rel.x);
+    float sweep = 0.5 + 0.5 * cos(ang - iTime * iData[1].w);
+    float bead = pow(sweep, 6.0);
+    float breathe = 0.82 + 0.18 * sin(iTime * 2.4);
+    float rim = 1.0 - smoothstep(0.0, 1.2, abs(d - rim_w * 0.5) - rim_w * 0.5);
+    float outer = clamp(1.0 - max(d, 0.0) / glow_w, 0.0, 1.0);
+    float glow = outer * outer * (0.28 + 0.34 * bead) * breathe;
+    float alpha = clamp((rim * (0.86 + 0.14 * bead) + glow) * iData[0].a, 0.0, 1.0);
+    vec3 col = mix(iData[0].rgb, vec3(1.0), 0.28 * rim * bead);
+    color = vec4(col * alpha, alpha);
+}
+")
+
+(defparameter +agent-cursor-glsl+
+  "float agent_sd_tri(vec2 p, vec2 a, vec2 b, vec2 c) {
+    vec2 e0 = b - a, e1 = c - b, e2 = a - c;
+    vec2 v0 = p - a, v1 = p - b, v2 = p - c;
+    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
+    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
+    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                     vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+    return -sqrt(d.x) * sign(d.y);
+}
+void mainImage(out vec4 color, in vec2 p) {
+    vec2 center = 0.5 * iResolution.xy;
+    vec2 u = p - center;
+    vec2 v = vec2(u.x, -u.y);
+    vec4 out_col = vec4(0.0);
+    if (iData[1].x > 0.5 && iTime < 0.72) {
+        float t = clamp(iTime / 0.65, 0.0, 1.0);
+        float ease = 1.0 - pow(1.0 - t, 3.0);
+        float rr = mix(4.0, 26.0, ease);
+        float rd = abs(length(u) - rr);
+        float ring = (1.0 - smoothstep(0.6, 2.2, rd)) * (1.0 - t) * (1.0 - t) * 0.9;
+        vec3 rc = mix(iData[0].rgb, vec3(1.0), 0.25);
+        out_col = vec4(rc * ring, ring);
+    }
+    vec2 a = vec2(0.0, 0.0);
+    vec2 b = vec2(0.0, 17.0);
+    vec2 c = vec2(4.8, 12.8);
+    vec2 d = vec2(12.6, 11.8);
+    float td = min(agent_sd_tri(v, a, b, c), agent_sd_tri(v, a, c, d));
+    float halo = (1.0 - smoothstep(0.0, 5.5, max(td, 0.0))) * 0.35;
+    vec4 hc = vec4(iData[0].rgb * halo, halo);
+    out_col = hc + out_col * (1.0 - hc.a);
+    float border = 1.0 - smoothstep(0.7, 1.8, td);
+    vec4 bc = vec4(vec3(0.05, 0.06, 0.09) * border * 0.95, border * 0.95);
+    out_col = bc + out_col * (1.0 - bc.a);
+    float fill = 1.0 - smoothstep(-0.7, 0.3, td);
+    vec3 fc_rgb = mix(iData[0].rgb, vec3(1.0), 0.18);
+    vec4 fc = vec4(fc_rgb * fill, fill);
+    out_col = fc + out_col * (1.0 - fc.a);
+    color = out_col;
+}
+")
+
+(defun agent-overlay--rgba (hex &optional (alpha 1d0))
+  (if (and (stringp hex) (>= (length hex) 7) (char= (char hex 0) #\#))
+      (list (/ (parse-integer hex :start 1 :end 3 :radix 16) 255d0)
+            (/ (parse-integer hex :start 3 :end 5 :radix 16) 255d0)
+            (/ (parse-integer hex :start 5 :end 7 :radix 16) 255d0)
+            (float alpha 1d0))
+      (list 0.34d0 0.78d0 1.0d0 (float alpha 1d0))))
+
+(defun agent-overlay--clip (text limit)
+  (let ((s (if (stringp text) text "")))
+    (if (> (length s) limit)
+        (concatenate 'string (subseq s 0 (max 0 (- limit 1))) "…")
+        s)))
+
+(defun agent-overlay--window-label (snapshot window-id)
+  (let* ((w (find window-id (context snapshot :windows) :key (lambda (item) (getf item :id))))
+         (app (and w (getf w :app-id)))
+         (title (and w (getf w :title))))
+    (cond
+      ((and (stringp app) (plusp (length app)) (stringp title) (plusp (length title))
+            (not (string-equal app title)))
+       (agent-overlay--clip (format nil "~A — ~A" app title) 36))
+      ((and (stringp title) (plusp (length title))) (agent-overlay--clip title 36))
+      ((and (stringp app) (plusp (length app))) (agent-overlay--clip app 36))
+      (t (format nil "window #~D" window-id)))))
+
+(defun agent-overlay--output-for (outputs box)
+  (or (when box
+        (let ((cx (+ (getf box :x 0) (/ (getf box :width 0) 2)))
+              (cy (+ (getf box :y 0) (/ (getf box :height 0) 2))))
+          (find-if (lambda (o)
+                     (let ((ox (getf o :x 0)) (oy (getf o :y 0))
+                           (ow (getf o :width 0)) (oh (getf o :height 0)))
+                       (and (<= ox cx (+ ox ow)) (<= oy cy (+ oy oh)))))
+                   outputs)))
+      (first outputs)))
+
+(defun agent-overlay--action-label (state)
+  (let ((action (getf state :action))
+        (detail (getf state :detail))
+        (x (getf state :x 0d0))
+        (y (getf state :y 0d0)))
+    (cond
+      ((or (null action) (zerop (length action))) "leased")
+      ((member action '("click" "double_click" "move") :test #'equal)
+       (format nil "~A ~D,~D"
+               (if (equal action "double_click") "dblclick" action)
+               (round x) (round y)))
+      ((and (stringp detail) (plusp (length detail)))
+       (agent-overlay--clip (format nil "~A ~A" action detail) 22))
+      (t (agent-overlay--clip action 22)))))
+
+(defun agent-overlay--toast-text (reason)
+  (case reason
+    (:human "Agent yielded · you have control")
+    (:panic "Agent panic reset · input cleared")
+    (:gone "Agent released · window closed")
+    (t "Agent released")))
+
+(defun agent-overlay--pill (state snapshot palette look off-screen)
+  (let* ((supervised (getf state :supervised))
+         (mode-color (if supervised
+                         (or (getf look :supervised-color) "#ffb44c")
+                         (or (getf look :bg-color) (theme :accent palette))))
+         (plate (or (getf look :plate) (theme :base palette)))
+         (ink (or (getf look :ink) (theme :text palette)))
+         (muted (or (getf look :muted) (theme :subtext0 palette)))
+         (chip-bg (or (getf look :chip) (theme :surface1 palette)))
+         (danger (or (getf look :danger) (theme :error palette)))
+         (font (or (getf look :font) "sans"))
+         (radius (or (getf look :radius) 999))
+         (rim (or (getf look :rim-width) 2))
+         (win-label (agent-overlay--window-label snapshot (getf state :window 0)))
+         (act-label (agent-overlay--action-label state)))
+    (ui :row :padding rim :radius radius :background mode-color
+        :children
+        (list (ui :row :padding '(6 8 6 12) :gap 10 :align :center
+                  :radius (if (>= radius 900) 999 (max 0 (- radius rim)))
+                  :background plate
+                  :children
+                  (remove nil
+                          (list (ui :rect :width 8 :height 8 :radius 4 :background mode-color)
+                                (ui :text :text (if supervised "AGENT · SUPERVISED" "AGENT · BG")
+                                          :font font :size 12 :color mode-color)
+                                (ui :text :text win-label :font font :size 12 :color ink)
+                                (when off-screen
+                                  (ui :row :padding '(2 7 2 7) :radius 999 :background chip-bg
+                                      :children (list (ui :text :text "off-screen" :font font
+                                                                :size 11 :color muted))))
+                                (ui :row :padding '(2 8 2 8) :radius 999 :background chip-bg
+                                    :children (list (ui :text :text act-label :font font
+                                                              :size 11 :color muted)))
+                                (ui :row :padding '(3 10 3 10) :radius 999 :background danger
+                                    :on-click :agent-release
+                                    :children (list (ui :text :text "Stop" :font font
+                                                              :size 11 :color "#ffffff"))))))))))
+
+(defun agent-overlay--toast-pill (reason palette look)
+  (let* ((plate (or (getf look :plate) (theme :base palette)))
+         (ink (or (getf look :ink) (theme :text palette)))
+         (rim-color (case reason
+                      (:panic (or (getf look :danger) (theme :error palette)))
+                      (:human (or (getf look :supervised-color) "#ffb44c"))
+                      (t (or (getf look :bg-color) (theme :accent palette)))))
+         (font (or (getf look :font) "sans"))
+         (radius (or (getf look :radius) 999))
+         (rim (or (getf look :rim-width) 2)))
+    (ui :row :padding rim :radius radius :background rim-color
+        :children
+        (list (ui :row :padding '(6 14 6 12) :gap 8 :align :center
+                  :radius (if (>= radius 900) 999 (max 0 (- radius rim)))
+                  :background plate
+                  :children
+                  (list (ui :rect :width 7 :height 7 :radius 4 :background rim-color)
+                        (ui :text :text (agent-overlay--toast-text reason)
+                                  :font font :size 12 :color ink)))))))
+
+(define-extension "agent-overlay"
+    (:reads (:agent :windows :window-geometry :outputs :ui :command :data)
+     :state nil)
+    (snapshot state event)
+  (let* ((etype (getf event :type))
+         (owner-hit (equal (getf event :owner) "agent-overlay"))
+         (commands nil)
+         (next state))
+    (cond
+      ((eq etype :agent)
+       (if (getf event :active)
+           (setf next (list :active t
+                            :window (getf event :window 0)
+                            :supervised (getf event :supervised)
+                            :action (or (getf event :action) "")
+                            :detail (or (getf event :detail) "")
+                            :pointer-valid (getf event :pointer-valid)
+                            :x (getf event :x 0d0)
+                            :y (getf event :y 0d0)
+                            :time (getf event :time 0d0)
+                            :seq (getf event :seq 0)))
+           (setf next (list :toast (or (getf event :kind) :unlease)
+                            :window (getf event :window 0)
+                            :seq (getf event :seq 0)))))
+      ((and (eq etype :timer) (eq (getf event :name) :agent-toast))
+       (when (getf next :toast) (setf next nil)))
+      ((and owner-hit (eq etype :ui) (equal (getf event :command) "agent-release"))
+       (push (agent-unlease) commands))
+      ((and owner-hit (eq etype :command) (equal (getf event :name) "agent-release"))
+       (push (agent-unlease) commands)))
+    (when (and (getf next :active)
+               (not (find (getf next :window) (context snapshot :windows)
+                          :key (lambda (w) (getf w :id)))))
+      (setf next nil))
+    (let* ((palette (or (state-value snapshot :theme) +agent-overlay-theme+))
+           (look (state-value snapshot :agent-look))
+           (outputs (context snapshot :outputs))
+           (effects (list (define-command "agent-release"
+                            :description "Stop active agent window lease"))))
+      (cond
+        ((getf next :active)
+         (let* ((win-id (getf next :window 0))
+                (box (find win-id (context snapshot :window-geometry)
+                           :key (lambda (entry) (getf entry :id))))
+                (output (agent-overlay--output-for outputs box))
+                (out-name (and output (getf output :name)))
+                (supervised (getf next :supervised))
+                (mode-color (if supervised
+                                (or (getf look :supervised-color) "#ffb44c")
+                                (or (getf look :bg-color) (theme :accent palette))))
+                (rgba (agent-overlay--rgba mode-color 0.95d0))
+                (halo-reach 16))
+           (when (and box out-name)
+             (push (shell-surface :agent-halo (ui :stack)
+                                  :output out-name
+                                  :anchors '(:top :right :bottom :left)
+                                  :layer :overlay :click-through t
+                                  :background (list :glsl +agent-halo-glsl+
+                                                    :windows (list win-id)
+                                                    :reach halo-reach
+                                                    :fps 60
+                                                    :data (append rgba
+                                                                  (list 3.5d0 14.0d0
+                                                                        (float (or (getf look :window-radius) 8) 1d0)
+                                                                        (if supervised 3.2d0 1.8d0)))))
+                   effects)
+             (when (getf next :pointer-valid)
+               (let* ((scale (/ (max 1 (getf output :scale-120 120)) 120d0))
+                      (ox (getf output :x 0)) (oy (getf output :y 0))
+                      (ow (getf output :width 0)) (oh (getf output :height 0))
+                      (bx (getf box :x 0)) (by (getf box :y 0))
+                      (bw (getf box :width 0)) (bh (getf box :height 0))
+                      (lx (max 0 (min bw (round (* (getf next :x 0d0) scale)))))
+                      (ly (max 0 (min bh (round (* (getf next :y 0d0) scale)))))
+                      (px (max 0 (min ow (+ (- bx ox) lx))))
+                      (py (max 0 (min oh (+ (- by oy) ly))))
+                      (act (getf next :action ""))
+                      (ripple (if (member act '("click" "double_click" "scroll" "key" "type")
+                                          :test #'equal)
+                                  1d0 0d0)))
+                 (push (shell-surface :agent-cursor (ui :stack)
+                                      :output out-name
+                                      :anchors '(:top :left)
+                                      :width 64 :height 64
+                                      :margin (list (- py 32) 0 0 (- px 32))
+                                      :attach win-id
+                                      :layer :overlay :click-through t
+                                      :background (list :glsl +agent-cursor-glsl+
+                                                        :clock (float (getf next :time 0d0) 1d0)
+                                                        :until 0.75d0
+                                                        :fps 60
+                                                        :data (append rgba (list ripple 0d0 0d0 0d0))))
+                       effects))))
+           (when out-name
+             (push (shell-surface :agent-pill
+                                  (agent-overlay--pill next snapshot palette look (null box))
+                                  :output out-name
+                                  :anchors '(:top) :margin 14
+                                  :layer :overlay :background "#00000000"
+                                  :click-through t :placement :view
+                                  :blur (getf look :blur))
+                   effects))))
+        ((getf next :toast)
+         (let* ((output (first outputs))
+                (out-name (and output (getf output :name))))
+           (push (once :agent-toast 2000) effects)
+           (when out-name
+             (push (shell-surface :agent-pill
+                                  (agent-overlay--toast-pill (getf next :toast) palette look)
+                                  :output out-name
+                                  :anchors '(:top) :margin 14
+                                  :layer :overlay :background "#00000000"
+                                  :click-through t :placement :view
+                                  :blur (getf look :blur))
+                   effects)))))
+      (values next (nreverse effects) commands))))

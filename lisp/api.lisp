@@ -1,5 +1,5 @@
 (defparameter +context-keys+
-  '(:windows :window-geometry :rules :data :services :outputs :connectors :output-config :output-errors :config-error :workareas :view :layout :stacking :focus :bindings :commands :keyboard :settings :layers :surfaces :command :button :pointer :grab :request :screenshot :screencast :ipc :ui :activity :system :cursors))
+  '(:windows :window-geometry :rules :data :services :outputs :connectors :output-config :output-errors :config-error :workareas :view :layout :stacking :focus :bindings :commands :keyboard :settings :layers :surfaces :command :button :pointer :grab :request :screenshot :screencast :ipc :ui :activity :system :cursors :agent))
 (defvar *stop-requested* nil)
 (defvar *output-error-name* nil)
 
@@ -1614,6 +1614,7 @@ turns them all off while any is lit."
   (check-type mode (member :on :off :toggle))
   (check-type name (or null string))
   (%command :power (list mode name)))
+(defun agent-unlease () (%command :agent-unlease nil))
 (defun quit () (%command :quit nil))
 (defun reload () (%command :reload nil))
 

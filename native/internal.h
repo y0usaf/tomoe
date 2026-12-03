@@ -1169,6 +1169,8 @@ struct tomoe {
         struct wl_listener ptr_destroy;
         struct wl_listener kbd_destroy;
         double pointer_x, pointer_y;
+        bool pointer_valid;
+        uint32_t seq;
         uint32_t capture_seq;
     } agent;
     struct logical_keyboard *logical_keyboard;
@@ -1709,6 +1711,7 @@ struct seat *seat_create_named(struct tomoe *s, const char *name);
 void seat_destroy(struct seat *seat);
 struct keymap_slot *input_logical_keymap(struct tomoe *s);
 void agent_unlease(struct tomoe *s);
+void agent_unlease_reason(struct tomoe *s, const char *reason);
 void agent_window_gone(struct tomoe *s, uint32_t id);
 void agent_human_input(struct tomoe *s);
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface);

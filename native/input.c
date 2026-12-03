@@ -2229,7 +2229,7 @@ void input_release_all(struct tomoe *s) {
 
 void tomoe_panic(struct tomoe *s) {
     if (!s) return;
-    agent_unlease(s);
+    agent_unlease_reason(s, "panic");
     grab_clear(s);
     seat_pointer_end_grab(s->seat);
     seat_keyboard_end_grab(s->seat);

@@ -318,6 +318,7 @@ resolved to themselves and nothing retires."
       (:clipboard (destructuring-bind (path type delete) args (clipboard-copy path type :delete delete)))
       (:brightness (destructuring-bind (percent) args (adjust-brightness percent)))
       (:power (destructuring-bind (mode name) args (output-power mode name)))
+      (:agent-unlease (unless (null args) (error "AGENT-UNLEASE takes no arguments.")) (agent-unlease))
       (:quit (unless (null args) (error "QUIT takes no arguments.")) (quit))
       (:reload (unless (null args) (error "RELOAD takes no arguments.")) (reload)))))
 
@@ -1368,6 +1369,7 @@ native outputs and grab still as committed. Only dispatch counts can differ."
     (:brightness (%backlight (first (command-arguments command))))
     (:power (destructuring-bind (mode name) (command-arguments command)
               (%output-power name (ecase mode (:off 0) (:on 1) (:toggle 2)))))
+    (:agent-unlease (%agent-unlease))
     (:quit (%quit))
     (:reload (%reload-policy))))
 
@@ -1789,6 +1791,23 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
       (:pointer (push :pointer changed))
       ((:screenshot :selector) (push :screenshot changed))
       (:screencast (push :screencast changed))
+      (:agent
+       (when (%json-subscribed-p)
+         (if (eq (getf event :kind) :act)
+             (%json-broadcast "agent_action"
+                              (json-object (cons "window" (getf event :window 0))
+                                           (cons "action" (or (getf event :action) ""))
+                                           (cons "detail" (or (getf event :detail) ""))
+                                           (cons "x" (getf event :x 0d0))
+                                           (cons "y" (getf event :y 0d0))
+                                           (cons "seq" (getf event :seq 0))))
+             (%json-broadcast "lease_change"
+                              (json-object (cons "active" (json-boolean (getf event :active)))
+                                           (cons "window" (if (getf event :active) (getf event :window 0) 0))
+                                           (cons "supervised" (json-boolean (getf event :supervised)))
+                                           (cons "mode" (or (getf event :mode) "none"))
+                                           (cons "reason" (string-downcase (symbol-name (or (getf event :kind) :unlease))))))))
+       (push :agent changed))
       (:grab (push :grab changed))
       (:timer (deliver-owned-event (list :type :timer :name (getf event :name))
                                    (getf event :owner))

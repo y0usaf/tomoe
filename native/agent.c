@@ -75,23 +75,54 @@ static void agent_clear_kbd(struct tomoe *s, bool send_leave) {
         wl_keyboard_send_leave(resource, serial, old->resource);
 }
 
-void agent_unlease(struct tomoe *s) {
+static void agent_emit(struct tomoe *s, uint32_t window_id, bool active,
+        bool supervised, bool pointer_valid, double x, double y,
+        const char *kind, const char *action, const char *detail) {
     if (!s) return;
+    struct tomoe_event *event = policy_event_push(s, EV_AGENT);
+    if (!event) return;
+    event->id = window_id;
+    event->state = (active ? 1u : 0u) | (supervised ? 2u : 0u) | (pointer_valid ? 4u : 0u);
+    event->keycode = ++s->agent.seq;
+    event->fx = x;
+    event->fy = y;
+    event->delta = shader_clock_now(s, animation_now());
+    event->str[0] = policy_event_cstring(s, kind ? kind : "unlease");
+    event->str[1] = policy_event_cstring(s, action ? action : "");
+    event->str[2] = policy_event_cstring(s, detail ? detail : "");
+}
+
+static void agent_reset(struct tomoe *s) {
     agent_clear_ptr(s, true);
     agent_clear_kbd(s, true);
     s->agent.active = false;
     s->agent.supervised = false;
     s->agent.window_id = 0;
+    s->agent.pointer_valid = false;
     s->agent.pointer_x = 0;
     s->agent.pointer_y = 0;
 }
 
+void agent_unlease_reason(struct tomoe *s, const char *reason) {
+    if (!s) return;
+    bool was_active = s->agent.active;
+    uint32_t old_id = s->agent.window_id;
+    bool old_sup = s->agent.supervised;
+    agent_reset(s);
+    if (was_active)
+        agent_emit(s, old_id, false, old_sup, false, 0, 0, reason ? reason : "unlease", "", "");
+}
+
+void agent_unlease(struct tomoe *s) {
+    agent_unlease_reason(s, "unlease");
+}
+
 void agent_window_gone(struct tomoe *s, uint32_t id) {
-    if (s && s->agent.active && s->agent.window_id == id) agent_unlease(s);
+    if (s && s->agent.active && s->agent.window_id == id) agent_unlease_reason(s, "gone");
 }
 
 void agent_human_input(struct tomoe *s) {
-    if (s && s->agent.active && s->agent.supervised) agent_unlease(s);
+    if (s && s->agent.active && s->agent.supervised) agent_unlease_reason(s, "human");
 }
 
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface) {
@@ -104,12 +135,12 @@ void agent_before_human_keyboard(struct tomoe *s, struct surface *surface) {
     if (!s || !surface) return;
     struct wl_client *target_client = surface_client(surface);
     if (s->agent.kbd_surface && surface_client(s->agent.kbd_surface) == target_client) {
-        if (!s->agent.supervised) agent_unlease(s);
+        if (!s->agent.supervised) agent_unlease_reason(s, "human");
         else agent_clear_kbd(s, true);
     } else if (s->agent.active && !s->agent.supervised) {
         struct window *w = find_window(s, s->agent.window_id);
         struct surface *leased = w ? surface_of(w) : NULL;
-        if (leased && surface_client(leased) == target_client) agent_unlease(s);
+        if (leased && surface_client(leased) == target_client) agent_unlease_reason(s, "human");
     }
 }
 
@@ -154,10 +185,11 @@ pv agent_lease_pv(struct tomoe *s, uint32_t window_id, bool supervised) {
             pv_error("window %u shares a client with the human-focused window; pass supervised.",
                 window_id);
     }
-    agent_unlease(s);
+    agent_reset(s);
     s->agent.active = true;
     s->agent.supervised = supervised;
     s->agent.window_id = window_id;
+    agent_emit(s, window_id, true, supervised, false, 0, 0, "lease", "", "");
     return lease_report(s);
 }
 
@@ -355,13 +387,13 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     if (!s->agent.active || s->agent.window_id != window_id)
         pv_error("window %u is not leased.", window_id);
     if (!s->agent.supervised && s->focused == window_id) {
-        agent_unlease(s);
+        agent_unlease_reason(s, "human");
         pv_error("human focused window %u; background lease yielded.", window_id);
     }
     struct window *w = find_window(s, window_id);
     struct surface *surface = w ? surface_of(w) : NULL;
     if (!w || !surface || !surface->resource) {
-        agent_unlease(s);
+        agent_unlease_reason(s, "gone");
         pv_error("window %u is no longer mapped.", window_id);
     }
     struct wl_client *client = surface_client(surface);
@@ -376,7 +408,7 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     bool supervised = s->agent.supervised;
     if (!supervised) {
         if (is_keyboard && surface_client(s->seat->keyboard_state.focused_surface) == client) {
-            agent_unlease(s);
+            agent_unlease_reason(s, "human");
             pv_error("human focused client of window %u; background lease yielded.", window_id);
         }
         if (is_pointer && surface_client(s->seat->pointer_state.focused_surface) == client)
@@ -396,6 +428,7 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
         } else {
             bg_pointer_enter_or_move(s, c, surface, x, y, now);
         }
+        s->agent.pointer_valid = true;
         s->agent.pointer_x = x;
         s->agent.pointer_y = y;
         if (!strcmp(action, "click") || !strcmp(action, "double_click")) {
@@ -503,6 +536,22 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
             }
         }
     }
+    char detail[64] = "";
+    if (!strcmp(action, "click") || !strcmp(action, "double_click")) {
+        snprintf(detail, sizeof(detail), "%s", (button && *button) ? button : "left");
+    } else if (!strcmp(action, "scroll")) {
+        snprintf(detail, sizeof(detail), "%s",
+            dy > 0 ? "down" : dy < 0 ? "up" : dx > 0 ? "right" : dx < 0 ? "left" : "");
+    } else if (!strcmp(action, "key") && key) {
+        snprintf(detail, sizeof(detail), "%.48s", key);
+    } else if (!strcmp(action, "type") && text) {
+        const char *cursor = text;
+        uint32_t cp = 0, chars = 0;
+        while (next_utf8(&cursor, &cp)) if (cp) chars++;
+        snprintf(detail, sizeof(detail), "%u ch", chars);
+    }
+    agent_emit(s, window_id, true, supervised, s->agent.pointer_valid,
+        s->agent.pointer_x, s->agent.pointer_y, "act", action, detail);
     wl_display_flush_clients(s->display);
     pv out = pv_nil();
     out = put(out, "ok", pv_bool(true));

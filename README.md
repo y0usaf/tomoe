@@ -274,6 +274,38 @@ reads the same property with `rules-for`. A launch from a key or pointer binding
 is a user action, so it still hands its child an activation token and may come
 forward; anything started from the command line carries none.
 
+### Scoped agent window leases and overlay
+
+An agent can inspect and drive one window without stealing human focus through
+the JSON-RPC socket (`$XDG_RUNTIME_DIR/tomoe.<name>.sock`, shared with
+`command` and `quit`) and matching CLI verbs:
+
+```sh
+tomoe windows
+tomoe bindings
+tomoe lease 42                      # background lease (refused on human-focused window/client)
+tomoe lease --supervised 42         # shared lease; any physical input yields it
+tomoe act 42 click 120 90
+tomoe act 42 type "hello"
+tomoe act 42 key Ctrl+l
+tomoe act 42 scroll 120 90 0 15
+tomoe capture 42 /tmp/win.png
+tomoe unlease
+```
+
+Raw `zwp_virtual_keyboard` keys are not delivered to applications directly;
+scoped input goes through `lease` and `act` (physical keyboards and uinput
+devices are unaffected). `Ctrl+Alt+Super+BackSpace` or `SIGUSR1` runs panic
+reset (releases any lease, grabs, latches, and IME state).
+
+The shipped `agent-overlay` extension in `desktop` renders a GPU halo ring
+around the leased window (`:windows` + `:reach`), a floating agent pointer with
+action ripples on pointer/keyboard activity, and a top-edge status pill showing
+mode, target window, sanitized action readout (typed text is never echoed), and
+a clickable **Stop** button (also bound to the `agent-release` command), plus a
+2-second release toast that unmounts cleanly with zero idle cost. Policies can
+style it via `:theme` and `(publish-state :agent-look '(:font ...))`.
+
 ### Annotating a screenshot
 
 `(screenshot)` opens the region selector (the desktop binds it to Alt+G). It is

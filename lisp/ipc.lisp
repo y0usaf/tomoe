@@ -294,15 +294,10 @@ report a session command returned."
     (unless (integerp window) (error "lease requires an integer window id."))
     (setf status (%agent-lease window supervised))
     (setf payload (ipc-lease-json status))
-    (when (%json-subscribed-p)
-      (%json-broadcast "lease_change" payload))
     payload))
 
 (defun ipc-unlease ()
-  (let ((payload (ipc-lease-json (%agent-unlease))))
-    (when (%json-subscribed-p)
-      (%json-broadcast "lease_change" payload))
-    payload))
+  (ipc-lease-json (%agent-unlease)))
 
 (defun ipc-lease-status ()
   (ipc-lease-json (%agent-status)))

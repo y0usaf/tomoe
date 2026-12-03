@@ -62,10 +62,9 @@ TOMOE_SOCKET tools/isolate ...`, and while a fake kernel input device exists.
 Never use kernel fake input devices, `DISPLAY=:0` or the live sockets; Tomoe's
 own `tomoe-pointer-script` and `tomoe event` inject input into one instance.
 
-A virtual keyboard that comes and goes flaps the seat's capabilities, and a client
-that then asks for a new keyboard is handed one that never gets its keymap, so its
-keys stop arriving: a known seat bug. Inject input from one long-lived
-`tomoe event` or virtual-keyboard client per run.
+Raw `zwp_virtual_keyboard` clients do not deliver keys to apps or trigger WM
+bindings (unless `virtual-bindings` test flag is set). Drive windows in tests via
+`tomoe lease` / `tomoe act` or `tomoe event`.
 
 ## The keyboard
 
