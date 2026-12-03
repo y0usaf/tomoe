@@ -1079,6 +1079,48 @@ void mainImage(out vec4 color, in vec2 p) {
                         (ui :text :text (agent-overlay--toast-text reason)
                                   :font font :size 12 :color ink)))))))
 
+(defparameter +agent-prompt-keysyms+
+  '(("space" . #\Space) ("period" . #\.) ("comma" . #\,) ("minus" . #\-)
+    ("underscore" . #\_) ("slash" . #\/) ("question" . #\?) ("exclam" . #\!)
+    ("colon" . #\:) ("semicolon" . #\;) ("apostrophe" . #\') ("quotedbl" . #\")
+    ("parenleft" . #\() ("parenright" . #\)) ("bracketleft" . #\[) ("bracketright" . #\])
+    ("at" . #\@) ("numbersign" . #\#) ("dollar" . #\$) ("percent" . #\%)
+    ("ampersand" . #\&) ("asterisk" . #\*) ("plus" . #\+) ("equal" . #\=)
+    ("less" . #\<) ("greater" . #\>) ("bar" . #\|) ("backslash" . #\\)
+    ("grave" . #\`) ("asciitilde" . #\~) ("asciicircum" . #\^)
+    ("braceleft" . #\{) ("braceright" . #\})))
+
+(defun agent-overlay--keysym-char (sym)
+  (when (and (stringp sym) (plusp (length sym)))
+    (if (= (length sym) 1)
+        (char sym 0)
+        (cdr (assoc sym +agent-prompt-keysyms+ :test #'string=)))))
+
+(defun agent-overlay--prompt-bar (text palette look)
+  (let* ((plate (or (getf look :plate) (theme :base palette)))
+         (ink (or (getf look :ink) (theme :text palette)))
+         (muted (or (getf look :muted) (theme :subtext0 palette)))
+         (accent (or (getf look :bg-color) (theme :accent palette)))
+         (chip-bg (or (getf look :chip) (theme :surface1 palette)))
+         (font (or (getf look :font) "sans"))
+         (empty (zerop (length text)))
+         (display (if empty "Ask the desktop agent..." (concatenate 'string text "▏"))))
+    (ui :column :justify :center :align :center :on-click :agent-prompt-cancel
+        :background "#00000055"
+        :children
+        (list (ui :row :padding 2 :radius 16 :background accent
+                  :children
+                  (list (ui :row :padding '(12 16 12 16) :gap 12 :align :center
+                            :radius 14 :background plate :width 620
+                            :children
+                            (list (ui :rect :width 8 :height 8 :radius 4 :background accent)
+                                  (ui :text :text "AGENT" :font font :size 12 :color accent)
+                                  (ui :text :text display :font font :size 15
+                                            :color (if empty muted ink))
+                                  (ui :row :padding '(2 8 2 8) :radius 999 :background chip-bg
+                                      :children (list (ui :text :text "Enter · Esc" :font font
+                                                                :size 11 :color muted)))))))))))
+
 (define-extension "agent-overlay"
     (:reads (:agent :windows :window-geometry :outputs :ui :command :data)
      :state nil)
@@ -1108,7 +1150,30 @@ void mainImage(out vec4 color, in vec2 p) {
       ((and owner-hit (eq etype :ui) (equal (getf event :command) "agent-release"))
        (push (agent-unlease) commands))
       ((and owner-hit (eq etype :command) (equal (getf event :name) "agent-release"))
-       (push (agent-unlease) commands)))
+       (push (agent-unlease) commands))
+      ((and owner-hit (eq etype :command) (equal (getf event :name) "agent-prompt"))
+       (setf next (list* :prompt-open (not (getf next :prompt-open)) :prompt-text "" next)))
+      ((and owner-hit (eq etype :ui) (equal (getf event :command) "agent-prompt-cancel"))
+       (setf next (list* :prompt-open nil :prompt-text "" next)))
+      ((and owner-hit (eq etype :key) (equal (getf event :command) "agent-prompt-key")
+            (eq (getf event :state) :pressed) (getf next :prompt-open))
+       (let ((sym (getf event :keysym))
+             (cur (or (getf next :prompt-text) "")))
+         (cond
+           ((equal sym "Escape")
+            (setf next (list* :prompt-open nil :prompt-text "" next)))
+           ((or (equal sym "Return") (equal sym "KP_Enter"))
+            (let ((trimmed (string-trim '(#\Space #\Tab) cur)))
+              (when (plusp (length trimmed))
+                (push (launch "tomoe-agent" "run" trimmed) commands)))
+            (setf next (list* :prompt-open nil :prompt-text "" next)))
+           ((equal sym "BackSpace")
+            (when (plusp (length cur))
+              (setf next (list* :prompt-text (subseq cur 0 (1- (length cur))) next))))
+           (t
+            (let ((ch (agent-overlay--keysym-char sym)))
+              (when ch
+                (setf next (list* :prompt-text (concatenate 'string cur (string ch)) next)))))))))
     (when (and (getf next :active)
                (not (find (getf next :window) (context snapshot :windows)
                           :key (lambda (w) (getf w :id)))))
@@ -1117,7 +1182,9 @@ void mainImage(out vec4 color, in vec2 p) {
            (look (state-value snapshot :agent-look))
            (outputs (context snapshot :outputs))
            (effects (list (define-command "agent-release"
-                            :description "Stop active agent window lease"))))
+                            :description "Stop active agent window lease")
+                          (define-command "agent-prompt"
+                            :description "Summon Desktop Agent"))))
       (cond
         ((getf next :active)
          (let* ((win-id (getf next :window 0))
@@ -1194,4 +1261,11 @@ void mainImage(out vec4 color, in vec2 p) {
                                   :click-through t :placement :view
                                   :blur (getf look :blur))
                    effects)))))
+      (when (getf next :prompt-open)
+        (push (shell-surface :agent-prompt
+                             (agent-overlay--prompt-bar (or (getf next :prompt-text) "") palette look)
+                             :anchors '(:top :right :bottom :left) :layer :overlay
+                             :background "#00000000" :placement :view)
+              effects)
+        (push (%keyboard-grab-callback :agent-prompt-key) effects))
       (values next (nreverse effects) commands))))
