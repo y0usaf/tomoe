@@ -355,6 +355,20 @@ report a session command returned."
                    (cons "action" (or (getf res :action) action))
                    (cons "mode" (or (getf res :mode) ""))))))
 
+(defun ipc-capture-crop (params)
+  "The crop rectangle in normalized window space, or NIL when none was asked."
+  (let ((value (and (json-object-p params) (json-get params "crop"))))
+    (when value
+      (unless (and (consp value) (eq (first value) :json-array)
+                   (= (length (second value)) 4)
+                   (every #'integerp (second value)))
+        (error "capture crop must be [x y w h] integers."))
+      (destructuring-bind (x y w h) (second value)
+        (unless (and (<= 0 x) (<= 0 y) (<= 0 w) (<= 0 h)
+                     (plusp w) (plusp h) (<= (+ x w) 1000) (<= (+ y h) 1000))
+          (error "capture crop ~S is outside the window." (second value)))
+        (list x y w h)))))
+
 (defun ipc-capture (params)
   (let* ((window (and (json-object-p params) (json-get params "window")))
          (path (or (and (json-object-p params) (stringp (json-get params "path"))
@@ -363,16 +377,25 @@ report a session command returned."
          (max-dim (and (json-object-p params)
                        (let ((value (json-get params "max_dim")))
                          (if (and (integerp value) (not (minusp value))) value 1280))))
+         (crop (ipc-capture-crop params))
          (target (if (integerp window) window (focused-window))))
     (unless (and (integerp target) (plusp target))
       (error "capture requires a window id (or a focused window)."))
-    (let ((res (%capture-window target path (or max-dim 1280))))
-      (json-object (cons "path" (or (getf res :path) ""))
-                   (cons "window" (getf res :window 0))
-                   (cons "width" (getf res :width 0))
-                   (cons "height" (getf res :height 0))
-                   (cons "logical_width" (getf res :logical-width 0))
-                   (cons "logical_height" (getf res :logical-height 0))))))
+    (let ((res (if crop
+                   (%capture-window target path (or max-dim 1280)
+                                    (first crop) (second crop)
+                                    (third crop) (fourth crop))
+                   (%capture-window target path (or max-dim 1280)))))
+      (apply #'json-object
+             (append
+              (list (cons "path" (or (getf res :path) ""))
+                    (cons "window" (getf res :window 0))
+                    (cons "width" (getf res :width 0))
+                    (cons "height" (getf res :height 0))
+                    (cons "logical_width" (getf res :logical-width 0))
+                    (cons "logical_height" (getf res :logical-height 0)))
+              (when crop
+                (list (cons "crop" (apply #'json-array crop)))))))))
 
 (defun ipc-command (params)
   (unless (json-object-p params)

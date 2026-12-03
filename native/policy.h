@@ -194,7 +194,8 @@ pv agent_status_pv(struct tomoe *server, const char *agent);
 pv agent_act_pv(struct tomoe *server, uint32_t window_id, const char *action,
         double x, double y, double dx, double dy, const char *button,
         int count, const char *text, const char *key, const char *agent);
-pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path, int max_dim);
+pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path, int max_dim,
+        const int crop[4]);
 pv resources_describe(struct tomoe *server, const char *kind);
 
 void loop_request_quit(struct tomoe *server);

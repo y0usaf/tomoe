@@ -289,9 +289,16 @@ tomoe act 42 click 120 90
 tomoe act 42 type "hello"
 tomoe act 42 key Ctrl+l
 tomoe act 42 scroll 120 90 0 15
+tomoe act 42 --norm click 500 500
 tomoe capture 42 /tmp/win.png
+tomoe capture 42 --crop 250 250 500 500 --max-dim 800
 tomoe unlease
 ```
+
+`act --norm` takes every position as an integer 0..1000 across the window's
+logical width and height, so the coordinates derived from a captured image do
+not depend on capture scaling. `capture --crop X Y W H` selects the same
+normalized rectangle before `--max-dim` downscaling.
 
 Raw `zwp_virtual_keyboard` keys are not delivered to applications directly;
 scoped input goes through `lease` and `act` (physical keyboards and uinput

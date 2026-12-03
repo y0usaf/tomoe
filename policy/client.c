@@ -84,6 +84,42 @@ static const char *env_or(const char *name, const char *fallback) {
     return (value && *value) ? value : fallback;
 }
 
+static bool parse_norm_integer(const char *text, long long *out) {
+    char *end = NULL;
+    long long value = strtoll(text, &end, 10);
+    if (!end || *end != '\0' || value < 0 || value > 1000) return false;
+    *out = value;
+    return true;
+}
+
+static long long norm_to_logical(long long value, long long size) {
+    return (value * size + 500) / 1000;
+}
+
+static int act_logical_size(const char *path, long long window, long long *width,
+        long long *height, char *error, size_t error_size) {
+    const char *keys[3] = { "window", "path", "max_dim" };
+    lisp_value values[3] = { lisp_int(window), lisp_cstring("/dev/null"), lisp_int(1) };
+    lisp_value reply = lisp_nil();
+    int status = ipc_client_result(path, "capture",
+        json_build_object(3, keys, values), &reply, error, error_size);
+    if (status) return status;
+    lisp_value value = lisp_nil();
+    if (!json_has(reply, "logical_width", &value) || !lisp_intp(value) ||
+            lisp_get_int(value) <= 0) {
+        snprintf(error, error_size, "cannot resolve the logical width of window %lld.", window);
+        return 1;
+    }
+    *width = lisp_get_int(value);
+    if (!json_has(reply, "logical_height", &value) || !lisp_intp(value) ||
+            lisp_get_int(value) <= 0) {
+        snprintf(error, error_size, "cannot resolve the logical height of window %lld.", window);
+        return 1;
+    }
+    *height = lisp_get_int(value);
+    return 0;
+}
+
 int policy_client(int argc, char **argv) {
     struct cli_options options = { .name = "tomoe-0", .backend = "auto", .watch = true };
     int index = 0;
@@ -165,12 +201,14 @@ int policy_client(int argc, char **argv) {
             int status = client_verb_allowed(&options, "capture");
             if (status) return status;
             if (client_values_ready()) return 1;
-            const char *keys[3];
-            lisp_value values[3];
+            const char *keys[4];
+            lisp_value values[4];
             int count = 0;
             long long window = 0;
             const char *out_path = NULL;
             long long max_dim = 0;
+            long long crop[4] = { 0, 0, 0, 0 };
+            bool have_crop = false;
             while (index < argc) {
                 const char *argument = argv[index++];
                 if (!strcmp(argument, "--max-dim")) {
@@ -179,27 +217,71 @@ int policy_client(int argc, char **argv) {
                     max_dim = strtoll(argv[index++], &end, 10);
                     if (!end || *end != '\0' || max_dim < 0)
                         return cli_error("capture --max-dim requires a nonnegative number.");
+                } else if (!strcmp(argument, "--crop")) {
+                    if (argc - index < 4)
+                        return cli_error("capture --crop requires X Y W H.");
+                    for (int i = 0; i < 4; i++)
+                        if (!parse_norm_integer(argv[index + i], &crop[i]))
+                            return cli_error("capture --crop values must be integers 0..1000.");
+                    if (crop[2] <= 0 || crop[3] <= 0 ||
+                            crop[0] + crop[2] > 1000 || crop[1] + crop[3] > 1000)
+                        return cli_error("capture --crop must fit inside the window.");
+                    have_crop = true;
+                    index += 4;
                 } else if (!window) {
                     char *end = NULL;
                     window = strtoll(argument, &end, 10);
                     if (!end || *end != '\0' || window <= 0)
-                        return cli_error("capture takes [WINDOW] [PATH] [--max-dim N].");
+                        return cli_error("capture takes [WINDOW] [PATH] [--max-dim N] [--crop X Y W H].");
                 } else if (!out_path) {
                     out_path = argument;
                 } else {
-                    return cli_error("capture takes [WINDOW] [PATH] [--max-dim N].");
+                    return cli_error("capture takes [WINDOW] [PATH] [--max-dim N] [--crop X Y W H].");
                 }
             }
             if (window) { keys[count] = "window"; values[count++] = lisp_int(window); }
             if (out_path) { keys[count] = "path"; values[count++] = lisp_cstring(out_path); }
             if (max_dim) { keys[count] = "max_dim"; values[count++] = lisp_int(max_dim); }
+            if (have_crop) {
+                lisp_value rect[4];
+                for (int i = 0; i < 4; i++) rect[i] = lisp_int(crop[i]);
+                keys[count] = "crop"; values[count++] = json_build_array(4, rect);
+            }
             lisp_value params = count ? json_build_object(count, keys, values) : lisp_nil();
             char path[PATH_MAX], error[512];
             if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
                     sizeof(path), error, sizeof(error)))
                 return cli_error("%s", error);
-            return client_status(ipc_client(path, "capture", params, error,
-                sizeof(error)), error);
+            if (!have_crop)
+                return client_status(ipc_client(path, "capture", params, error,
+                    sizeof(error)), error);
+            lisp_value reply = lisp_nil();
+            int capture_status = ipc_client_result(path, "capture", params, &reply, error,
+                sizeof(error));
+            if (capture_status) return client_status(capture_status, error);
+            lisp_value echo = lisp_nil();
+            if (!json_has(reply, "crop", &echo)) {
+                lisp_value written = lisp_nil();
+                if (json_has(reply, "path", &written)) {
+                    size_t length = 0;
+                    const char *file = lisp_get_string(written, &length);
+                    if (file && length) {
+                        char *owned = strndup(file, length);
+                        if (owned) {
+                            unlink(owned);
+                            free(owned);
+                        }
+                    }
+                }
+                return cli_error("this Tomoe does not support --crop; log out and back in to "
+                    "load the new compositor");
+            }
+            char write_error[512];
+            char *printed = json_write(reply, true, write_error, sizeof(write_error));
+            if (!printed) return cli_error("%s", write_error);
+            printf("%s\n", printed);
+            free(printed);
+            return 0;
         } else if (!strcmp(option, "lease")) {
             int status = client_verb_allowed(&options, "lease");
             if (status) return status;
@@ -287,23 +369,43 @@ int policy_client(int argc, char **argv) {
         } else if (!strcmp(option, "act")) {
             int status = client_verb_allowed(&options, "act");
             if (status) return status;
-            if (argc - index < 2)
-                return cli_error("act requires WINDOW ACTION [ARGS...].");
             if (client_values_ready()) return 1;
             const char *agent = env_or("TOMOE_AGENT_NAME", NULL);
-            while (index < argc && !strcmp(argv[index], "--agent")) {
-                index++;
-                if (index >= argc) return cli_error("act --agent requires a name.");
-                agent = argv[index++];
+            bool norm = false;
+            int write = index;
+            for (int read = index; read < argc; read++) {
+                if (!strcmp(argv[read], "--agent")) {
+                    if (++read >= argc) return cli_error("act --agent requires a name.");
+                    agent = argv[read];
+                } else if (!strcmp(argv[read], "--norm")) {
+                    norm = true;
+                } else {
+                    argv[write++] = argv[read];
+                }
             }
+            argc = write;
+            if (argc - index < 2)
+                return cli_error("act requires WINDOW ACTION [ARGS...].");
             char *end = NULL;
             long long id = strtoll(argv[index++], &end, 10);
             if (!end || *end != '\0' || id <= 0)
                 return cli_error("act requires a positive WINDOW id.");
             const char *verb = argv[index++];
             const char *action = !strcmp(verb, "double-click") ? "double_click" : verb;
-            const char *keys[10];
-            lisp_value values[10];
+            char path[PATH_MAX], error[512];
+            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
+                    sizeof(path), error, sizeof(error)))
+                return cli_error("%s", error);
+            bool pointer = !strcmp(action, "click") || !strcmp(action, "double_click") ||
+                !strcmp(action, "move") || !strcmp(action, "scroll") || !strcmp(action, "drag");
+            long long logical_width = 0, logical_height = 0;
+            if (norm && pointer) {
+                if (act_logical_size(path, id, &logical_width, &logical_height,
+                        error, sizeof(error)))
+                    return cli_error("%s", error);
+            }
+            const char *keys[12];
+            lisp_value values[12];
             int count = 0;
             keys[count] = "window"; values[count++] = lisp_int(id);
             keys[count] = "action"; values[count++] = lisp_cstring(action);
@@ -311,25 +413,67 @@ int policy_client(int argc, char **argv) {
                     !strcmp(action, "move")) {
                 if (argc - index < 2)
                     return cli_error("act %s requires X Y.", verb);
-                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
-                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                if (norm) {
+                    long long x, y;
+                    if (!parse_norm_integer(argv[index], &x) ||
+                            !parse_norm_integer(argv[index + 1], &y))
+                        return cli_error("act --norm %s requires integer X Y in 0..1000.", verb);
+                    index += 2;
+                    keys[count] = "x";
+                    values[count++] = lisp_int(norm_to_logical(x, logical_width));
+                    keys[count] = "y";
+                    values[count++] = lisp_int(norm_to_logical(y, logical_height));
+                } else {
+                    keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                    keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                }
                 if (index < argc && strcmp(action, "move") != 0) {
                     keys[count] = "button"; values[count++] = lisp_cstring(argv[index++]);
                 }
             } else if (!strcmp(action, "scroll")) {
                 if (argc - index < 4)
                     return cli_error("act scroll requires X Y DX DY.");
-                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
-                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                if (norm) {
+                    long long x, y;
+                    if (!parse_norm_integer(argv[index], &x) ||
+                            !parse_norm_integer(argv[index + 1], &y))
+                        return cli_error("act --norm scroll requires integer X Y in 0..1000.");
+                    index += 2;
+                    keys[count] = "x";
+                    values[count++] = lisp_int(norm_to_logical(x, logical_width));
+                    keys[count] = "y";
+                    values[count++] = lisp_int(norm_to_logical(y, logical_height));
+                } else {
+                    keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                    keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                }
                 keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
                 keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
             } else if (!strcmp(action, "drag")) {
                 if (argc - index < 4)
                     return cli_error("act drag requires X1 Y1 X2 Y2 [STEPS] [BUTTON].");
-                keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
-                keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
-                keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
-                keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                if (norm) {
+                    long long x, y, tx, ty;
+                    if (!parse_norm_integer(argv[index], &x) ||
+                            !parse_norm_integer(argv[index + 1], &y) ||
+                            !parse_norm_integer(argv[index + 2], &tx) ||
+                            !parse_norm_integer(argv[index + 3], &ty))
+                        return cli_error("act --norm drag requires integer coordinates in 0..1000.");
+                    index += 4;
+                    keys[count] = "x";
+                    values[count++] = lisp_int(norm_to_logical(x, logical_width));
+                    keys[count] = "y";
+                    values[count++] = lisp_int(norm_to_logical(y, logical_height));
+                    keys[count] = "dx";
+                    values[count++] = lisp_int(norm_to_logical(tx, logical_width));
+                    keys[count] = "dy";
+                    values[count++] = lisp_int(norm_to_logical(ty, logical_height));
+                } else {
+                    keys[count] = "x"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                    keys[count] = "y"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                    keys[count] = "dx"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                    keys[count] = "dy"; values[count++] = lisp_double(strtod(argv[index++], NULL));
+                }
                 if (index < argc) {
                     char *send = NULL;
                     long long st = strtoll(argv[index], &send, 10);
@@ -353,10 +497,6 @@ int policy_client(int argc, char **argv) {
             if (index < argc) return cli_error("unexpected act argument: %s", argv[index]);
             if (agent) { keys[count] = "agent"; values[count++] = lisp_cstring(agent); }
             lisp_value params = json_build_object(count, keys, values);
-            char path[PATH_MAX], error[512];
-            if (desktop_json_client_path(options.explicit_name ? options.name : NULL, path,
-                    sizeof(path), error, sizeof(error)))
-                return cli_error("%s", error);
             return client_status(ipc_client(path, "act", params, error,
                 sizeof(error)), error);
         } else if (!strcmp(option, "status") || !strcmp(option, "lease_status")) {

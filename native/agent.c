@@ -808,7 +808,8 @@ static void agent_downscale(const uint8_t *src, int sw, int sh, size_t sstride,
     }
 }
 
-pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int max_dim) {
+pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int max_dim,
+        const int crop[4]) {
     if (lock_shields_input(s)) pv_error("session is locked.");
     if (!window_id) pv_error("window id is required.");
     struct window *w = find_window(s, window_id);
@@ -817,6 +818,23 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
     int width = 0, height = 0;
     if (!window_capture_size(s, window_id, &width, &height) || width < 1 || height < 1)
         pv_error("window %u has no capturable buffer.", window_id);
+    int crop_x = 0, crop_y = 0;
+    if (crop) {
+        int full_width = width, full_height = height;
+        int64_t x0 = ((int64_t)crop[0] * full_width + 500) / 1000;
+        int64_t y0 = ((int64_t)crop[1] * full_height + 500) / 1000;
+        int64_t x1 = (((int64_t)crop[0] + crop[2]) * full_width + 500) / 1000;
+        int64_t y1 = (((int64_t)crop[1] + crop[3]) * full_height + 500) / 1000;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > full_width) x1 = full_width;
+        if (y1 > full_height) y1 = full_height;
+        if (x1 <= x0 || y1 <= y0) pv_error("window %u crop is empty.", window_id);
+        crop_x = (int)x0;
+        crop_y = (int)y0;
+        width = (int)(x1 - x0);
+        height = (int)(y1 - y0);
+    }
     const struct format *format = format_set_get(render_formats(s->renderer),
         DRM_FORMAT_ARGB8888);
     if (!format || !format->len)
@@ -832,7 +850,7 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
         .data = pixels,
         .format = DRM_FORMAT_ABGR8888,
         .stride = stride,
-        .src_box = { 0, 0, width, height }
+        .src_box = { crop_x, crop_y, width, height }
     });
     if (texture) texture_destroy(texture);
     buffer_drop(buffer);

@@ -780,8 +780,8 @@ static int write_all(int fd, const char *data, size_t length) {
     return 0;
 }
 
-int ipc_client(const char *path, const char *method, lisp_value params, char *error,
-        size_t error_size) {
+static int ipc_client_run(const char *path, const char *method, lisp_value params,
+        lisp_value *result_out, char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     const char *keys[3] = { "id", "method", "params" };
     lisp_value values[3] = { lisp_int(1), lisp_cstring(method), params };
@@ -849,32 +849,41 @@ int ipc_client(const char *path, const char *method, lisp_value params, char *er
         lisp_value event = lisp_nil();
         bool has_event = json_has(frame, "event", &event) && lisp_stringp(event);
         if (has_id && has_failure && lisp_stringp(failure)) {
+            status = 1;
+            if (result_out) {
+                size_t failure_length = 0;
+                const char *failure_text = lisp_get_string(failure, &failure_length);
+                snprintf(error, error_size, "%.*s", (int)failure_length,
+                    failure_text ? failure_text : "request failed");
+                break;
+            }
             const char *keys2[1] = { "error" };
             lisp_value values2[1] = { failure };
             char *printed = json_write(json_build_object(1, keys2, values2), false,
                 parse_error, sizeof(parse_error));
             if (!printed) {
                 snprintf(error, error_size, "%s", parse_error);
-                status = 1;
                 break;
             }
             printf("%s\n", printed);
             fflush(stdout);
             free(printed);
-            status = 1;
             break;
         }
         if (has_id && has_result) {
-            char *printed = json_write(result, true, parse_error, sizeof(parse_error));
-            if (!printed) {
-                snprintf(error, error_size, "%s", parse_error);
-                status = 1;
-                break;
+            if (result_out) *result_out = result;
+            else {
+                char *printed = json_write(result, true, parse_error, sizeof(parse_error));
+                if (!printed) {
+                    snprintf(error, error_size, "%s", parse_error);
+                    status = 1;
+                    break;
+                }
+                printf("%s\n", printed);
+                fflush(stdout);
+                free(printed);
             }
-            printf("%s\n", printed);
-            fflush(stdout);
-            free(printed);
-            if (!subscribed) break;
+            if (!subscribed || result_out) break;
             continue;
         }
         if (has_event) {
@@ -899,4 +908,14 @@ int ipc_client(const char *path, const char *method, lisp_value params, char *er
     close(fd);
     free(reader.data);
     return status;
+}
+
+int ipc_client(const char *path, const char *method, lisp_value params, char *error,
+        size_t error_size) {
+    return ipc_client_run(path, method, params, NULL, error, error_size);
+}
+
+int ipc_client_result(const char *path, const char *method, lisp_value params,
+        lisp_value *result, char *error, size_t error_size) {
+    return ipc_client_run(path, method, params, result, error, error_size);
 }

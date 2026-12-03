@@ -927,8 +927,15 @@ static pv prim_agent_act(int argc, pv *argv) {
 }
 
 static pv prim_capture_window(int argc, pv *argv) {
+    int crop[4] = { 0, 0, 0, 0 };
+    const int *region = NULL;
+    if (argc > 3) {
+        if (argc != 7) pv_error("capture crop needs X Y W H.");
+        for (int i = 0; i < 4; i++) crop[i] = (int)integer(argv[3 + i]);
+        region = crop;
+    }
     return agent_capture_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]),
-        argc > 2 ? (int)integer(argv[2]) : 0);
+        argc > 2 ? (int)integer(argv[2]) : 0, region);
 }
 
 static const struct primitive {
@@ -997,7 +1004,7 @@ static const struct primitive {
     { "%agent-unlease", prim_agent_unlease, 0, 1 },
     { "%agent-status", prim_agent_status, 0, 1 },
     { "%agent-act", prim_agent_act, 10, 11 },
-    { "%capture-window", prim_capture_window, 2, 3 },
+    { "%capture-window", prim_capture_window, 2, 7 },
     { "%present-apply", prim_present_apply, 0, 0 },
     { "%present-stack", prim_present_stack, 1, 1 },
     { "%present-abort", prim_present_abort, 0, 0 },
