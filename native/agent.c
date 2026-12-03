@@ -97,10 +97,23 @@ static void agent_reset(struct tomoe *s) {
     agent_clear_kbd(s, true);
     s->agent.active = false;
     s->agent.supervised = false;
+    s->agent.paused = false;
     s->agent.window_id = 0;
     s->agent.pointer_valid = false;
     s->agent.pointer_x = 0;
     s->agent.pointer_y = 0;
+}
+
+static void agent_set_paused(struct tomoe *s, bool paused, const char *reason) {
+    if (!s || !s->agent.active || s->agent.paused == paused) return;
+    s->agent.paused = paused;
+    if (paused) {
+        agent_clear_ptr(s, true);
+        agent_clear_kbd(s, true);
+    }
+    agent_emit(s, s->agent.window_id, true, s->agent.supervised,
+        s->agent.pointer_valid, s->agent.pointer_x, s->agent.pointer_y,
+        paused ? (reason ? reason : "pause") : "resume", "", "");
 }
 
 void agent_unlease_reason(struct tomoe *s, const char *reason) {
@@ -122,7 +135,7 @@ void agent_window_gone(struct tomoe *s, uint32_t id) {
 }
 
 void agent_human_input(struct tomoe *s) {
-    if (s && s->agent.active && s->agent.supervised) agent_unlease_reason(s, "human");
+    if (s && s->agent.active && s->agent.supervised) agent_set_paused(s, true, "human");
 }
 
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface) {
@@ -132,15 +145,18 @@ void agent_before_human_pointer(struct tomoe *s, struct surface *surface) {
 }
 
 void agent_before_human_keyboard(struct tomoe *s, struct surface *surface) {
-    if (!s || !surface) return;
+    if (!s || !s->agent.active || !surface) return;
     struct wl_client *target_client = surface_client(surface);
-    if (s->agent.kbd_surface && surface_client(s->agent.kbd_surface) == target_client) {
-        if (!s->agent.supervised) agent_unlease_reason(s, "human");
-        else agent_clear_kbd(s, true);
-    } else if (s->agent.active && !s->agent.supervised) {
-        struct window *w = find_window(s, s->agent.window_id);
-        struct surface *leased = w ? surface_of(w) : NULL;
-        if (leased && surface_client(leased) == target_client) agent_unlease_reason(s, "human");
+    struct window *w = find_window(s, s->agent.window_id);
+    struct surface *leased = w ? surface_of(w) : NULL;
+    struct wl_client *leased_client = leased ? surface_client(leased) : NULL;
+    bool same_client = (leased_client && leased_client == target_client) ||
+        (s->agent.kbd_surface && surface_client(s->agent.kbd_surface) == target_client);
+    if (same_client) {
+        agent_clear_kbd(s, true);
+        agent_set_paused(s, true, "human");
+    } else if (s->agent.paused) {
+        agent_set_paused(s, false, "resume");
     }
 }
 
@@ -157,6 +173,7 @@ static pv lease_report(struct tomoe *s) {
     list = put(list, "active", pv_bool(s->agent.active));
     list = put(list, "window", pv_uint(s->agent.active ? s->agent.window_id : 0));
     list = put(list, "supervised", pv_bool(s->agent.active && s->agent.supervised));
+    list = put(list, "paused", pv_bool(s->agent.active && s->agent.paused));
     list = put(list, "mode", pv_cstring(!s->agent.active ? "none" :
         (s->agent.supervised ? "supervised" : "background")));
     return pv_nreverse(list);
@@ -386,10 +403,6 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     if (lock_shields_input(s)) pv_error("session is locked.");
     if (!s->agent.active || s->agent.window_id != window_id)
         pv_error("window %u is not leased.", window_id);
-    if (!s->agent.supervised && s->focused == window_id) {
-        agent_unlease_reason(s, "human");
-        pv_error("human focused window %u; background lease yielded.", window_id);
-    }
     struct window *w = find_window(s, window_id);
     struct surface *surface = w ? surface_of(w) : NULL;
     if (!w || !surface || !surface->resource) {
@@ -406,14 +419,20 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     if (!is_pointer && !is_keyboard) pv_error("unknown action: %s", action);
 
     bool supervised = s->agent.supervised;
-    if (!supervised) {
-        if (is_keyboard && surface_client(s->seat->keyboard_state.focused_surface) == client) {
-            agent_unlease_reason(s, "human");
-            pv_error("human focused client of window %u; background lease yielded.", window_id);
-        }
-        if (is_pointer && surface_client(s->seat->pointer_state.focused_surface) == client)
-            pv_error("human pointer is currently over window %u.", window_id);
+    bool human_on_client = s->focused == window_id ||
+        surface_client(s->seat->keyboard_state.focused_surface) == client;
+    if (!supervised && human_on_client) {
+        agent_set_paused(s, true, "human");
+        pv_error("lease on window %u is paused while human is active.", window_id);
     }
+    if (s->agent.paused) {
+        if (!supervised && human_on_client)
+            pv_error("lease on window %u is paused while human is active.", window_id);
+        agent_set_paused(s, false, "resume");
+    }
+    if (!supervised && is_pointer &&
+            surface_client(s->seat->pointer_state.focused_surface) == client)
+        pv_error("human pointer is currently over window %u.", window_id);
 
     if (is_pointer) {
         if (wl_list_empty(&c->pointers))

@@ -1163,6 +1163,7 @@ struct tomoe {
     struct {
         bool active;
         bool supervised;
+        bool paused;
         uint32_t window_id;
         struct surface *ptr_surface;
         struct surface *kbd_surface;
