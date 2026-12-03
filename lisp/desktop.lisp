@@ -1299,5 +1299,3 @@ void mainImage(out vec4 color, in vec2 p) {
                     effects))))
         (values next (nreverse effects) commands)))))
 
-
-(load-policy "agent-shell")

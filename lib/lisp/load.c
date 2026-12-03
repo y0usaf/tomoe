@@ -303,8 +303,7 @@ int lisp_load_builtins(const struct lisp_builtin_source *sources, size_t count,
     } else {
         for (size_t i = 0; i < count; i++) {
             if (strcmp(sources[i].name, "desktop") == 0 ||
-                strcmp(sources[i].name, "default-config") == 0 ||
-                strcmp(sources[i].name, "agent-shell") == 0)
+                strcmp(sources[i].name, "default-config") == 0)
                 continue;
             char message[1024] = { 0 };
             lisp_set_current_package(PKG_TOMOE);

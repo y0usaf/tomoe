@@ -35,12 +35,6 @@ static const char lisp_runtime[] = {
 static const char lisp_livepatch[] = {
 #embed "../lisp/livepatch.lisp"
 };
-static const char lisp_agent_shell[] = {
-#embed "../lisp/agent-shell.lisp"
-};
-static const char lisp_agent_shell_policy[] = {
-#embed "../lisp/agent-shell-policy.lisp"
-};
 static const char lisp_desktop[] = {
 #embed "../lisp/desktop.lisp"
 };
@@ -59,8 +53,6 @@ static const struct lisp_builtin_source tomoe_builtin_sources[] = {
     { "plan", lisp_plan, sizeof(lisp_plan) },
     { "runtime", lisp_runtime, sizeof(lisp_runtime) },
     { "livepatch", lisp_livepatch, sizeof(lisp_livepatch) },
-    { "agent-shell", lisp_agent_shell_policy, sizeof(lisp_agent_shell_policy) },
-    { "agent-shell-lib", lisp_agent_shell, sizeof(lisp_agent_shell) },
     { "desktop", lisp_desktop, sizeof(lisp_desktop) },
     { "default-config", lisp_default_config, sizeof(lisp_default_config) },
 };
