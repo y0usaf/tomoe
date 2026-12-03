@@ -96,12 +96,45 @@ static long long norm_to_logical(long long value, long long size) {
     return (value * size + 500) / 1000;
 }
 
+static bool window_reply_size(lisp_value reply, long long window, long long *width,
+        long long *height, bool *found) {
+    *found = false;
+    if (!json_arrayp(reply)) return false;
+    lisp_value items = json_second(reply);
+    while (lisp_consp(items)) {
+        lisp_value entry = lisp_car(items);
+        items = lisp_cdr(items);
+        lisp_value id = lisp_nil();
+        if (!json_has(entry, "id", &id) || !lisp_intp(id) || lisp_get_int(id) != window)
+            continue;
+        *found = true;
+        lisp_value value = lisp_nil();
+        if (!json_has(entry, "logical_width", &value) || !lisp_intp(value) ||
+                lisp_get_int(value) <= 0) return false;
+        *width = lisp_get_int(value);
+        if (!json_has(entry, "logical_height", &value) || !lisp_intp(value) ||
+                lisp_get_int(value) <= 0) return false;
+        *height = lisp_get_int(value);
+        return true;
+    }
+    return false;
+}
+
 static int act_logical_size(const char *path, long long window, long long *width,
         long long *height, char *error, size_t error_size) {
+    lisp_value reply = lisp_nil();
+    int status = ipc_client_result(path, "windows", lisp_nil(), &reply, error, error_size);
+    if (status) return status;
+    bool found = false;
+    if (window_reply_size(reply, window, width, height, &found)) return 0;
+    if (!found) {
+        snprintf(error, error_size, "window %lld is not mapped.", window);
+        return 1;
+    }
     const char *keys[3] = { "window", "path", "max_dim" };
     lisp_value values[3] = { lisp_int(window), lisp_cstring("/dev/null"), lisp_int(1) };
-    lisp_value reply = lisp_nil();
-    int status = ipc_client_result(path, "capture",
+    reply = lisp_nil();
+    status = ipc_client_result(path, "capture",
         json_build_object(3, keys, values), &reply, error, error_size);
     if (status) return status;
     lisp_value value = lisp_nil();

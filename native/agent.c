@@ -815,12 +815,13 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
     struct window *w = find_window(s, window_id);
     struct surface *surface = w ? surface_of(w) : NULL;
     if (!w || !surface) pv_error("window %u is not mapped.", window_id);
-    int width = 0, height = 0;
-    if (!window_capture_size(s, window_id, &width, &height) || width < 1 || height < 1)
+    int full_width = 0, full_height = 0;
+    if (!window_capture_size(s, window_id, &full_width, &full_height) ||
+            full_width < 1 || full_height < 1)
         pv_error("window %u has no capturable buffer.", window_id);
     int crop_x = 0, crop_y = 0;
+    int width = full_width, height = full_height;
     if (crop) {
-        int full_width = width, full_height = height;
         int64_t x0 = ((int64_t)crop[0] * full_width + 500) / 1000;
         int64_t y0 = ((int64_t)crop[1] * full_height + 500) / 1000;
         int64_t x1 = (((int64_t)crop[0] + crop[2]) * full_width + 500) / 1000;
@@ -840,7 +841,7 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
     if (!format || !format->len)
         format = format_set_get(render_formats(s->renderer), DRM_FORMAT_XRGB8888);
     if (!format || !format->len) pv_error("no render format for capture.");
-    struct buffer *buffer = render_allocate(s->renderer, width, height, format);
+    struct buffer *buffer = render_allocate(s->renderer, full_width, full_height, format);
     if (!buffer) pv_error("failed to allocate capture buffer.");
     bool rendered = render_window_buffer(s, window_id, buffer, false, NULL);
     struct texture *texture = rendered ? texture_from_buffer(s->renderer, buffer) : NULL;
@@ -923,8 +924,8 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
         free(owned_path);
         pv_error("cannot write %s: %s", out_path, strerror(err));
     }
-    int lw = surface->current.width > 0 ? surface->current.width : width;
-    int lh = surface->current.height > 0 ? surface->current.height : height;
+    int lw = surface->current.width > 0 ? surface->current.width : full_width;
+    int lh = surface->current.height > 0 ? surface->current.height : full_height;
     pv out = pv_nil();
     out = put(out, "path", pv_cstring(out_path));
     out = put(out, "window", pv_uint(window_id));

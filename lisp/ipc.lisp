@@ -11,7 +11,9 @@
 
 (defun ipc-window-record (window context focus)
   (let* ((id (getf window :id))
-         (box (find id (getf context :window-geometry) :key (lambda (entry) (getf entry :id)))))
+         (box (find id (getf context :window-geometry) :key (lambda (entry) (getf entry :id))))
+         (client (find id (runtime-client-geometries)
+                       :key (lambda (entry) (getf entry :id)))))
     (list :id id :identifier (getf window :identifier) :box box
           :json (json-object
                  (cons "id" id) (cons "identifier" (getf window :identifier))
@@ -21,7 +23,9 @@
                  (cons "mapped" (json-boolean box))
                  (cons "focused" (json-boolean (eql id focus)))
                  (cons "fullscreen" (json-boolean (getf window :fullscreen)))
-                 (cons "maximized" (json-boolean (getf window :maximize)))))))
+                 (cons "maximized" (json-boolean (getf window :maximize)))
+                 (cons "logical_width" (if client (getf client :width 0) 0))
+                 (cons "logical_height" (if client (getf client :height 0) 0))))))
 
 (defun ipc-window-records (context)
   (let ((focus (focused-window)))
@@ -334,10 +338,26 @@ report a session command returned."
   (let ((value (json-get params key)))
     (if (numberp value) (float value 1d0) default)))
 
+(defun ipc-window-logical-size (window)
+  "The committed logical size of WINDOW, which normalized coordinates span."
+  (let ((record (find window (runtime-client-geometries)
+                      :key (lambda (entry) (getf entry :id)))))
+    (unless (and record (plusp (getf record :width)) (plusp (getf record :height)))
+      (error "window ~D has no logical size." window))
+    (values (getf record :width) (getf record :height))))
+
+(defun ipc-norm-coordinate (value size)
+  "VALUE in 0..1000 of SIZE, as a logical coordinate."
+  (unless (and (integerp value) (<= 0 value 1000))
+    (error "normalized coordinate ~S is outside 0..1000." value))
+  (round (* value size) 1000))
+
 (defun ipc-act (params)
   (unless (json-object-p params) (error "act needs an object with window and action."))
   (let* ((window (json-get params "window"))
          (action (json-get params "action"))
+         (norm (let ((value (json-get params "norm")))
+                 (and value (not (eq value +json-false+)))))
          (x (ipc-number-param params "x" 0d0))
          (y (ipc-number-param params "y" 0d0))
          (dx (ipc-number-param params "dx" 0d0))
@@ -349,6 +369,17 @@ report a session command returned."
          (agent (ipc-text-param params "agent")))
     (unless (integerp window) (error "act requires an integer window id."))
     (unless (stringp action) (error "act requires an action string."))
+    (when norm
+      (multiple-value-bind (lw lh) (ipc-window-logical-size window)
+        (cond
+          ((member action '("click" "double_click" "move" "scroll") :test #'equal)
+           (setf x (ipc-norm-coordinate (json-get params "x") lw)
+                 y (ipc-norm-coordinate (json-get params "y") lh)))
+          ((equal action "drag")
+           (setf x (ipc-norm-coordinate (json-get params "x") lw)
+                 y (ipc-norm-coordinate (json-get params "y") lh)
+                 dx (ipc-norm-coordinate (json-get params "dx") lw)
+                 dy (ipc-norm-coordinate (json-get params "dy") lh))))))
     (let ((res (%agent-act window action x y dx dy button count text key agent)))
       (json-object (cons "ok" (json-boolean (getf res :ok)))
                    (cons "window" (getf res :window 0))
