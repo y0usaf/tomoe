@@ -7,6 +7,15 @@
 #define VCLOCK_MAGIC 0x6b6c6376u
 #define VCLOCK_SLOTS 256
 #define VCLOCK_NS 1000000000LL
+#define VCLOCK_FS_EVENTS 32
+
+struct vclock_fs_event {
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t mask;
+    uint32_t pad;
+    char name[64];
+};
 
 enum { VCLOCK_SYSCALL = 1 };
 
@@ -25,7 +34,8 @@ struct vclock_slot {
     _Atomic uint32_t settle_req;
     _Atomic uint32_t settle_ack;
     _Atomic uint32_t settles;
-    uint32_t pad[13];
+    _Atomic uint32_t has_helper;
+    uint32_t pad[12];
 };
 
 struct vclock_shm {
@@ -34,10 +44,13 @@ struct vclock_shm {
     _Atomic int64_t now;
     int64_t epoch;
     _Atomic uint32_t probe;
-    uint32_t pad;
+    _Atomic uint32_t fs_seq;
     char reserved[32];
+    struct vclock_fs_event fs_events[VCLOCK_FS_EVENTS];
     struct vclock_slot slot[VCLOCK_SLOTS];
 };
 
+_Static_assert(sizeof(struct vclock_fs_event) == 88, "fs event layout is shared with the driver");
 _Static_assert(sizeof(struct vclock_slot) == 192, "slot layout is shared with the driver");
-_Static_assert(sizeof(struct vclock_shm) == 64 + 192 * VCLOCK_SLOTS, "clock layout is shared with the driver");
+_Static_assert(sizeof(struct vclock_shm) == 64 + 88 * VCLOCK_FS_EVENTS + 192 * VCLOCK_SLOTS,
+    "clock layout is shared with the driver");
