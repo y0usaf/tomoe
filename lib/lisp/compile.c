@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <setjmp.h>
+#include <sys/mman.h>
 
 #include "lisp-internal.h"
 
@@ -131,7 +132,6 @@ enum vm_op {
     OP_IGNORE_ERRORS_THUNK,
     OP_HANDLER_CASE_THUNK,
     OP_BLOCK_THUNK,
-    OP_DESTRUCTURE,
     OP_PUSHNEW_EQ,
     OP_CALL_BUILTIN,
     OP_GET_LOCAL_GETF_CONST,
@@ -142,6 +142,11 @@ enum vm_op {
     OP_NREVERSE,
     OP_REVERSE,
     OP_ACONS,
+    OP_DEFUN,
+    OP_DEFVAR,
+    OP_IN_PACKAGE,
+    OP_EVAL_FORM,
+    OP_DEFEXT,
     OP_MAX_OP
 };
 
@@ -195,6 +200,7 @@ struct lisp_code {
     uint8_t allow_other_keys;
     uint8_t box_mask_count;
     const uint8_t *box_slots;
+    uint32_t builtin_epoch;
 };
 
 struct vm_frame {
@@ -211,12 +217,43 @@ struct vm_mv_saved {
     lisp_value values[LISP_MAX_MV];
 };
 
-static lisp_value vm_stack[VM_STACK_SIZE];
-static struct vm_frame vm_frames[VM_FRAMES_SIZE];
-static struct vm_mv_saved vm_mv_saved[VM_MV_SAVE_SIZE];
+static lisp_value *vm_stack;
+static struct vm_frame *vm_frames;
+static struct vm_mv_saved *vm_mv_saved;
 static uint32_t vm_sp;
 static uint32_t vm_fp;
 static uint32_t vm_mv_sp;
+
+static void *vm_mmap(size_t bytes)
+{
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+void lisp_vm_init(void)
+{
+    if (!vm_stack) vm_stack = vm_mmap(VM_STACK_SIZE * sizeof(*vm_stack));
+    if (!vm_frames) vm_frames = vm_mmap(VM_FRAMES_SIZE * sizeof(*vm_frames));
+    if (!vm_mv_saved) vm_mv_saved = vm_mmap(VM_MV_SAVE_SIZE * sizeof(*vm_mv_saved));
+    vm_sp = vm_fp = vm_mv_sp = 0;
+}
+
+struct cc_scratch;
+static struct cc_scratch *cc_free_list;
+
+void lisp_vm_shutdown(void)
+{
+    if (vm_stack) { munmap(vm_stack, VM_STACK_SIZE * sizeof(*vm_stack)); vm_stack = NULL; }
+    if (vm_frames) { munmap(vm_frames, VM_FRAMES_SIZE * sizeof(*vm_frames)); vm_frames = NULL; }
+    if (vm_mv_saved) { munmap(vm_mv_saved, VM_MV_SAVE_SIZE * sizeof(*vm_mv_saved)); vm_mv_saved = NULL; }
+    while (cc_free_list) {
+        struct cc_scratch *next = *(struct cc_scratch **)cc_free_list;
+        free(cc_free_list);
+        cc_free_list = next;
+    }
+    vm_sp = vm_fp = vm_mv_sp = 0;
+}
 
 uint32_t lisp_vm_sp_get(void) { return vm_sp; }
 void lisp_vm_sp_set(uint32_t sp) { vm_sp = sp; }
@@ -278,8 +315,10 @@ struct cc_fn {
     lisp_value mutated[CC_MAX_MUTATED];
     uint32_t mutated_count;
     bool has_inner_closure;
+    bool has_return;
     bool failed;
 };
+
 
 static bool cc_is_mutated(struct cc_fn *cc, lisp_value sym)
 {
@@ -296,6 +335,20 @@ static void cc_mark_mutated(struct cc_fn *cc, lisp_value sym)
     if (cc->mutated_count < CC_MAX_MUTATED)
         cc->mutated[cc->mutated_count++] = sym;
 }
+static void cc_mark_place_mutated(struct cc_fn *cc, lisp_value place)
+{
+    while (consp(place) && symbolp(CAR(place)) && consp(CDR(place))) {
+        lisp_value fn = SYM(CAR(place))->function;
+        if (TYPE(fn) == LT_FUNCTION && PTR(fn, lisp_function)->kind == FN_BUILTIN &&
+                PTR(fn, lisp_function)->fn == builtin_getf) {
+            place = CAR(CDR(place));
+            continue;
+        }
+        break;
+    }
+    if (symbolp(place))
+        cc_mark_mutated(cc, place);
+}
 
 static void cc_scan_form(struct cc_fn *cc, lisp_value form, int depth)
 {
@@ -310,9 +363,20 @@ static void cc_scan_form(struct cc_fn *cc, lisp_value form, int depth)
         case SF_DECLARE:
         case SF_DECLAIM:
             return;
+        case SF_RETURN:
+        case SF_RETURN_FROM:
+            cc->has_return = true;
+            break;
+        case SF_EVAL:
+            cc->has_return = true;
+            cc->has_inner_closure = true;
+            break;
         case SF_LAMBDA:
         case SF_FLET:
         case SF_LABELS:
+        case SF_DEFUN:
+        case SF_DEFMACRO:
+        case SF_DEFINE_EXTENSION:
         case SF_BLOCK:
         case SF_UNWIND_PROTECT:
         case SF_IGNORE_ERRORS:
@@ -327,33 +391,25 @@ static void cc_scan_form(struct cc_fn *cc, lisp_value form, int depth)
         case SF_SETQ:
         case SF_SETF:
             for (lisp_value p = args; consp(p) && consp(CDR(p)); p = CDR(CDR(p))) {
-                lisp_value place = CAR(p);
-                if (symbolp(place))
-                    cc_mark_mutated(cc, place);
-                else if (consp(place) && consp(CDR(place)) && symbolp(CAR(CDR(place))))
-                    cc_mark_mutated(cc, CAR(CDR(place)));
-                cc_scan_form(cc, place, depth + 1);
+                cc_mark_place_mutated(cc, CAR(p));
+                cc_scan_form(cc, CAR(p), depth + 1);
                 cc_scan_form(cc, CAR(CDR(p)), depth + 1);
             }
             return;
         case SF_PUSH:
         case SF_PUSHNEW:
-            if (consp(args) && consp(CDR(args))) {
-                lisp_value place = CAR(CDR(args));
-                if (symbolp(place))
-                    cc_mark_mutated(cc, place);
-            }
+            if (consp(args) && consp(CDR(args)))
+                cc_mark_place_mutated(cc, CAR(CDR(args)));
             break;
         case SF_POP:
         case SF_INCF:
         case SF_DECF:
-            if (consp(args) && symbolp(CAR(args)))
-                cc_mark_mutated(cc, CAR(args));
+            if (consp(args))
+                cc_mark_place_mutated(cc, CAR(args));
             break;
         case SF_ROTATEF:
             for (lisp_value p = args; consp(p); p = CDR(p))
-                if (symbolp(CAR(p)))
-                    cc_mark_mutated(cc, CAR(p));
+                cc_mark_place_mutated(cc, CAR(p));
             break;
         case SF_MULTIPLE_VALUE_SETQ:
             if (consp(args)) {
@@ -1176,6 +1232,8 @@ static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
 static bool cc_try_inline_builtin(struct cc_fn *cc, struct lisp_symbol *sym, lisp_value args, uint32_t argc,
     bool want_mv)
 {
+    if (lisp.builtin_redefined)
+        return false;
     if (cc_find_local(cc, VAL(sym), BIND_FUNC, NULL) >= 0 ||
             cc_find_upval(cc, VAL(sym), BIND_FUNC, NULL) >= 0)
         return false;
@@ -1378,130 +1436,224 @@ static bool cc_try_inline_builtin(struct cc_fn *cc, struct lisp_symbol *sym, lis
     return false;
 }
 
+enum cc_place_kind { CCP_VAR, CCP_GETF, CCP_CDR, CCP_NTH, CCP_GETHASH, CCP_VALUE };
+
+struct cc_place {
+    int kind;
+    lisp_value sym;
+    uint16_t slot1, slot2;
+    int parent_idx;
+};
+
+struct cc_place_pool {
+    struct cc_place items[32];
+    int count;
+};
+
+static int cc_nth_builtin_index(lisp_primitive fn)
+{
+    if (fn == builtin_car || fn == builtin_first) return 0;
+    if (fn == builtin_second) return 1;
+    if (fn == builtin_third) return 2;
+    if (fn == builtin_fourth) return 3;
+    if (fn == builtin_fifth) return 4;
+    if (fn == builtin_sixth) return 5;
+    return -1;
+}
+
+static int cc_place_prep(struct cc_fn *cc, lisp_value form, struct cc_place_pool *pool, bool allow_value)
+{
+    if (pool->count >= 32)
+        return -1;
+    int idx = pool->count++;
+    struct cc_place *p = &pool->items[idx];
+    memset(p, 0, sizeof(*p));
+    p->parent_idx = -1;
+    if (symbolp(form)) {
+        p->kind = CCP_VAR;
+        p->sym = form;
+        return idx;
+    }
+    if (consp(form) && symbolp(CAR(form))) {
+        struct lisp_symbol *head = SYM(CAR(form));
+        lisp_value pargs = CDR(form);
+        if (TYPE(head->function) == LT_FUNCTION && PTR(head->function, lisp_function)->kind == FN_BUILTIN) {
+            lisp_primitive fn = PTR(head->function, lisp_function)->fn;
+            if (fn == builtin_getf && consp(pargs) && consp(CDR(pargs))) {
+                int parent = cc_place_prep(cc, CAR(pargs), pool, true);
+                if (parent < 0) return -1;
+                uint16_t ks = cc_alloc_slot(cc);
+                if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ks));
+                p = &pool->items[idx];
+                p->kind = CCP_GETF;
+                p->slot1 = ks;
+                p->parent_idx = parent;
+                return idx;
+            }
+            if ((fn == builtin_cdr || fn == builtin_rest) && consp(pargs)) {
+                uint16_t cs = cc_alloc_slot(cc);
+                if (!cc_emit_expr(cc, CAR(pargs), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, cs));
+                p->kind = CCP_CDR;
+                p->slot1 = cs;
+                return idx;
+            }
+            if (fn == builtin_nth && consp(pargs) && consp(CDR(pargs))) {
+                uint16_t is = cc_alloc_slot(cc);
+                uint16_t ls = cc_alloc_slot(cc);
+                if (!cc_emit_expr(cc, CAR(pargs), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, is));
+                if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ls));
+                p->kind = CCP_NTH;
+                p->slot1 = is;
+                p->slot2 = ls;
+                return idx;
+            }
+            int nidx = cc_nth_builtin_index(fn);
+            if (nidx >= 0 && consp(pargs)) {
+                uint16_t is = cc_alloc_slot(cc);
+                uint16_t ls = cc_alloc_slot(cc);
+                cc_emit(cc, INST(OP_CONST, 0, cc_add_const(cc, make_int(nidx))));
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, is));
+                if (!cc_emit_expr(cc, CAR(pargs), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ls));
+                p->kind = CCP_NTH;
+                p->slot1 = is;
+                p->slot2 = ls;
+                return idx;
+            }
+            if (fn == builtin_gethash && consp(pargs) && consp(CDR(pargs))) {
+                uint16_t ks = cc_alloc_slot(cc);
+                uint16_t ts = cc_alloc_slot(cc);
+                if (!cc_emit_expr(cc, CAR(pargs), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ks));
+                if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false)) return -1;
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ts));
+                p->kind = CCP_GETHASH;
+                p->slot1 = ks;
+                p->slot2 = ts;
+                return idx;
+            }
+        }
+    }
+    if (allow_value) {
+        uint16_t vs = cc_alloc_slot(cc);
+        if (!cc_emit_expr(cc, form, false, false)) return -1;
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, vs));
+        p->kind = CCP_VALUE;
+        p->slot1 = vs;
+        return idx;
+    }
+    return -1;
+}
+
+static bool cc_place_get(struct cc_fn *cc, struct cc_place_pool *pool, int idx)
+{
+    struct cc_place *p = &pool->items[idx];
+    switch (p->kind) {
+    case CCP_VAR:
+        return cc_emit_var_get(cc, p->sym, false);
+    case CCP_GETF:
+        if (!cc_place_get(cc, pool, p->parent_idx)) return false;
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GETF, 2, 0));
+        return !cc->failed;
+    case CCP_CDR:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_CDR, 0, 0));
+        return !cc->failed;
+    case CCP_NTH:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot2));
+        cc_emit(cc, INST(OP_NTH, 0, 0));
+        return !cc->failed;
+    case CCP_GETHASH:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot2));
+        cc_emit(cc, INST(OP_GETHASH, 2, 0));
+        return !cc->failed;
+    case CCP_VALUE:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        return !cc->failed;
+    }
+    return false;
+}
+
+static bool cc_place_set_slot(struct cc_fn *cc, struct cc_place_pool *pool, int idx, uint16_t val_slot)
+{
+    struct cc_place *p = &pool->items[idx];
+    switch (p->kind) {
+    case CCP_VAR:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, val_slot));
+        if (!cc_emit_var_set(cc, p->sym)) return false;
+        cc_emit(cc, INST(OP_POP, 0, 0));
+        return !cc->failed;
+    case CCP_GETF: {
+        if (!cc_place_get(cc, pool, p->parent_idx)) return false;
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, val_slot));
+        cc_emit(cc, INST(OP_SETF_GETF, 0, 0));
+        if (pool->items[p->parent_idx].kind != CCP_VALUE) {
+            uint16_t ptmp = cc_alloc_slot(cc);
+            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, ptmp));
+            if (!cc_place_set_slot(cc, pool, p->parent_idx, ptmp)) return false;
+        } else {
+            cc_emit(cc, INST(OP_POP, 0, 0));
+        }
+        return !cc->failed;
+    }
+    case CCP_CDR:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, val_slot));
+        cc_emit(cc, INST(OP_SETF_CDR, 0, 0));
+        cc_emit(cc, INST(OP_POP, 0, 0));
+        return !cc->failed;
+    case CCP_NTH:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot2));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, val_slot));
+        cc_emit(cc, INST(OP_SETF_NTH, 0, 0));
+        cc_emit(cc, INST(OP_POP, 0, 0));
+        return !cc->failed;
+    case CCP_GETHASH:
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot1));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, p->slot2));
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, val_slot));
+        cc_emit(cc, INST(OP_SETF_GETHASH, 0, 0));
+        cc_emit(cc, INST(OP_POP, 0, 0));
+        return !cc->failed;
+    case CCP_VALUE:
+        return true;
+    }
+    return false;
+}
+
 static bool cc_emit_setf_pair(struct cc_fn *cc, lisp_value place, lisp_value val_form, bool keep_mv)
 {
     if (symbolp(place)) {
         if (!cc_emit_expr(cc, val_form, keep_mv, false))
             return false;
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
+        if (keep_mv) cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
         if (!cc_emit_var_set(cc, place))
             return false;
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
+        if (keep_mv) cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
         return !cc->failed;
     }
-    if (!consp(place) || !symbolp(CAR(place)))
-        return false;
-    struct lisp_symbol *head = SYM(CAR(place));
-    lisp_value pargs = CDR(place);
-    if (TYPE(head->function) != LT_FUNCTION || PTR(head->function, lisp_function)->kind != FN_BUILTIN)
-        return false;
-    lisp_primitive fn = PTR(head->function, lisp_function)->fn;
-    if (fn == builtin_getf && consp(pargs) && consp(CDR(pargs))) {
-        lisp_value parent = CAR(pargs);
-        if (symbolp(parent)) {
-            if (!cc_emit_var_get(cc, parent, false))
-                return false;
-            if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false))
-                return false;
-            if (!cc_emit_expr(cc, val_form, keep_mv, false))
-                return false;
-            if (keep_mv)
-                cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
-            uint16_t vtmp = cc_alloc_slot(cc);
-            cc_emit(cc, INST(OP_SET_LOCAL, 0, vtmp));
-            cc_emit(cc, INST(OP_SETF_GETF, 0, 0));
-            if (!cc_emit_var_set(cc, parent))
-                return false;
-            cc_emit(cc, INST(OP_POP, 0, 0));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, vtmp));
-            if (keep_mv)
-                cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
-            return !cc->failed;
-        }
-        if (consp(parent) && symbolp(CAR(parent)) &&
-                TYPE(SYM(CAR(parent))->function) == LT_FUNCTION &&
-                PTR(SYM(CAR(parent))->function, lisp_function)->kind == FN_BUILTIN &&
-                PTR(SYM(CAR(parent))->function, lisp_function)->fn == builtin_getf &&
-                consp(CDR(parent)) && consp(CDR(CDR(parent))) && symbolp(CAR(CDR(parent)))) {
-            lisp_value root = CAR(CDR(parent));
-            uint16_t k1 = cc_alloc_slot(cc);
-            uint16_t k2 = cc_alloc_slot(cc);
-            uint16_t vtmp = cc_alloc_slot(cc);
-            if (!cc_emit_expr(cc, CAR(CDR(CDR(parent))), false, false))
-                return false;
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, k1));
-            if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false))
-                return false;
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, k2));
-            if (!cc_emit_expr(cc, val_form, keep_mv, false))
-                return false;
-            if (keep_mv)
-                cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, vtmp));
-            if (!cc_emit_var_get(cc, root, false))
-                return false;
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, k1));
-            if (!cc_emit_var_get(cc, root, false))
-                return false;
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, k1));
-            cc_emit(cc, INST(OP_GETF, 2, 0));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, k2));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, vtmp));
-            cc_emit(cc, INST(OP_SETF_GETF, 0, 0));
-            cc_emit(cc, INST(OP_SETF_GETF, 0, 0));
-            if (!cc_emit_var_set(cc, root))
-                return false;
-            cc_emit(cc, INST(OP_POP, 0, 0));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, vtmp));
-            if (keep_mv)
-                cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
-            return !cc->failed;
-        }
-        return false;
-    }
-    if (fn == builtin_gethash && consp(pargs) && consp(CDR(pargs))) {
-        if (!cc_emit_expr(cc, CAR(pargs), false, false))
-            return false;
-        if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false))
-            return false;
-        if (!cc_emit_expr(cc, val_form, keep_mv, false))
-            return false;
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
-        cc_emit(cc, INST(OP_SETF_GETHASH, 0, 0));
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
-        return !cc->failed;
-    }
-    if ((fn == builtin_cdr || fn == builtin_rest) && consp(pargs)) {
-        if (!cc_emit_expr(cc, CAR(pargs), false, false))
-            return false;
-        if (!cc_emit_expr(cc, val_form, keep_mv, false))
-            return false;
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
-        cc_emit(cc, INST(OP_SETF_CDR, 0, 0));
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
-        return !cc->failed;
-    }
-    if (fn == builtin_nth && consp(pargs) && consp(CDR(pargs))) {
-        if (!cc_emit_expr(cc, CAR(pargs), false, false))
-            return false;
-        if (!cc_emit_expr(cc, CAR(CDR(pargs)), false, false))
-            return false;
-        if (!cc_emit_expr(cc, val_form, keep_mv, false))
-            return false;
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
-        cc_emit(cc, INST(OP_SETF_NTH, 0, 0));
-        if (keep_mv)
-            cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
-        return !cc->failed;
-    }
-    return false;
+    uint16_t saved_slot = cc->next_slot;
+    struct cc_place_pool pool = { .count = 0 };
+    int pidx = cc_place_prep(cc, place, &pool, false);
+    if (pidx < 0) { cc->next_slot = saved_slot; return false; }
+    if (!cc_emit_expr(cc, val_form, keep_mv, false)) { cc->next_slot = saved_slot; return false; }
+    if (keep_mv) cc_emit(cc, INST(OP_MV_SAVE, 0, 0));
+    uint16_t vtmp = cc_alloc_slot(cc);
+    cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, vtmp));
+    bool ok = cc_place_set_slot(cc, &pool, pidx, vtmp);
+    cc_emit(cc, INST(OP_GET_LOCAL, 0, vtmp));
+    if (keep_mv) cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
+    cc->next_slot = saved_slot;
+    return ok && !cc->failed;
 }
 
 static bool cc_emit_quasiquote(struct cc_fn *cc, lisp_value form, int depth)
@@ -1895,143 +2047,132 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
         return !cc->failed;
     }
     case SF_PUSH: {
-        if (!consp(args) || !consp(CDR(args)))
-            return false;
+        if (!consp(args) || !consp(CDR(args))) return false;
         lisp_value place = CAR(CDR(args));
         if (symbolp(place)) {
-            if (!cc_emit_expr(cc, CAR(args), false, false))
-                return false;
-            if (!cc_emit_var_get(cc, place, false))
-                return false;
+            if (!cc_emit_expr(cc, CAR(args), false, false)) return false;
+            if (!cc_emit_var_get(cc, place, false)) return false;
             cc_emit(cc, INST(OP_CONS, 0, 0));
-            if (!cc_emit_var_set(cc, place))
-                return false;
-            if (want_mv)
-                cc_emit(cc, INST(OP_MV1, 0, 0));
+            if (!cc_emit_var_set(cc, place)) return false;
+            if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
             return !cc->failed;
         }
-        if (consp(place) && symbolp(CAR(place)) &&
-                TYPE(SYM(CAR(place))->function) == LT_FUNCTION &&
-                PTR(SYM(CAR(place))->function, lisp_function)->kind == FN_BUILTIN &&
-                PTR(SYM(CAR(place))->function, lisp_function)->fn == builtin_getf &&
-                consp(CDR(place)) && consp(CDR(CDR(place))) && symbolp(CAR(CDR(place)))) {
-            lisp_value var = CAR(CDR(place));
-            uint16_t item_s = cc_alloc_slot(cc);
-            uint16_t key_s = cc_alloc_slot(cc);
-            uint16_t res_s = cc_alloc_slot(cc);
-            if (!cc_emit_expr(cc, CAR(args), false, false))
-                return false;
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, item_s));
-            if (!cc_emit_expr(cc, CAR(CDR(CDR(place))), false, false))
-                return false;
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, key_s));
-            if (!cc_emit_var_get(cc, var, false))
-                return false;
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, key_s));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, item_s));
-            if (!cc_emit_var_get(cc, var, false))
-                return false;
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, key_s));
-            cc_emit(cc, INST(OP_GETF, 2, 0));
-            cc_emit(cc, INST(OP_CONS, 0, 0));
-            cc_emit(cc, INST(OP_SET_LOCAL, 0, res_s));
-            cc_emit(cc, INST(OP_SETF_GETF, 0, 0));
-            if (!cc_emit_var_set(cc, var))
-                return false;
-            cc_emit(cc, INST(OP_POP, 0, 0));
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, res_s));
-            if (want_mv)
-                cc_emit(cc, INST(OP_MV1, 0, 0));
-            return !cc->failed;
-        }
-        return false;
+        uint16_t saved_slot = cc->next_slot;
+        uint16_t item_s = cc_alloc_slot(cc);
+        if (!cc_emit_expr(cc, CAR(args), false, false)) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, item_s));
+        struct cc_place_pool pool = { .count = 0 };
+        int pidx = cc_place_prep(cc, place, &pool, false);
+        if (pidx < 0) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, item_s));
+        if (!cc_place_get(cc, &pool, pidx)) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_CONS, 0, 0));
+        uint16_t res_s = cc_alloc_slot(cc);
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, res_s));
+        bool ok = cc_place_set_slot(cc, &pool, pidx, res_s);
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, res_s));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        cc->next_slot = saved_slot;
+        return ok && !cc->failed;
     }
     case SF_PUSHNEW: {
-        if (!consp(args) || !consp(CDR(args)) || !symbolp(CAR(CDR(args))))
-            return false;
-        if (consp(CDR(CDR(args))))
-            return false;
+        if (!consp(args) || !consp(CDR(args))) return false;
         lisp_value place = CAR(CDR(args));
-        if (!cc_emit_expr(cc, CAR(args), false, false))
-            return false;
-        if (!cc_emit_var_get(cc, place, false))
-            return false;
-        cc_emit(cc, INST(OP_PUSHNEW_EQ, 0, 0));
-        if (!cc_emit_var_set(cc, place))
-            return false;
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
-        return !cc->failed;
+        lisp_value kw = CDR(CDR(args));
+        uint16_t saved_slot = cc->next_slot;
+        uint16_t item_s = cc_alloc_slot(cc);
+        if (!cc_emit_expr(cc, CAR(args), false, false)) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, item_s));
+        struct cc_place_pool pool = { .count = 0 };
+        int pidx = cc_place_prep(cc, place, &pool, false);
+        if (pidx < 0) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, item_s));
+        if (!cc_place_get(cc, &pool, pidx)) { cc->next_slot = saved_slot; return false; }
+        if (nilp(kw)) {
+            cc_emit(cc, INST(OP_PUSHNEW_EQ, 0, 0));
+        } else {
+            uint32_t kcnt = 0;
+            for (lisp_value p = kw; consp(p); p = CDR(p), kcnt++)
+                if (!cc_emit_expr(cc, CAR(p), false, false)) { cc->next_slot = saved_slot; return false; }
+            cc_emit(cc, INST(OP_CALL_SYM, (uint8_t)(2 + kcnt), cc_add_const(cc, VAL(symbol_intern_c(PKG_TOMOE, "ADJOIN")))));
+        }
+        uint16_t res_s = cc_alloc_slot(cc);
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, res_s));
+        bool ok = cc_place_set_slot(cc, &pool, pidx, res_s);
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, res_s));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        cc->next_slot = saved_slot;
+        return ok && !cc->failed;
     }
     case SF_POP: {
-        if (!consp(args) || !symbolp(CAR(args)))
-            return false;
-        lisp_value place = CAR(args);
-        uint16_t tmp = cc_alloc_slot(cc);
-        if (!cc_emit_var_get(cc, place, false))
-            return false;
-        cc_emit(cc, INST(OP_SET_LOCAL, 0, tmp));
+        if (!consp(args)) return false;
+        uint16_t saved_slot = cc->next_slot;
+        struct cc_place_pool pool = { .count = 0 };
+        int pidx = cc_place_prep(cc, CAR(args), &pool, false);
+        if (pidx < 0) { cc->next_slot = saved_slot; return false; }
+        uint16_t lst_s = cc_alloc_slot(cc);
+        uint16_t cdr_s = cc_alloc_slot(cc);
+        if (!cc_place_get(cc, &pool, pidx)) { cc->next_slot = saved_slot; return false; }
+        cc_emit(cc, INST(OP_SET_LOCAL, 0, lst_s));
         cc_emit(cc, INST(OP_CDR, 0, 0));
-        if (!cc_emit_var_set(cc, place))
-            return false;
-        cc_emit(cc, INST(OP_POP, 0, 0));
-        cc_emit(cc, INST(OP_GET_LOCAL, 0, tmp));
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, cdr_s));
+        bool ok = cc_place_set_slot(cc, &pool, pidx, cdr_s);
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, lst_s));
         cc_emit(cc, INST(OP_CAR, 0, 0));
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
-        return !cc->failed;
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        cc->next_slot = saved_slot;
+        return ok && !cc->failed;
     }
     case SF_INCF:
     case SF_DECF: {
-        if (!consp(args) || !symbolp(CAR(args)))
-            return false;
-        lisp_value place = CAR(args);
-        if (!cc_emit_var_get(cc, place, false))
-            return false;
+        if (!consp(args)) return false;
+        uint16_t saved_slot = cc->next_slot;
+        struct cc_place_pool pool = { .count = 0 };
+        int pidx = cc_place_prep(cc, CAR(args), &pool, false);
+        if (pidx < 0) { cc->next_slot = saved_slot; return false; }
+        if (!cc_place_get(cc, &pool, pidx)) { cc->next_slot = saved_slot; return false; }
         if (consp(CDR(args))) {
-            if (!cc_emit_expr(cc, CAR(CDR(args)), false, false))
-                return false;
+            if (!cc_emit_expr(cc, CAR(CDR(args)), false, false)) { cc->next_slot = saved_slot; return false; }
             cc_emit(cc, INST(id == SF_DECF ? OP_SUB2 : OP_ADD2, 0, 0));
         } else {
             cc_emit(cc, INST(id == SF_DECF ? OP_SUB1 : OP_ADD1, 0, 0));
         }
-        if (!cc_emit_var_set(cc, place))
-            return false;
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
-        return !cc->failed;
+        uint16_t res_s = cc_alloc_slot(cc);
+        cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, res_s));
+        bool ok = cc_place_set_slot(cc, &pool, pidx, res_s);
+        cc_emit(cc, INST(OP_GET_LOCAL, 0, res_s));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        cc->next_slot = saved_slot;
+        return ok && !cc->failed;
     }
     case SF_ROTATEF: {
         uint32_t count = 0;
-        if (!proper_list_len(args, &count) || count > 16)
-            return false;
+        if (!proper_list_len(args, &count) || count > 16) return false;
         if (count >= 2) {
-            lisp_value syms[16];
+            uint16_t saved_slot = cc->next_slot;
+            struct cc_place_pool pool = { .count = 0 };
+            int pidxs[16];
+            uint16_t vals[16];
             uint32_t i = 0;
             for (lisp_value p = args; consp(p); p = CDR(p), i++) {
-                if (!symbolp(CAR(p)))
-                    return false;
-                syms[i] = CAR(p);
+                pidxs[i] = cc_place_prep(cc, CAR(p), &pool, false);
+                if (pidxs[i] < 0) { cc->next_slot = saved_slot; return false; }
             }
-            uint16_t first_tmp = cc_alloc_slot(cc);
-            if (!cc_emit_var_get(cc, syms[0], false))
-                return false;
-            cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, first_tmp));
-            for (uint32_t k = 0; k + 1 < count; k++) {
-                if (!cc_emit_var_get(cc, syms[k + 1], false))
-                    return false;
-                if (!cc_emit_var_set(cc, syms[k]))
-                    return false;
-                cc_emit(cc, INST(OP_POP, 0, 0));
+            for (uint32_t k = 0; k < count; k++) {
+                vals[k] = cc_alloc_slot(cc);
+                if (!cc_place_get(cc, &pool, pidxs[k])) { cc->next_slot = saved_slot; return false; }
+                cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, vals[k]));
             }
-            cc_emit(cc, INST(OP_GET_LOCAL, 0, first_tmp));
-            if (!cc_emit_var_set(cc, syms[count - 1]))
-                return false;
-            cc_emit(cc, INST(OP_POP, 0, 0));
+            for (uint32_t k = 0; k < count; k++) {
+                if (!cc_place_set_slot(cc, &pool, pidxs[k], vals[(k + 1) % count])) {
+                    cc->next_slot = saved_slot;
+                    return false;
+                }
+            }
+            cc->next_slot = saved_slot;
         }
         cc_emit(cc, INST(OP_NIL, 0, 0));
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
         return !cc->failed;
     }
     case SF_DOLIST: {
@@ -2566,6 +2707,65 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
         if (want_mv)
             cc_emit(cc, INST(OP_MV1, 0, 0));
         return !cc->failed;
+    case SF_DEFUN:
+    case SF_DEFMACRO: {
+        if (!consp(args) || !consp(CDR(args)) || !symbolp(CAR(args)))
+            return false;
+        lisp_value name = CAR(args);
+        const struct lisp_code *proto = cc_compile_fn(cc, cc->region, name, CAR(CDR(args)), CDR(CDR(args)), 0);
+        if (!proto) return false;
+        cc_emit(cc, INST(OP_MAKE_CLOSURE, 0, cc_add_proto(cc, proto)));
+        cc_emit(cc, INST(OP_DEFUN, id == SF_DEFMACRO ? 1 : 0, cc_add_const(cc, name)));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        return !cc->failed;
+    }
+    case SF_DEFPARAMETER:
+    case SF_DEFVAR: {
+        if (!consp(args) || !symbolp(CAR(args)))
+            return false;
+        lisp_value name = CAR(args);
+        if (id == SF_DEFVAR && !consp(CDR(args))) {
+            cc_emit(cc, INST(OP_CONST, 0, cc_add_const(cc, VAL(lisp.sym_unbound))));
+            cc_emit(cc, INST(OP_DEFVAR, 0, cc_add_const(cc, name)));
+        } else if (id == SF_DEFVAR) {
+            if (!cc_emit_thunk(cc, NIL_VAL, LIST1(CAR(CDR(args))))) return false;
+            cc_emit(cc, INST(OP_DEFVAR, 2, cc_add_const(cc, name)));
+        } else {
+            if (!consp(CDR(args)) || !cc_emit_expr(cc, CAR(CDR(args)), false, false)) return false;
+            cc_emit(cc, INST(OP_DEFVAR, 1, cc_add_const(cc, name)));
+        }
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        return !cc->failed;
+    }
+    case SF_IN_PACKAGE:
+        if (!consp(args)) return false;
+        cc_emit(cc, INST(OP_IN_PACKAGE, 0, cc_add_const(cc, CAR(args))));
+        if (want_mv) cc_emit(cc, INST(OP_MV1, 0, 0));
+        return !cc->failed;
+    case SF_EVAL:
+        if (!consp(args) || !cc_emit_expr(cc, CAR(args), false, false)) return false;
+        cc_emit(cc, INST(OP_EVAL_FORM, 0, 0));
+        return !cc->failed;
+    case SF_DEFINE_EXTENSION: {
+        if (!consp(args) || !consp(CDR(args)) || !consp(CDR(CDR(args)))) return false;
+        lisp_value options = CAR(CDR(args));
+        lisp_value ll = CAR(CDR(CDR(args)));
+        lisp_value body = CDR(CDR(CDR(args)));
+        lisp_value reads = NIL_VAL, state_expr = NIL_VAL, adm_expr = NIL_VAL;
+        for (lisp_value opt = options; consp(opt) && consp(CDR(opt)); opt = CDR(CDR(opt))) {
+            lisp_value key = CAR(opt), val = CAR(CDR(opt));
+            if (lisp_eq_keyword(key, "READS")) reads = val;
+            else if (lisp_eq_keyword(key, "STATE")) state_expr = val;
+            else if (lisp_eq_keyword(key, "ADMISSION")) adm_expr = val;
+        }
+        if (!cc_emit_expr(cc, CAR(args), false, false)) return false;
+        cc_emit(cc, INST(OP_CONST, 0, cc_add_const(cc, reads)));
+        if (!cc_emit_expr(cc, state_expr, false, false)) return false;
+        if (!cc_emit_thunk(cc, ll, body)) return false;
+        if (!cc_emit_expr(cc, adm_expr, false, false)) return false;
+        cc_emit(cc, INST(OP_DEFEXT, 0, 0));
+        return !cc->failed;
+    }
     default:
         return false;
     }
@@ -2626,8 +2826,14 @@ static bool cc_emit_expr(struct cc_fn *cc, lisp_value form, bool want_mv, bool t
     struct lisp_symbol *sym = SYM(head);
     if (sym->special_id != SF_NONE)
         return cc_emit_special(cc, form, sym->special_id, want_mv, tail);
-    if (sym->h.flags & SYM_MACRO)
-        return false;
+    if (sym->h.flags & SYM_MACRO) {
+        lisp_value margs[64];
+        int margc = 0;
+        for (lisp_value p = CDR(form); consp(p) && margc < 64; p = CDR(p))
+            margs[margc++] = CAR(p);
+        lisp_value expanded = apply_function(sym->function, margc, margs);
+        return cc_emit_expr(cc, expanded, want_mv, tail);
+    }
     uint32_t argc = 0;
     if (!proper_list_len(CDR(form), &argc) || argc > 255)
         return false;
@@ -2757,19 +2963,35 @@ struct cc_scratch {
 
 static struct cc_scratch *cc_active;
 
+static struct cc_scratch *cc_scratch_take(void)
+{
+    if (cc_free_list) {
+        struct cc_scratch *sc = cc_free_list;
+        cc_free_list = sc->prev;
+        return sc;
+    }
+    return malloc(sizeof(struct cc_scratch));
+}
+
+static void cc_scratch_give(struct cc_scratch *sc)
+{
+    sc->prev = cc_free_list;
+    cc_free_list = sc;
+}
+
 void lisp_compile_cleanup(int target_ctl)
 {
     while (cc_active && cc_active->ctl_top > target_ctl) {
         struct cc_scratch *sc = cc_active;
         cc_active = sc->prev;
-        free(sc);
+        cc_scratch_give(sc);
     }
 }
 
 static const struct lisp_code *cc_compile_fn(struct cc_fn *parent, struct lisp_region *region,
     lisp_value name, lisp_value params, lisp_value body, uint8_t info)
 {
-    struct cc_scratch *sc = calloc(1, sizeof(*sc));
+    struct cc_scratch *sc = cc_scratch_take();
     if (!sc)
         return NULL;
     sc->prev = cc_active;
@@ -2780,19 +3002,34 @@ static const struct lisp_code *cc_compile_fn(struct cc_fn *parent, struct lisp_r
     cc->region = region;
     cc->name = name;
     cc->ins = sc->ins_buf;
+    cc->ins_count = 0;
     cc->consts = sc->const_buf;
+    cc->const_count = 0;
     cc->protos = sc->proto_buf;
+    cc->proto_count = 0;
+    cc->upval_count = 0;
+    cc->var_count = 0;
+    cc->next_slot = 0;
+    cc->max_slot = 0;
+    cc->dyn_depth = 0;
+    cc->stack_depth = 0;
+    cc->loop_depth = 0;
+    cc->mutated_count = 0;
+    cc->has_inner_closure = false;
+    cc->has_return = (info & FNI_ARMED) != 0;
+    cc->failed = false;
 
     cc_scan_form(cc, params, 0);
     cc_scan_form(cc, body, 0);
-
+    if (cc->has_return)
+        info |= FNI_ARMED;
     uint32_t spec_count = 0;
     uint16_t min_args = 0;
     bool simple = true;
     bool allow_other = false;
     if (!cc_parse_params(cc, params, sc->specs, &spec_count, &min_args, &simple, &allow_other)) {
         cc_active = sc->prev;
-        free(sc);
+        cc_scratch_give(sc);
         return NULL;
     }
 
@@ -2814,13 +3051,13 @@ static const struct lisp_code *cc_compile_fn(struct cc_fn *parent, struct lisp_r
     bool tail_ok = !(info & FNI_ARMED);
     if (!cc_emit_body(cc, b, want_mv, tail_ok) || cc->failed) {
         cc_active = sc->prev;
-        free(sc);
+        cc_scratch_give(sc);
         return NULL;
     }
     cc_emit(cc, INST(OP_RET, 0, 0));
     if (cc->failed) {
         cc_active = sc->prev;
-        free(sc);
+        cc_scratch_give(sc);
         return NULL;
     }
 
@@ -2858,27 +3095,30 @@ static const struct lisp_code *cc_compile_fn(struct cc_fn *parent, struct lisp_r
     out->simple = (uint8_t)simple;
     out->allow_other_keys = (uint8_t)allow_other;
     out->box_mask_count = box_count;
+    out->builtin_epoch = lisp.builtin_redefined;
     if (box_count) {
         out->box_slots = heap_alloc_in(region, box_count);
         memcpy((void *)out->box_slots, box_slots, box_count);
     }
     cc_active = sc->prev;
-    free(sc);
+    cc_scratch_give(sc);
     return out;
 }
 
 void lisp_compile_closure(struct lisp_function *fn)
 {
-    if (fn->env != NULL) {
-        fn->info |= FNI_COMPILED;
-        return;
-    }
-    struct lisp_region *region = fn->gen;
-    if (!region || region->kind != REG_GENERATION || !region->in_use)
-        return;
+    struct lisp_region *region;
+    if (fn->gen && fn->gen->in_use)
+        region = fn->gen;
+    else if (heap_region_of(fn) == &lisp.arena)
+        region = &lisp.arena;
+    else
+        region = &lisp.system;
     const struct lisp_code *code = cc_compile_fn(NULL, region, fn->self_name, fn->params, fn->body, fn->info);
+    if (!code)
+        lisp_error("cannot compile function %s", symbolp(fn->self_name) ? SYM(fn->self_name)->name : "lambda");
     fn->code = code;
-    fn->info |= FNI_COMPILED;
+    fn->info = code->info | FNI_COMPILED | FNI_KNOWN;
 }
 
 static lisp_value vm_run(uint32_t stop_fp);
@@ -2969,6 +3209,8 @@ static void vm_bind_complex(const struct lisp_code *code, struct lisp_function *
 
 lisp_value lisp_vm_apply(struct lisp_function *fn, int argc, lisp_value *argv)
 {
+    if (!fn->code || (fn->upval_count == 0 && fn->code->builtin_epoch != lisp.builtin_redefined))
+        lisp_compile_closure(fn);
     const struct lisp_code *code = fn->code;
     if (vm_fp >= VM_FRAMES_SIZE - 1 || vm_sp + code->nlocals + 64 >= VM_STACK_SIZE)
         lisp_error("call depth exceeded");
@@ -3083,25 +3325,26 @@ bool lisp_code_fast_apply1(const struct lisp_code *code, lisp_value arg, lisp_va
     return false;
 }
 
+static inline const struct lisp_code *vm_ensure_code(struct lisp_function *f)
+{
+    if (!f->code || (f->upval_count == 0 && f->code->builtin_epoch != lisp.builtin_redefined))
+        lisp_compile_closure(f);
+    return f->code;
+}
+
 lisp_value lisp_vm_call1(lisp_value fn, lisp_value arg)
 {
     if (TYPE(fn) == LT_FUNCTION) {
         struct lisp_function *f = PTR(fn, lisp_function);
         if (f->kind == FN_CLOSURE) {
             check_steps();
-            if (!(f->info & FNI_KNOWN))
-                lisp_closure_info(f);
-            if (!(f->info & FNI_COMPILED) && f->gen && ++f->calls >= 2)
-                lisp_compile_closure(f);
-            if (f->code && (!lisp.builtin_redefined || f->upval_count > 0)) {
-                lisp_value fast;
-                if (lisp_code_fast_apply1(f->code, arg, &fast)) {
-                    mv_return1(fast);
-                    return fast;
-                }
-                return lisp_vm_apply(f, 1, &arg);
+            const struct lisp_code *code = vm_ensure_code(f);
+            lisp_value fast;
+            if (lisp_code_fast_apply1(code, arg, &fast)) {
+                mv_return1(fast);
+                return fast;
             }
-            return apply_closure(f, 1, &arg);
+            return lisp_vm_apply(f, 1, &arg);
         }
         if (1 >= f->min_args && (f->max_args < 0 || 1 <= f->max_args)) {
             check_steps();
@@ -3122,13 +3365,8 @@ lisp_value lisp_vm_call2(lisp_value fn, lisp_value a, lisp_value b)
         struct lisp_function *f = PTR(fn, lisp_function);
         if (f->kind == FN_CLOSURE) {
             check_steps();
-            if (!(f->info & FNI_KNOWN))
-                lisp_closure_info(f);
-            if (!(f->info & FNI_COMPILED) && f->gen && ++f->calls >= 2)
-                lisp_compile_closure(f);
-            if (f->code && (!lisp.builtin_redefined || f->upval_count > 0))
-                return lisp_vm_apply(f, 2, args);
-            return apply_closure(f, 2, args);
+            vm_ensure_code(f);
+            return lisp_vm_apply(f, 2, args);
         }
         if (2 >= f->min_args && (f->max_args < 0 || 2 <= f->max_args)) {
             check_steps();
@@ -3279,7 +3517,6 @@ static lisp_value vm_run(uint32_t stop_fp)
         [OP_IGNORE_ERRORS_THUNK] = &&L_OP_IGNORE_ERRORS_THUNK,
         [OP_HANDLER_CASE_THUNK] = &&L_OP_HANDLER_CASE_THUNK,
         [OP_BLOCK_THUNK] = &&L_OP_BLOCK_THUNK,
-        [OP_DESTRUCTURE] = &&L_OP_DESTRUCTURE,
         [OP_PUSHNEW_EQ] = &&L_OP_PUSHNEW_EQ,
         [OP_CALL_BUILTIN] = &&L_OP_CALL_BUILTIN,
         [OP_GET_LOCAL_GETF_CONST] = &&L_OP_GET_LOCAL_GETF_CONST,
@@ -3289,7 +3526,12 @@ static lisp_value vm_run(uint32_t stop_fp)
         [OP_COPY_LIST] = &&L_OP_COPY_LIST,
         [OP_NREVERSE] = &&L_OP_NREVERSE,
         [OP_REVERSE] = &&L_OP_REVERSE,
-        [OP_ACONS] = &&L_OP_ACONS
+        [OP_ACONS] = &&L_OP_ACONS,
+        [OP_DEFUN] = &&L_OP_DEFUN,
+        [OP_DEFVAR] = &&L_OP_DEFVAR,
+        [OP_IN_PACKAGE] = &&L_OP_IN_PACKAGE,
+        [OP_EVAL_FORM] = &&L_OP_EVAL_FORM,
+        [OP_DEFEXT] = &&L_OP_DEFEXT
     };
 
     struct vm_frame *fr = &vm_frames[vm_fp - 1];
@@ -3385,7 +3627,7 @@ L_OP_GET_SPECIAL: {
 
 L_OP_SET_SPECIAL:
     SYNC();
-    set_variable(consts[B_OF(inst)], sp[-1], NULL);
+    set_variable(consts[B_OF(inst)], sp[-1]);
     NEXT();
 
 L_OP_GET_FUNC: {
@@ -3527,11 +3769,10 @@ L_OP_TAIL_CALL_SYM: {
         struct lisp_function *cf = PTR(callee, lisp_function);
         if (cf->kind == FN_CLOSURE) {
             check_steps();
-            if (!(cf->info & FNI_KNOWN)) { SYNC(); lisp_closure_info(cf); }
-            if (!(cf->info & FNI_COMPILED) && cf->gen && ++cf->calls >= 2) { SYNC(); lisp_compile_closure(cf); }
-            if (cf->code && cf->code->simple && !(cf->info & FNI_ARMED) &&
-                    (!lisp.builtin_redefined || cf->upval_count > 0) &&
-                    lisp.ctl_top == fr->ctl_mark) {
+            if (!cf->code || (cf->upval_count == 0 && cf->code->builtin_epoch != lisp.builtin_redefined)) {
+                SYNC(); lisp_compile_closure(cf);
+            }
+            if (cf->code->simple && !(cf->info & FNI_ARMED) && lisp.ctl_top == fr->ctl_mark) {
                 const struct lisp_code *ccode = cf->code;
                 if (argc < ccode->min_args) {
                     SYNC();
@@ -3567,10 +3808,10 @@ do_call_sym: {
         struct lisp_function *cf = PTR(callee, lisp_function);
         if (cf->kind == FN_CLOSURE) {
             check_steps();
-            if (!(cf->info & FNI_KNOWN)) { SYNC(); lisp_closure_info(cf); }
-            if (!(cf->info & FNI_COMPILED) && cf->gen && ++cf->calls >= 2) { SYNC(); lisp_compile_closure(cf); }
-            if (cf->code && cf->code->simple && !(cf->info & FNI_ARMED) &&
-                    (!lisp.builtin_redefined || cf->upval_count > 0)) {
+            if (!cf->code || (cf->upval_count == 0 && cf->code->builtin_epoch != lisp.builtin_redefined)) {
+                SYNC(); lisp_compile_closure(cf);
+            }
+            if (cf->code->simple && !(cf->info & FNI_ARMED)) {
                 const struct lisp_code *ccode = cf->code;
                 if (argc < ccode->min_args) {
                     SYNC();
@@ -3594,9 +3835,7 @@ do_call_sym: {
             }
             lisp_value *argp = sp - argc;
             SYNC();
-            lisp_value res = cf->code && (!lisp.builtin_redefined || cf->upval_count > 0)
-                ? lisp_vm_apply(cf, (int)argc, argp)
-                : apply_closure(cf, (int)argc, argp);
+            lisp_value res = lisp_vm_apply(cf, (int)argc, argp);
             sp = argp;
             *sp++ = res;
             NEXT();
@@ -3630,10 +3869,10 @@ L_OP_FUNCALL: {
         struct lisp_function *cf = PTR(callee, lisp_function);
         if (cf->kind == FN_CLOSURE) {
             check_steps();
-            if (!(cf->info & FNI_KNOWN)) { SYNC(); lisp_closure_info(cf); }
-            if (!(cf->info & FNI_COMPILED) && cf->gen && ++cf->calls >= 2) { SYNC(); lisp_compile_closure(cf); }
-            if (cf->code && cf->code->simple && !(cf->info & FNI_ARMED) &&
-                    (!lisp.builtin_redefined || cf->upval_count > 0)) {
+            if (!cf->code || (cf->upval_count == 0 && cf->code->builtin_epoch != lisp.builtin_redefined)) {
+                SYNC(); lisp_compile_closure(cf);
+            }
+            if (cf->code->simple && !(cf->info & FNI_ARMED)) {
                 const struct lisp_code *ccode = cf->code;
                 if (argc < ccode->min_args) {
                     SYNC();
@@ -3657,9 +3896,7 @@ L_OP_FUNCALL: {
                 NEXT();
             }
             SYNC();
-            lisp_value res = cf->code && (!lisp.builtin_redefined || cf->upval_count > 0)
-                ? lisp_vm_apply(cf, (int)argc, argp)
-                : apply_closure(cf, (int)argc, argp);
+            lisp_value res = lisp_vm_apply(cf, (int)argc, argp);
             sp = argp - 1;
             *sp++ = res;
             NEXT();
@@ -3705,7 +3942,6 @@ L_OP_MAKE_CLOSURE: {
     cl->self_name = proto->name;
     cl->params = NIL_VAL;
     cl->body = NIL_VAL;
-    cl->env = NULL;
     cl->gen = proto->gen;
     cl->code = proto;
     if (proto->upval_count) {
@@ -3966,209 +4202,81 @@ L_OP_EQUAL: {
 }
 
 L_OP_ADD2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a) && intp(b))
-        sp[-1] = make_int(INTVAL(a) + INTVAL(b));
-    else
-        sp[-1] = number_add(a, b);
-    NEXT();
+    lisp_value b = *--sp, a = sp[-1];
+    if ((a & b) & 1u) {
+        int64_t r = FIXVAL(a) + FIXVAL(b);
+        if (r >= LISP_FIXNUM_MIN && r <= LISP_FIXNUM_MAX) { sp[-1] = MAKE_FIXNUM(r); NEXT(); }
+    }
+    SYNC(); sp[-1] = number_add(a, b); NEXT();
 }
-
 L_OP_SUB2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a) && intp(b))
-        sp[-1] = make_int(INTVAL(a) - INTVAL(b));
-    else
-        sp[-1] = number_sub(a, b);
-    NEXT();
+    lisp_value b = *--sp, a = sp[-1];
+    if ((a & b) & 1u) {
+        int64_t r = FIXVAL(a) - FIXVAL(b);
+        if (r >= LISP_FIXNUM_MIN && r <= LISP_FIXNUM_MAX) { sp[-1] = MAKE_FIXNUM(r); NEXT(); }
+    }
+    SYNC(); sp[-1] = number_sub(a, b); NEXT();
 }
-
 L_OP_MUL2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a) && intp(b))
-        sp[-1] = make_int(INTVAL(a) * INTVAL(b));
-    else
-        sp[-1] = number_mul(a, b);
-    NEXT();
+    lisp_value b = *--sp, a = sp[-1];
+    int64_t r;
+    if (((a & b) & 1u) && !__builtin_mul_overflow(FIXVAL(a), FIXVAL(b), &r) &&
+        r >= LISP_FIXNUM_MIN && r <= LISP_FIXNUM_MAX) {
+        sp[-1] = MAKE_FIXNUM(r); NEXT();
+    }
+    SYNC(); sp[-1] = number_mul(a, b); NEXT();
 }
-
 L_OP_ADD1: {
     lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a))
-        sp[-1] = make_int(INTVAL(a) + 1);
-    else
-        sp[-1] = number_add(a, make_int(1));
-    NEXT();
+    if (is_fixnum(a) && (int64_t)a < INT64_MAX - 1) { sp[-1] = a + 2; NEXT(); }
+    SYNC(); sp[-1] = number_add(a, MAKE_FIXNUM(1)); NEXT();
 }
-
 L_OP_SUB1: {
     lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a))
-        sp[-1] = make_int(INTVAL(a) - 1);
-    else
-        sp[-1] = number_sub(a, make_int(1));
-    NEXT();
+    if (is_fixnum(a) && (int64_t)a > INT64_MIN + 2) { sp[-1] = a - 2; NEXT(); }
+    SYNC(); sp[-1] = number_sub(a, MAKE_FIXNUM(1)); NEXT();
 }
-
 L_OP_NEG: {
     lisp_value a = sp[-1];
-    SYNC();
-    if (intp(a))
-        sp[-1] = make_int(-INTVAL(a));
-    else
-        sp[-1] = number_sub(make_int(0), a);
-    NEXT();
-}
-
-L_OP_LT2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) < INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
+    if (is_fixnum(a)) {
+        int64_t r = -FIXVAL(a);
+        if (r <= LISP_FIXNUM_MAX) { sp[-1] = MAKE_FIXNUM(r); NEXT(); }
     }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (ok && cmp < 0) ? T_VAL : NIL_VAL;
-    NEXT();
+    SYNC(); sp[-1] = number_sub(MAKE_FIXNUM(0), a); NEXT();
 }
-
-L_OP_LE2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) <= INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (ok && cmp <= 0) ? T_VAL : NIL_VAL;
-    NEXT();
+#define VM_CMP(lbl, op, expr) \
+lbl: { \
+    lisp_value b = *--sp, a = sp[-1]; \
+    if ((a & b) & 1u) { sp[-1] = ((int64_t)a op (int64_t)b) ? T_VAL : NIL_VAL; NEXT(); } \
+    SYNC(); bool ok = true; int cmp = number_compare(a, b, &ok); \
+    sp[-1] = (expr) ? T_VAL : NIL_VAL; NEXT(); \
 }
-
-L_OP_GT2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) > INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (ok && cmp > 0) ? T_VAL : NIL_VAL;
-    NEXT();
+VM_CMP(L_OP_LT2, <, ok && cmp < 0)
+VM_CMP(L_OP_LE2, <=, ok && cmp <= 0)
+VM_CMP(L_OP_GT2, >, ok && cmp > 0)
+VM_CMP(L_OP_GE2, >=, ok && cmp >= 0)
+VM_CMP(L_OP_NUMEQ2, ==, ok && cmp == 0)
+VM_CMP(L_OP_NUMNE2, !=, !ok || cmp != 0)
+#undef VM_CMP
+#define VM_SIGN(lbl, fexpr, dexpr) \
+lbl: { \
+    lisp_value a = sp[-1]; \
+    if (is_fixnum(a)) { sp[-1] = (fexpr) ? T_VAL : NIL_VAL; NEXT(); } \
+    SYNC(); sp[-1] = (dexpr) ? T_VAL : NIL_VAL; NEXT(); \
 }
-
-L_OP_GE2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) >= INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (ok && cmp >= 0) ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
-L_OP_NUMEQ2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) == INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (ok && cmp == 0) ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
-L_OP_NUMNE2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) != INTVAL(b) ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    int cmp = number_compare(a, b, &ok);
-    sp[-1] = (!ok || cmp != 0) ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
-L_OP_ZEROP: {
-    lisp_value a = sp[-1];
-    if (intp(a)) {
-        sp[-1] = INTVAL(a) == 0 ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    sp[-1] = number_to_double(a) == 0.0 ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
-L_OP_PLUSP: {
-    lisp_value a = sp[-1];
-    if (intp(a)) {
-        sp[-1] = INTVAL(a) > 0 ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    sp[-1] = number_to_double(a) > 0.0 ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
-L_OP_MINUSP: {
-    lisp_value a = sp[-1];
-    if (intp(a)) {
-        sp[-1] = INTVAL(a) < 0 ? T_VAL : NIL_VAL;
-        NEXT();
-    }
-    SYNC();
-    sp[-1] = number_to_double(a) < 0.0 ? T_VAL : NIL_VAL;
-    NEXT();
-}
-
+VM_SIGN(L_OP_ZEROP, a == MAKE_FIXNUM(0), number_to_double(a) == 0.0)
+VM_SIGN(L_OP_PLUSP, (int64_t)a > 1, number_to_double(a) > 0.0)
+VM_SIGN(L_OP_MINUSP, (int64_t)a < 0, number_to_double(a) < 0.0)
+#undef VM_SIGN
 L_OP_MIN2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) <= INTVAL(b) ? a : b;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    sp[-1] = (number_compare(a, b, &ok) <= 0) ? a : b;
-    NEXT();
+    lisp_value b = *--sp, a = sp[-1];
+    if ((a & b) & 1u) { sp[-1] = (int64_t)a <= (int64_t)b ? a : b; NEXT(); }
+    SYNC(); bool ok = true; sp[-1] = number_compare(a, b, &ok) <= 0 ? a : b; NEXT();
 }
-
 L_OP_MAX2: {
-    lisp_value b = *--sp;
-    lisp_value a = sp[-1];
-    if (intp(a) && intp(b)) {
-        sp[-1] = INTVAL(a) >= INTVAL(b) ? a : b;
-        NEXT();
-    }
-    SYNC();
-    bool ok = true;
-    sp[-1] = (number_compare(a, b, &ok) >= 0) ? a : b;
-    NEXT();
+    lisp_value b = *--sp, a = sp[-1];
+    if ((a & b) & 1u) { sp[-1] = (int64_t)a >= (int64_t)b ? a : b; NEXT(); }
+    SYNC(); bool ok = true; sp[-1] = number_compare(a, b, &ok) >= 0 ? a : b; NEXT();
 }
 
 L_OP_MEMBER2: {
@@ -4368,7 +4476,7 @@ L_OP_CHECK_TYPE: {
     lisp_value val = sp[-1];
     lisp_value type = consts[B_OF(inst)];
     SYNC();
-    if (!lisp_type_check(val, type, NULL))
+    if (!lisp_type_check(val, type))
         lisp_error("The value %s is not of type %s", "value", "type");
     sp[-1] = NIL_VAL;
     NEXT();
@@ -4490,8 +4598,43 @@ L_OP_BLOCK_THUNK: {
     NEXT();
 }
 
-L_OP_DESTRUCTURE:
+L_OP_DEFUN: {
+    lisp_value fnv = sp[-1];
+    lisp_value name = consts[B_OF(inst)];
+    SYNC();
+    sp[-1] = eval_defun_form(name, fnv, A_OF(inst) != 0);
     NEXT();
+}
+L_OP_DEFVAR: {
+    lisp_value val = sp[-1];
+    lisp_value name = consts[B_OF(inst)];
+    uint32_t mode = A_OF(inst);
+    SYNC();
+    if (mode == 2) {
+        if (SYM(name)->value == VAL(lisp.sym_unbound))
+            val = apply_fast(val, 0, NULL);
+        else
+            val = VAL(lisp.sym_unbound);
+    }
+    sp[-1] = eval_defvar_form(name, val, mode == 1);
+    NEXT();
+}
+L_OP_IN_PACKAGE:
+    SYNC();
+    *sp++ = eval_in_package(consts[B_OF(inst)]);
+    NEXT();
+L_OP_EVAL_FORM: {
+    lisp_value target = sp[-1];
+    SYNC();
+    sp[-1] = lisp_analyse_and_eval(target);
+    NEXT();
+}
+L_OP_DEFEXT: {
+    lisp_value adm = *--sp, fnv = *--sp, st = *--sp, reads = *--sp, name = sp[-1];
+    SYNC();
+    sp[-1] = eval_define_extension_call(name, reads, st, fnv, adm);
+    NEXT();
+}
 
 L_OP_PUSHNEW_EQ: {
     lisp_value lst = *--sp;
@@ -4626,12 +4769,17 @@ L_OP_ACONS: {
 #undef NEXT
 }
 
-lisp_value lisp_eval_cached(lisp_value form, struct lisp_frame *env)
+lisp_value lisp_eval_compiled(lisp_value form)
 {
-    return eval(form, env);
-}
-
-void lisp_forget_forms(struct lisp_region *region)
-{
-    (void)region;
+    struct lisp_region *region = heap_current_region();
+    const struct lisp_code *code = cc_compile_fn(NULL, region, NIL_VAL, NIL_VAL, LIST1(form), 0);
+    if (!code)
+        lisp_error("cannot compile expression");
+    struct lisp_function tmp = { 0 };
+    tmp.h.type = LT_FUNCTION;
+    tmp.kind = FN_CLOSURE;
+    tmp.info = code->info | FNI_COMPILED | FNI_KNOWN;
+    tmp.self_name = NIL_VAL;
+    tmp.code = code;
+    return lisp_vm_apply(&tmp, 0, NULL);
 }

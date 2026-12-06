@@ -89,8 +89,15 @@ static int load_source_internal(const char *name, const char *text, size_t lengt
 
     lisp_value *volatile forms = NULL;
     int *volatile lines = NULL;
+    lisp_value volatile funcs = NIL_VAL;
+    lisp_value volatile vars = NIL_VAL;
+    bool volatile marked = false;
     int index = push_ctl(CTL_CATCH);
     if (setjmp(lisp.ctl[index].jb) != 0) {
+        if (marked) {
+            for (lisp_value p = funcs; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux -= 1u;
+            for (lisp_value p = vars; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux -= 256u;
+        }
         free((void *)forms);
         free((void *)lines);
         lisp.ctl_top = index;
@@ -141,20 +148,28 @@ static int load_source_internal(const char *name, const char *text, size_t lengt
         count++;
     }
 
-    lisp_value funcs = NIL_VAL, func_tail = NIL_VAL;
-    lisp_value vars = NIL_VAL, var_tail = NIL_VAL;
+    lisp_value f_head = NIL_VAL, func_tail = NIL_VAL;
+    lisp_value v_head = NIL_VAL, var_tail = NIL_VAL;
     for (int i = 0; i < count; i++)
-        collect_definitions(forms[i], &funcs, &func_tail, &vars, &var_tail);
+        collect_definitions(forms[i], &f_head, &func_tail, &v_head, &var_tail);
+    funcs = f_head;
+    vars = v_head;
+    for (lisp_value p = funcs; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux += 1u;
+    for (lisp_value p = vars; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux += 256u;
+    marked = true;
 
     lisp_value results = NIL_VAL, result_tail = NIL_VAL;
     for (int i = 0; i < count; i++) {
         lisp_set_error_location(name, lines[i]);
         if (analyse && analyse_on)
-            lisp_analyse_form(forms[i], funcs, vars);
-        lisp_value value = eval(forms[i], NULL);
+            lisp_analyse_form(forms[i], NIL_VAL, NIL_VAL);
+        lisp_value value = eval(forms[i]);
         lisp_clear_location();
         list_append_cell(&results, &result_tail, value);
     }
+    for (lisp_value p = funcs; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux -= 1u;
+    for (lisp_value p = vars; consp(p); p = CDR(p)) SYM(CAR(p))->h.aux -= 256u;
+    marked = false;
 
     free((void *)forms);
     free((void *)lines);
