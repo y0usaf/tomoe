@@ -839,19 +839,27 @@ static char **server_environment(void) {
     entries[at++] = entry("LP_NUM_THREADS", "16");
     entries[at++] = entry("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast");
     entries[at++] = entry("MESA_SHADER_CACHE_DISABLE", "true");
-    struct buffer gbm = { 0 }, dri = { 0 }, egl = { 0 };
+    struct buffer gbm = { 0 }, dri = { 0 }, egl = { 0 }, vk = { 0 };
     buffer_text(&gbm, "");
     buffer_text(&dri, "");
     buffer_text(&egl, "");
+    buffer_text(&vk, "");
     buffer_printf(&gbm, "%s/lib/gbm", mesa);
     buffer_printf(&dri, "%s/lib/dri", mesa);
     buffer_printf(&egl, "%s/share/glvnd/egl_vendor.d/50_mesa.json", mesa);
+#if defined(__aarch64__)
+    buffer_printf(&vk, "%s/share/vulkan/icd.d/lvp_icd.aarch64.json", mesa);
+#else
+    buffer_printf(&vk, "%s/share/vulkan/icd.d/lvp_icd.x86_64.json", mesa);
+#endif
     entries[at++] = entry("GBM_BACKENDS_PATH", gbm.data);
     entries[at++] = entry("LIBGL_DRIVERS_PATH", dri.data);
     entries[at++] = entry("__EGL_VENDOR_LIBRARY_FILENAMES", egl.data);
+    entries[at++] = entry("VK_DRIVER_FILES", vk.data);
     free(gbm.data);
     free(dri.data);
     free(egl.data);
+    free(vk.data);
     entries[at++] = entry("LD_PRELOAD", clock_library);
     entries[at++] = entry("GLIBC_TUNABLES",
         "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_threshold=524288");
@@ -2000,6 +2008,7 @@ static void start(const char *binary, const char *profiling) {
         argv[at++] = "--backend";
         argv[at++] = "headless";
     }
+    argv[at++] = "--test-gfx-software";
     if (!strcmp(persona, "A")) {
         argv[at++] = "--socket";
         argv[at++] = (char *)rig.socket_name;

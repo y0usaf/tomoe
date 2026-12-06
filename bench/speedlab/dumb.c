@@ -15,6 +15,8 @@
 #include <unistd.h>
 
 #include <linux/sync_file.h>
+#include <linux/dma-buf.h>
+#include <linux/udmabuf.h>
 #include <time.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
@@ -36,6 +38,90 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct object objects[OBJECTS];
 static int (*real_ioctl)(int, unsigned long, ...);
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
+static int (*real_openat64)(int, const char *, int, ...);
+static ino_t udmabuf_inos[64];
+static size_t udmabuf_count;
+
+static int fake_udmabuf_open(int flags) {
+    int fd = (int)syscall(SYS_memfd_create, "speedlab-udmabuf",
+        (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        pthread_mutex_lock(&lock);
+        udmabuf_inos[udmabuf_count++ & 63] = st.st_ino;
+        pthread_mutex_unlock(&lock);
+    }
+    return fd;
+}
+
+static bool is_udmabuf_fd(int fd) {
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return false;
+    pthread_mutex_lock(&lock);
+    size_t n = udmabuf_count < 64 ? udmabuf_count : 64;
+    bool hit = false;
+    for (size_t i = 0; i < n; i++) {
+        if (udmabuf_inos[i] == st.st_ino) { hit = true; break; }
+    }
+    pthread_mutex_unlock(&lock);
+    return hit;
+}
+
+int open(const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/udmabuf")) return fake_udmabuf_open(flags);
+    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    return real_open(path, flags, mode);
+}
+
+int open64(const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/udmabuf")) return fake_udmabuf_open(flags);
+    if (!real_open64) real_open64 = dlsym(RTLD_NEXT, "open64");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    return real_open64(path, flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/udmabuf")) return fake_udmabuf_open(flags);
+    if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    return real_openat(dirfd, path, flags, mode);
+}
+
+int openat64(int dirfd, const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/udmabuf")) return fake_udmabuf_open(flags);
+    if (!real_openat64) real_openat64 = dlsym(RTLD_NEXT, "openat64");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    return real_openat64(dirfd, path, flags, mode);
+}
 
 static bool drm_fd(int fd) {
     struct stat st;
@@ -191,11 +277,29 @@ int ioctl(int fd, unsigned long request, ...) {
                 cap->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
                 return 0;
             }
+            if (cap->capability == DRM_CAP_SYNCOBJ || cap->capability == DRM_CAP_SYNCOBJ_TIMELINE) {
+                cap->value = 0;
+                return 0;
+            }
             break;
         }
         default:
             break;
         }
+    }
+    if (request == UDMABUF_CREATE && is_udmabuf_fd(fd)) {
+        const struct udmabuf_create *c = arg;
+        if (!c) { errno = EINVAL; return -1; }
+        return fcntl((int)c->memfd,
+            (c->flags & UDMABUF_FLAGS_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+    }
+    if (request == DMA_BUF_IOCTL_SYNC) {
+        int ret = real_ioctl(fd, request, arg);
+        if (ret < 0 && (errno == ENOTTY || errno == EINVAL)) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) return 0;
+        }
+        return ret;
     }
     if (request == SYNC_IOC_FILE_INFO) {
         struct sync_file_info *info = arg;
