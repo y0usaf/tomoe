@@ -216,6 +216,7 @@ static void populate_node_props(struct css_doc *doc, struct css_arena *arena,
     n->text = (in->text && in->text[0]) ? css_arena_strdup(arena, in->text) : NULL;
     n->on_click = (in->on_click && in->on_click[0]) ? css_arena_strdup(arena, in->on_click) : NULL;
     n->on_hover = (in->on_hover && in->on_hover[0]) ? css_arena_strdup(arena, in->on_hover) : NULL;
+    bool userdata_changed = (n->userdata != in->userdata);
     n->userdata = in->userdata;
 
     n->class_count = 0;
@@ -237,6 +238,7 @@ static void populate_node_props(struct css_doc *doc, struct css_arena *arena,
 
     if (style_changed) css_mark_dirty(doc, idx, CSS_DIRTY_STYLE | CSS_DIRTY_PAINT);
     if (layout_changed) css_mark_dirty(doc, idx, CSS_DIRTY_LAYOUT | CSS_DIRTY_PAINT);
+    if (userdata_changed) css_mark_dirty(doc, idx, CSS_DIRTY_PAINT);
 }
 
 static void reconcile_children(struct css_doc *doc, struct css_arena *arena,
@@ -442,11 +444,16 @@ static void update_all_transforms(struct css_doc *doc) {
     update_transforms_rec(doc, doc->root, id, false);
 }
 
-void css_doc_layout(struct css_doc *doc, double avail_width, double avail_height) {
+void css_doc_layout_ex(struct css_doc *doc, double avail_width, double avail_height,
+    bool definite_width, bool definite_height) {
     if (!doc || doc->root < 0) return;
     css_doc_restyle(doc, doc->last_now);
-    css_layout_tree(doc, avail_width, avail_height);
+    css_layout_tree(doc, avail_width, avail_height, definite_width, definite_height);
     update_all_transforms(doc);
+}
+
+void css_doc_layout(struct css_doc *doc, double avail_width, double avail_height) {
+    css_doc_layout_ex(doc, avail_width, avail_height, isfinite(avail_width), false);
 }
 
 static bool creates_stacking_context(const struct css_doc *doc, int32_t idx) {
@@ -622,7 +629,7 @@ static bool apply_interactive_states(struct css_doc *doc, int32_t hover_n,
     bool styled = css_doc_restyle(doc, now);
     if (doc->root >= 0 && doc->has_layout_size &&
         (doc->nodes[doc->root].dirty & (CSS_DIRTY_LAYOUT | CSS_DIRTY_SUBTREE_LAYOUT))) {
-        css_layout_tree(doc, doc->avail_w, doc->avail_h);
+        css_layout_tree(doc, doc->avail_w, doc->avail_h, doc->definite_w, doc->definite_h);
     }
     update_all_transforms(doc);
     return styled;
@@ -704,7 +711,7 @@ bool css_doc_tick(struct css_doc *doc, double now, double *next_deadline_out) {
     if (rep) {
         if (doc->has_layout_size &&
             (doc->nodes[doc->root].dirty & (CSS_DIRTY_LAYOUT | CSS_DIRTY_SUBTREE_LAYOUT))) {
-            css_layout_tree(doc, doc->avail_w, doc->avail_h);
+            css_layout_tree(doc, doc->avail_w, doc->avail_h, doc->definite_w, doc->definite_h);
         }
         update_all_transforms(doc);
     }
@@ -776,12 +783,13 @@ static void paint_node_self(struct css_doc *doc, int32_t idx, double alpha,
         }
         sh.shadow_count = st->shadow_count;
         for (int i = 0; i < st->shadow_count; i++) {
-            sh.shadow[i][0] = (double)st->shadows[i].x;
-            sh.shadow[i][1] = (double)st->shadows[i].y;
-            sh.shadow[i][2] = (double)st->shadows[i].blur;
-            sh.shadow[i][3] = (double)st->shadows[i].spread;
-            sh.shadow_rgba[i] = mul_alpha(st->shadows[i].rgba, alpha);
-            sh.shadow_inset[i] = st->shadows[i].inset;
+            int src = st->shadow_count - 1 - i;
+            sh.shadow[i][0] = (double)st->shadows[src].x;
+            sh.shadow[i][1] = (double)st->shadows[src].y;
+            sh.shadow[i][2] = (double)st->shadows[src].blur;
+            sh.shadow[i][3] = (double)st->shadows[src].spread;
+            sh.shadow_rgba[i] = mul_alpha(st->shadows[src].rgba, alpha);
+            sh.shadow_inset[i] = st->shadows[src].inset;
         }
         painter->shape(pctx, &sh);
     }
@@ -840,51 +848,88 @@ static void paint_node_self(struct css_doc *doc, int32_t idx, double alpha,
         painter->shape(pctx, &sh);
     }
 
+    if (n->userdata && painter->custom && bw > 0.0 && bh > 0.0) {
+        painter->custom(pctx, n->userdata, bx, by, bw, bh, alpha);
+    }
+
     if (n->text && n->text[0] && painter->text) {
         css_transform_text(n->text, st->text_transform, doc->text_scratch, sizeof(doc->text_scratch));
         char *txt = doc->text_scratch;
-        double tw = 0, th = 0;
-        if (doc->measure_text) {
-            doc->measure_text(doc->measure_ctx, txt, st->font_family,
-                st->font_size, st->line_height, &tw, &th);
-        } else {
-            tw = (double)strlen(txt) * (double)st->font_size * 0.6;
-            th = (double)st->line_height;
+        char font_desc[CSS_MAX_FONT_LEN + 32];
+        css_format_font(st, font_desc, sizeof(font_desc));
+        bool is_flex = (st->display == CSS_DISP_FLEX || st->display == CSS_DISP_INLINE_FLEX) && n->child_count == 0;
+        bool is_row = is_flex && (st->flex_dir == CSS_FDIR_ROW || st->flex_dir == CSS_FDIR_ROW_REV);
+        uint8_t h_align = st->text_align;
+        if (is_flex) {
+            uint8_t fl = is_row ? st->justify_content : st->align_items;
+            if (fl == CSS_ALIGN_CENTER) h_align = CSS_TALIGN_CENTER;
+            else if (fl == CSS_ALIGN_END) h_align = CSS_TALIGN_RIGHT;
         }
+        uint8_t v_align = CSS_ALIGN_START;
+        if (is_flex) v_align = is_row ? st->align_items : st->justify_content;
 
         if (st->white_space == CSS_WS_NOWRAP && st->text_overflow == 1 &&
-            st->overflow_x != CSS_OVF_VISIBLE && n->cw > 0.0 && tw > n->cw) {
-            size_t tlen = strlen(txt);
-            if (tlen > 3) {
-                size_t lo = 0, hi = tlen;
-                char tmp[CSS_MAX_TEXT_SCRATCH];
-                while (lo < hi) {
-                    size_t mid = (lo + hi + 1) / 2;
-                    if (mid + 4 > sizeof(tmp)) { hi = mid - 1; continue; }
-                    memcpy(tmp, txt, mid);
-                    memcpy(tmp + mid, "...", 4);
-                    double mw = 0, mh = 0;
-                    if (doc->measure_text)
-                        doc->measure_text(doc->measure_ctx, tmp, st->font_family, st->font_size, st->line_height, &mw, &mh);
-                    else
-                        mw = (double)(mid + 3) * (double)st->font_size * 0.6;
-                    if (mw <= n->cw) lo = mid;
-                    else hi = mid - 1;
-                }
-                if (lo + 4 <= sizeof(doc->text_scratch)) {
-                    memcpy(txt + lo, "...", 4);
-                    tw = n->cw;
+            st->overflow_x != CSS_OVF_VISIBLE && n->cw > 0.0) {
+            double tw = 0, th = 0;
+            if (doc->measure_text)
+                doc->measure_text(doc->measure_ctx, txt, font_desc, st->font_size, st->line_height, &tw, &th);
+            else { tw = (double)strlen(txt) * (double)st->font_size * 0.6; th = (double)st->line_height; }
+            if (tw > n->cw) {
+                size_t tlen = strlen(txt);
+                if (tlen > 3) {
+                    size_t lo = 0, hi = tlen;
+                    char tmp[CSS_MAX_TEXT_SCRATCH];
+                    while (lo < hi) {
+                        size_t mid = (lo + hi + 1) / 2;
+                        if (mid + 4 > sizeof(tmp)) { hi = mid - 1; continue; }
+                        memcpy(tmp, txt, mid);
+                        memcpy(tmp + mid, "...", 4);
+                        double mw = 0, mh = 0;
+                        if (doc->measure_text)
+                            doc->measure_text(doc->measure_ctx, tmp, font_desc, st->font_size, st->line_height, &mw, &mh);
+                        else
+                            mw = (double)(mid + 3) * (double)st->font_size * 0.6;
+                        if (mw <= n->cw) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    if (lo + 4 <= sizeof(doc->text_scratch)) {
+                        memcpy(txt + lo, "...", 4);
+                    }
                 }
             }
         }
-        double tx = n->cx;
-        if (st->text_align == CSS_TALIGN_CENTER && tw < n->cw) tx += (n->cw - tw) * 0.5;
-        else if (st->text_align == CSS_TALIGN_RIGHT && tw < n->cw) tx += (n->cw - tw);
-        double ty = n->cy;
-        double ptx, pty, ptw, pth;
-        transform_box(n, tx, ty, tw, th, &ptx, &pty, &ptw, &pth, &rot);
-        painter->text(pctx, ptx, pty, txt, st->font_family,
-            st->font_size, st->line_height, mul_alpha(st->color, alpha), rot);
+
+        struct css_text_line lines[64];
+        double max_lw = 0.0, line_h = (double)st->line_height, total_h = 0.0;
+        size_t nlines = css_wrap_text(doc, st, font_desc, txt,
+            (st->white_space == CSS_WS_NORMAL && n->cw > 0.0) ? n->cw : INFINITY,
+            lines, 64, &max_lw, &line_h, &total_h);
+        double base_y = n->cy;
+        if (v_align == CSS_ALIGN_CENTER && n->ch > total_h) base_y += (n->ch - total_h) * 0.5;
+        else if (v_align == CSS_ALIGN_END && n->ch > total_h) base_y += (n->ch - total_h);
+        uint32_t col = mul_alpha(st->color, alpha);
+        char lbuf[CSS_MAX_TEXT_SCRATCH];
+        for (size_t li = 0; li < nlines; li++) {
+            if (lines[li].len == 0) continue;
+            size_t clen = lines[li].len;
+            if (clen >= sizeof(lbuf)) clen = sizeof(lbuf) - 1;
+            memcpy(lbuf, txt + lines[li].start, clen);
+            lbuf[clen] = '\0';
+            double tw = lines[li].width;
+            double mh = line_h;
+            if (doc->measure_text) {
+                double dummy_w = 0;
+                doc->measure_text(doc->measure_ctx, lbuf, font_desc, st->font_size, st->line_height, &dummy_w, &mh);
+            }
+            double tx = n->cx;
+            if (h_align == CSS_TALIGN_CENTER && tw < n->cw) tx += (n->cw - tw) * 0.5;
+            else if (h_align == CSS_TALIGN_RIGHT && tw < n->cw) tx += (n->cw - tw);
+            double ty = base_y + (double)li * line_h + (line_h > mh ? (line_h - mh) * 0.5 : 0.0);
+            double ptx, pty, ptw, pth;
+            transform_box(n, tx, ty, tw, mh, &ptx, &pty, &ptw, &pth, &rot);
+            painter->text(pctx, ptx, pty, lbuf, font_desc,
+                st->font_size, st->line_height, col, rot);
+        }
     }
 
     if ((n->on_click || n->on_hover) && st->pointer_events == 0 &&
@@ -978,6 +1023,14 @@ double css_doc_backdrop_blur(const struct css_doc *doc) {
     return best;
 }
 
+double css_doc_backdrop_radius(const struct css_doc *doc) {
+    if (!doc || doc->root < 0) return 0.0;
+    const struct css_node *rn = &doc->nodes[doc->root];
+    if (rn->in_use && rn->effective.backdrop_blur > 0.0f)
+        return (double)rn->effective.border_radius;
+    return 0.0;
+}
+
 static int32_t find_node_by_key_or_id(const struct css_doc *doc, const char *key_or_id) {
     if (!doc || !key_or_id) return -1;
     for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
@@ -1002,6 +1055,20 @@ bool css_doc_root_box(const struct css_doc *doc, struct css_box *out) {
     if (!doc || doc->root < 0 || !out) return false;
     const struct css_node *n = &doc->nodes[doc->root];
     *out = (struct css_box){ n->x, n->y, n->w, n->h, n->cx, n->cy, n->cw, n->ch };
+    return true;
+}
+
+bool css_doc_root_outer_box(const struct css_doc *doc, struct css_box *out) {
+    if (!doc || doc->root < 0 || !out) return false;
+    const struct css_node *n = &doc->nodes[doc->root];
+    const struct css_style *st = &n->effective;
+    double ref_w = isfinite(doc->avail_w) ? doc->avail_w : doc->media.width;
+    double mr = css_resolve_len(st->margin[1], ref_w);
+    double mb = css_resolve_len(st->margin[2], ref_w);
+    *out = (struct css_box){
+        0.0, 0.0, n->x + n->w + mr, n->y + n->h + mb,
+        n->x, n->y, n->w, n->h
+    };
     return true;
 }
 

@@ -429,10 +429,22 @@ static bool shadows_diff(const struct css_style *a, const struct css_style *b) {
     return false;
 }
 
+static void cancel_trans(struct css_node *n, uint8_t ap) {
+    for (uint8_t i = 0; i < n->active_trans_count; i++) {
+        if (n->active_trans[i].prop == ap) {
+            if (i + 1 < n->active_trans_count)
+                memmove(&n->active_trans[i], &n->active_trans[i + 1],
+                    (n->active_trans_count - i - 1) * sizeof(n->active_trans[0]));
+            n->active_trans_count--;
+            return;
+        }
+    }
+}
+
 static void start_or_retarget_trans(struct css_node *n, uint8_t ap,
     const struct css_trans_spec *sp, double now,
     const struct css_style *from_st, const struct css_style *to_st) {
-    if (!sp || sp->duration <= 0.0f) return;
+    if (!sp || sp->duration <= 0.0f) { cancel_trans(n, ap); return; }
 
     struct css_active_trans *at = NULL;
     for (uint8_t i = 0; i < n->active_trans_count; i++) {
@@ -485,8 +497,22 @@ static void start_or_retarget_trans(struct css_node *n, uint8_t ap,
 
 static void check_start_transitions(struct css_doc *doc, struct css_node *n,
     const struct css_style *old_comp, const struct css_style *old_eff, double now) {
-    if (doc->media.reduced_motion || n->computed.trans_count == 0) return;
+    if (doc->media.reduced_motion || n->computed.trans_count == 0) {
+        n->active_trans_count = 0;
+        return;
+    }
     const struct css_style *nc = &n->computed;
+    for (uint8_t i = 0; i < n->active_trans_count; ) {
+        const struct css_trans_spec *es = find_trans_spec(nc, n->active_trans[i].prop);
+        if (!es || es->duration <= 0.0f) {
+            if (i + 1 < n->active_trans_count)
+                memmove(&n->active_trans[i], &n->active_trans[i + 1],
+                    (n->active_trans_count - i - 1) * sizeof(n->active_trans[0]));
+            n->active_trans_count--;
+        } else {
+            i++;
+        }
+    }
     const struct css_trans_spec *sp;
     if (fabsf(old_comp->opacity - nc->opacity) > 1e-4f && (sp = find_trans_spec(nc, CSS_AP_OPACITY)))
         start_or_retarget_trans(n, CSS_AP_OPACITY, sp, now, old_eff, nc);
@@ -1011,7 +1037,6 @@ bool css_doc_advance_anims(struct css_doc *doc, double now, double *next_deadlin
                 if (sp->fill_mode == CSS_AFILL_BACKWARDS || sp->fill_mode == CSS_AFILL_BOTH) {
                     double p = (sp->direction == CSS_ADIR_REVERSE || sp->direction == CSS_ADIR_ALT_REV) ? 1.0 : 0.0;
                     apply_kf_interpolated(doc, i, kf, p, &n->effective);
-                    repaint = true;
                 }
                 continue;
             }

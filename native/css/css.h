@@ -73,6 +73,8 @@ struct css_painter {
         const char *on_hover, int x, int y, int width, int height);
     void (*clip_push)(void *ctx, int x, int y, int width, int height);
     void (*clip_pop)(void *ctx);
+    void (*custom)(void *ctx, void *userdata, double x, double y,
+        double width, double height, double alpha);
 };
 
 struct css_input_attr {
@@ -149,6 +151,8 @@ bool css_doc_set_sheets(struct css_doc *doc, const struct css_sheet_desc *sheets
 bool css_doc_reconcile(struct css_doc *doc, const struct css_input_node *root, double now);
 
 void css_doc_layout(struct css_doc *doc, double avail_width, double avail_height);
+void css_doc_layout_ex(struct css_doc *doc, double avail_width, double avail_height,
+    bool definite_width, bool definite_height);
 
 bool css_doc_pointer(struct css_doc *doc, double x, double y, uint32_t buttons,
     double now, struct css_hit_result *hit_out);
@@ -159,9 +163,11 @@ bool css_doc_tick(struct css_doc *doc, double now, double *next_deadline_out);
 void css_doc_paint(struct css_doc *doc, const struct css_painter *painter, void *painter_ctx);
 
 double css_doc_backdrop_blur(const struct css_doc *doc);
+double css_doc_backdrop_radius(const struct css_doc *doc);
 
 bool css_doc_node_box(const struct css_doc *doc, const char *key_or_id, struct css_box *out);
 bool css_doc_root_box(const struct css_doc *doc, struct css_box *out);
+bool css_doc_root_outer_box(const struct css_doc *doc, struct css_box *out);
 bool css_doc_node_style(const struct css_doc *doc, const char *key_or_id,
     uint32_t *color_out, uint32_t *bg_out, double *opacity_out, double *font_size_out);
 bool css_doc_node_state(const struct css_doc *doc, const char *key_or_id, uint32_t *state_out);
