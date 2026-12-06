@@ -19,509 +19,311 @@ struct wl_proxy {
     const void *implementation;
     void *user_data;
     struct wl_display *display;
-    uint32_t id;
-    uint32_t version;
+    uint32_t id, version;
     bool id_deleted;
 };
 
-struct entry {
-    struct wl_proxy *proxy;
-    const struct wl_interface *zombie;
-};
+struct entry { struct wl_proxy *proxy; const struct wl_interface *zombie; };
 
 struct wl_display {
     struct wl_proxy proxy;
     struct entry *objects;
-    uint32_t object_count, object_cap;
-    uint32_t *free_ids;
-    uint32_t free_count, free_cap;
+    uint32_t object_count, object_cap, *free_ids, free_count, free_cap, server_count, server_cap;
     struct wl_proxy **server_objects;
-    uint32_t server_count, server_cap;
     int last_error;
     bool reading;
     struct wire wire;
 };
 
 static bool debug_client;
+static void fatal(struct wl_display *d, int err) { if (!d->last_error) d->last_error = err ? err : EFAULT; }
 
-static bool grow(void **array, uint32_t *cap, uint32_t need, size_t size) {
-    if (need <= *cap) return true;
-    uint32_t next = *cap ? *cap * 2 : 16;
-    while (next < need) next *= 2;
-    void *grown = realloc(*array, (size_t)next * size);
-    if (!grown) return false;
-    *array = grown;
-    *cap = next;
-    return true;
-}
-
-static void fatal(struct wl_display *display, int error) {
-    if (display->last_error) return;
-    display->last_error = error ? error : EFAULT;
-}
-
-static uint32_t take_id(struct wl_display *display, struct wl_proxy *proxy) {
+static uint32_t take_id(struct wl_display *d, struct wl_proxy *proxy) {
     uint32_t id;
-    if (display->free_count) {
-        id = display->free_ids[--display->free_count];
-    } else {
-        if (!grow((void **)&display->objects, &display->object_cap, display->object_count + 1,
-                sizeof(*display->objects))) return 0;
-        id = display->object_count++;
+    if (d->free_count) id = d->free_ids[--d->free_count];
+    else {
+        if (!wire_grow((void **)&d->objects, &d->object_cap, d->object_count + 1, sizeof(*d->objects))) return 0;
+        id = d->object_count++;
     }
-    display->objects[id] = (struct entry){ proxy, NULL };
+    d->objects[id] = (struct entry){ proxy, NULL };
     return id;
 }
-
-static void free_id(struct wl_display *display, uint32_t id) {
-    display->objects[id] = (struct entry){ 0 };
-    if (grow((void **)&display->free_ids, &display->free_cap, display->free_count + 1, sizeof(uint32_t)))
-        display->free_ids[display->free_count++] = id;
+static void free_id(struct wl_display *d, uint32_t id) {
+    d->objects[id] = (struct entry){ 0 };
+    if (wire_grow((void **)&d->free_ids, &d->free_cap, d->free_count + 1, sizeof(uint32_t)))
+        d->free_ids[d->free_count++] = id;
 }
-
-static struct entry *lookup(struct wl_display *display, uint32_t id) {
+static struct entry *lookup(struct wl_display *d, uint32_t id) {
     static struct entry none;
-    if (id < SERVER_ID_START) return id < display->object_count ? &display->objects[id] : &none;
-    id -= SERVER_ID_START;
-    if (id >= display->server_count) return &none;
-    none.proxy = display->server_objects[id];
-    none.zombie = NULL;
+    if (id < SERVER_ID_START) return id < d->object_count ? &d->objects[id] : &none;
+    if ((id -= SERVER_ID_START) >= d->server_count) return &none;
+    none = (struct entry){ d->server_objects[id], NULL };
     return &none;
 }
-
-static struct wl_proxy *proxy_create(struct wl_proxy *factory, const struct wl_interface *interface,
-        uint32_t version) {
-    struct wl_display *display = factory->display;
-    struct wl_proxy *proxy = calloc(1, sizeof(*proxy));
-    if (!proxy) return NULL;
-    proxy->interface = interface;
-    proxy->display = display;
-    proxy->version = version;
-    proxy->id = take_id(display, proxy);
-    if (!proxy->id) {
-        free(proxy);
-        return NULL;
-    }
-    return proxy;
+static struct wl_proxy *proxy_create(struct wl_proxy *factory, const struct wl_interface *iface, uint32_t ver) {
+    struct wl_display *d = factory->display;
+    struct wl_proxy *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    *p = (struct wl_proxy){ .interface = iface, .display = d, .version = ver, .id = take_id(d, p) };
+    if (!p->id) { free(p); return NULL; }
+    return p;
 }
-
-static const char *object_name(void *context, uint32_t id, char *buffer, size_t size) {
+static const char *object_name(void *ctx, uint32_t id, char *buf, size_t size) {
     if (!id) return "nil";
-    struct entry *e = lookup(context, id);
-    if (e->proxy) snprintf(buffer, size, "%s#%u", e->proxy->interface->name, id);
-    else snprintf(buffer, size, "[unknown]#%u", id);
-    return buffer;
+    struct entry *e = lookup(ctx, id);
+    snprintf(buf, size, "%s#%u", e->proxy ? e->proxy->interface->name : "[unknown]", id);
+    return buf;
 }
-
 struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
-        const struct wl_interface *interface, uint32_t version, uint32_t flags, ...) {
-    struct wl_display *display = proxy->display;
-    const struct wl_message *message = &proxy->interface->methods[opcode];
-    union wl_argument args[WIRE_MAX_ARGS];
-    va_list ap;
-    va_start(ap, flags);
-    wire_args_from_va(message->signature, args, ap);
-    va_end(ap);
+        const struct wl_interface *iface, uint32_t version, uint32_t flags, ...) {
+    struct wl_display *d = proxy->display;
+    const struct wl_message *m = &proxy->interface->methods[opcode];
+    struct wire_sig sig;
     struct wl_proxy *created = NULL;
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        if (arg.type == 'n') {
-            created = proxy_create(proxy, interface, version);
-            if (!created) goto done;
+    if (wire_parse_sig(m->signature, &sig) < 0) { fatal(d, errno); goto done; }
+    union wl_argument args[WIRE_MAX_ARGS];
+    va_list ap; va_start(ap, flags); wire_args_from_va(&sig, args, ap); va_end(ap);
+    for (int i = 0; i < sig.count; i++) {
+        if (sig.type[i] == 'n') {
+            if (!(created = proxy_create(proxy, iface, version))) goto done;
             args[i].u = created->id;
-        } else if (arg.type == 'o') {
-            struct wl_proxy *target = (struct wl_proxy *)args[i].o;
-            args[i].u = target ? target->id : 0;
+        } else if (sig.type[i] == 'o') {
+            args[i].u = args[i].o ? ((struct wl_proxy *)args[i].o)->id : 0;
         }
     }
-    if (display->last_error) goto done;
-    if (debug_client) wire_log(false, true, proxy->interface, proxy->id, message, args, object_name, display);
-    if (wire_send(&display->wire, proxy->id, opcode, message, args) < 0) {
-        fprintf(stderr, "Error sending request for %s.%s: %s\n", proxy->interface->name, message->name,
-            strerror(errno));
-        fatal(display, errno);
+    if (d->last_error) goto done;
+    if (debug_client) wire_log(false, true, proxy->interface, proxy->id, m, &sig, args, object_name, d);
+    if (wire_send(&d->wire, proxy->id, opcode, &sig, args) < 0) {
+        fprintf(stderr, "Error sending request for %s.%s: %s\n", proxy->interface->name, m->name, strerror(errno));
+        fatal(d, errno);
     }
 done:
     if (flags & WL_MARSHAL_FLAG_DESTROY) wl_proxy_destroy(proxy);
     return created;
 }
-
-void wl_proxy_destroy(struct wl_proxy *proxy) {
-    struct wl_display *display = proxy->display;
-    if (proxy->id < SERVER_ID_START) {
-        if (proxy->id_deleted) free_id(display, proxy->id);
-        else display->objects[proxy->id] = (struct entry){ NULL, proxy->interface };
-    } else {
-        display->server_objects[proxy->id - SERVER_ID_START] = NULL;
-    }
-    free(proxy);
+void wl_proxy_destroy(struct wl_proxy *p) {
+    struct wl_display *d = p->display;
+    if (p->id < SERVER_ID_START) {
+        if (p->id_deleted) free_id(d, p->id);
+        else d->objects[p->id] = (struct entry){ NULL, p->interface };
+    } else d->server_objects[p->id - SERVER_ID_START] = NULL;
+    free(p);
 }
-
-int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void), void *data) {
-    if (proxy->implementation) {
-        fprintf(stderr, "proxy %p already has listener\n", (void *)proxy);
-        return -1;
-    }
-    proxy->implementation = implementation;
-    proxy->user_data = data;
+int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data) {
+    if (p->implementation) { fprintf(stderr, "proxy %p already has listener\n", (void *)p); return -1; }
+    p->implementation = impl; p->user_data = data;
     return 0;
 }
-
-void wl_proxy_set_user_data(struct wl_proxy *proxy, void *user_data) { proxy->user_data = user_data; }
-void *wl_proxy_get_user_data(struct wl_proxy *proxy) { return proxy->user_data; }
-uint32_t wl_proxy_get_version(struct wl_proxy *proxy) { return proxy->version; }
-uint32_t wl_proxy_get_id(struct wl_proxy *proxy) { return proxy->id; }
+void wl_proxy_set_user_data(struct wl_proxy *p, void *data) { p->user_data = data; }
+void *wl_proxy_get_user_data(struct wl_proxy *p) { return p->user_data; }
+uint32_t wl_proxy_get_version(struct wl_proxy *p) { return p->version; }
+uint32_t wl_proxy_get_id(struct wl_proxy *p) { return p->id; }
 
 static int connect_socket(const char *name) {
-    if (!name) name = getenv("WAYLAND_DISPLAY");
-    if (!name) name = "wayland-0";
     struct sockaddr_un addr = { .sun_family = AF_LOCAL };
-    int length;
-    if (name[0] == '/') {
-        length = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", name);
-    } else {
-        const char *runtime = getenv("XDG_RUNTIME_DIR");
-        if (!runtime || runtime[0] != '/') {
-            fprintf(stderr, "error: XDG_RUNTIME_DIR is invalid or not set in the environment.\n");
-            errno = ENOENT;
-            return -1;
-        }
-        length = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%s", runtime, name);
-    }
-    if (length < 0 || (size_t)length >= sizeof(addr.sun_path)) {
-        errno = ENAMETOOLONG;
+    int len = wire_socket_path(name, addr.sun_path, sizeof(addr.sun_path));
+    if (len < 0) {
+        if (errno == ENOENT) fprintf(stderr, "error: XDG_RUNTIME_DIR is invalid or not set in the environment.\n");
         return -1;
     }
     int fd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)length + 1);
-    if (connect(fd, (struct sockaddr *)&addr, size) < 0) {
-        close(fd);
-        return -1;
-    }
+    socklen_t sz = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)len + 1);
+    if (connect(fd, (struct sockaddr *)&addr, sz) < 0) { close(fd); return -1; }
     return fd;
 }
-
 struct wl_display *wl_display_connect(const char *name) {
     int fd;
-    const char *socket_env = getenv("WAYLAND_SOCKET");
-    if (socket_env) {
-        char *end;
-        int saved = errno;
-        errno = 0;
-        long value = strtol(socket_env, &end, 10);
-        if (errno || end == socket_env || *end) return NULL;
-        errno = saved;
-        fd = (int)value;
+    const char *env = getenv("WAYLAND_SOCKET");
+    if (env) {
+        char *end; int saved = errno; errno = 0;
+        long val = strtol(env, &end, 10);
+        if (errno || end == env || *end) return NULL;
+        errno = saved; fd = (int)val;
         int flags = fcntl(fd, F_GETFD);
         if (flags == -1 && errno == EBADF) return NULL;
         if (flags != -1) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
         unsetenv("WAYLAND_SOCKET");
-    } else {
-        fd = connect_socket(name);
-        if (fd < 0) return NULL;
+    } else if ((fd = connect_socket(name)) < 0) return NULL;
+    const char *dbg = getenv("WAYLAND_DEBUG");
+    if (dbg && (wire_env_token(dbg, "client") || wire_env_token(dbg, "1"))) debug_client = true;
+    struct wl_display *d = calloc(1, sizeof(*d));
+    if (!d || !wire_init(&d->wire, fd)) { free(d); close(fd); return NULL; }
+    d->proxy.interface = &wl_display_interface; d->proxy.display = d;
+    take_id(d, NULL);
+    if ((d->proxy.id = take_id(d, &d->proxy)) != 1) {
+        wire_release(&d->wire); free(d->objects); free(d); close(fd); return NULL;
     }
-    const char *debug = getenv("WAYLAND_DEBUG");
-    if (debug && (wire_env_token(debug, "client") || wire_env_token(debug, "1"))) debug_client = true;
-    struct wl_display *display = calloc(1, sizeof(*display));
-    if (!display) {
-        close(fd);
-        return NULL;
-    }
-    if (!wire_init(&display->wire, fd)) {
-        free(display);
-        close(fd);
-        return NULL;
-    }
-    display->proxy.interface = &wl_display_interface;
-    display->proxy.display = display;
-    take_id(display, NULL);
-    display->proxy.id = take_id(display, &display->proxy);
-    if (display->proxy.id != 1) {
-        free(display->wire.out);
-        free(display->objects);
-        free(display);
-        close(fd);
-        return NULL;
-    }
-    return display;
+    return d;
 }
-
-void wl_display_disconnect(struct wl_display *display) {
-    close(display->wire.fd);
-    wire_release(&display->wire);
-    free(display->objects);
-    free(display->free_ids);
-    free(display->server_objects);
-    free(display);
+void wl_display_disconnect(struct wl_display *d) {
+    close(d->wire.fd); wire_release(&d->wire);
+    free(d->objects); free(d->free_ids); free(d->server_objects); free(d);
 }
+int wl_display_get_fd(struct wl_display *d) { return d->wire.fd; }
+int wl_display_get_error(struct wl_display *d) { return d->last_error; }
 
-int wl_display_get_fd(struct wl_display *display) {
-    return display->wire.fd;
-}
-
-int wl_display_get_error(struct wl_display *display) {
-    return display->last_error;
-}
-
-static void protocol_error(struct wl_display *display, struct wl_proxy *object, uint32_t code, const char *text) {
-    int error = EPROTO;
-    if (object) {
-        fprintf(stderr, "%s#%u: error %d: %s\n", object->interface->name, object->id, code, text);
-        if (object == &display->proxy) {
-            switch (code) {
-            case WL_DISPLAY_ERROR_INVALID_OBJECT: case WL_DISPLAY_ERROR_INVALID_METHOD: error = EINVAL; break;
-            case WL_DISPLAY_ERROR_NO_MEMORY: error = ENOMEM; break;
-            case WL_DISPLAY_ERROR_IMPLEMENTATION: error = EPROTO; break;
-            default: error = EFAULT;
-            }
+static void protocol_error(struct wl_display *d, struct wl_proxy *obj, uint32_t code, const char *text) {
+    int err = EPROTO;
+    if (obj) {
+        fprintf(stderr, "%s#%u: error %d: %s\n", obj->interface->name, obj->id, code, text);
+        if (obj == &d->proxy) {
+            err = (code == WL_DISPLAY_ERROR_INVALID_OBJECT || code == WL_DISPLAY_ERROR_INVALID_METHOD) ? EINVAL :
+                  code == WL_DISPLAY_ERROR_NO_MEMORY ? ENOMEM :
+                  code == WL_DISPLAY_ERROR_IMPLEMENTATION ? EPROTO : EFAULT;
         }
-    } else {
-        fprintf(stderr, "[destroyed object]: error %d: %s\n", code, text);
-    }
-    fatal(display, error);
+    } else fprintf(stderr, "[destroyed object]: error %d: %s\n", code, text);
+    fatal(d, err);
 }
-
-static void delete_id(struct wl_display *display, uint32_t id) {
-    if (id >= SERVER_ID_START || id >= display->object_count) {
-        fprintf(stderr, "error: received delete_id for unknown id (%u)\n", id);
-        return;
+static void delete_id(struct wl_display *d, uint32_t id) {
+    if (id < SERVER_ID_START && id < d->object_count) {
+        struct entry *e = &d->objects[id];
+        if (e->zombie) { free_id(d, id); return; }
+        if (e->proxy) { e->proxy->id_deleted = true; return; }
     }
-    struct entry *e = &display->objects[id];
-    if (e->zombie) free_id(display, id);
-    else if (e->proxy) e->proxy->id_deleted = true;
-    else fprintf(stderr, "error: received delete_id for unknown id (%u)\n", id);
+    fprintf(stderr, "error: received delete_id for unknown id (%u)\n", id);
 }
-
-static int dispatch_one(struct wl_display *display) {
-    struct wire *wire = &display->wire;
-    uint32_t header[2];
-    memcpy(header, wire_peek(wire), sizeof(header));
+static int dispatch_one(struct wl_display *d) {
+    struct wire *w = &d->wire;
+    uint32_t header[2]; memcpy(header, wire_peek(w), sizeof(header));
     uint32_t id = header[0], opcode = header[1] & 0xffff, size = header[1] >> 16;
     if (size > WL_MAX_MESSAGE_SIZE) {
         fprintf(stderr, "Message length %u exceeds limit %d\n", size, WL_MAX_MESSAGE_SIZE);
-        errno = E2BIG;
-        return -1;
+        errno = E2BIG; return -1;
     }
-    if (wire_pending(wire) < size) return 0;
-    if (size < 8) {
-        errno = EINVAL;
-        return -1;
-    }
-    struct entry *e = lookup(display, id);
+    if (wire_pending(w) < size) return 0;
+    if (size < 8) { errno = EINVAL; return -1; }
+    struct entry *e = lookup(d, id);
     struct wl_proxy *proxy = e->proxy;
     if (!proxy) {
         if (e->zombie && opcode < (uint32_t)e->zombie->event_count) {
-            const char *signature = e->zombie->events[opcode].signature;
-            struct wire_arg arg;
-            int count = wire_arg_count(signature);
-            for (int i = 0; i < count; i++) {
-                signature = wire_next_arg(signature, &arg);
-                if (arg.type != 'h') continue;
-                int fd = wire_take_fd(wire);
-                if (fd >= 0) close(fd);
-            }
+            struct wire_sig zsig;
+            if (wire_parse_sig(e->zombie->events[opcode].signature, &zsig) >= 0)
+                for (int i = 0; i < zsig.count; i++)
+                    if (zsig.type[i] == 'h') { int fd = wire_take_fd(w); if (fd >= 0) close(fd); }
         }
-        wire_consume(wire, size);
+        wire_consume(w, size);
         return 1;
     }
     if (opcode >= (uint32_t)proxy->interface->event_count) {
         fprintf(stderr, "interface '%s' has no event %u\n", proxy->interface->name, opcode);
-        errno = EPROTO;
-        return -1;
+        errno = EPROTO; return -1;
     }
-    const struct wl_message *message = &proxy->interface->events[opcode];
+    const struct wl_message *m = &proxy->interface->events[opcode];
+    struct wire_sig sig;
+    if (wire_parse_sig(m->signature, &sig) < 0) { errno = EINVAL; return -1; }
     uint32_t copy[WL_MAX_MESSAGE_SIZE / 4];
-    memcpy(copy, wire_peek(wire), size);
-    wire_consume(wire, size);
-    union wl_argument args[WIRE_MAX_ARGS];
+    memcpy(copy, wire_peek(w), size); wire_consume(w, size);
+    union wl_argument args[WIRE_MAX_ARGS], raw[WIRE_MAX_ARGS];
     struct wl_array arrays[WIRE_MAX_ARGS];
-    int count = wire_decode(wire, copy, size, message, args, arrays);
-    if (count < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    union wl_argument raw[WIRE_MAX_ARGS];
-    memcpy(raw, args, sizeof(raw));
-    const char *signature = message->signature;
-    struct wire_arg arg;
+    int count = wire_decode(w, copy, size, &sig, args, arrays);
+    if (count < 0) { errno = EINVAL; return -1; }
+    if (debug_client) memcpy(raw, args, (size_t)count * sizeof(raw[0]));
     for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        if (arg.type == 'n') {
-            uint32_t created_id = args[i].u;
-            if (created_id < SERVER_ID_START) goto invalid;
-            uint32_t index = created_id - SERVER_ID_START;
-            if (index > display->server_count) goto invalid;
-            if (index == display->server_count) {
-                if (!grow((void **)&display->server_objects, &display->server_cap, index + 1,
-                        sizeof(*display->server_objects))) goto invalid;
-                display->server_objects[display->server_count++] = NULL;
+        if (sig.type[i] == 'n') {
+            uint32_t cid = args[i].u;
+            if (cid < SERVER_ID_START || cid - SERVER_ID_START > d->server_count) goto invalid;
+            uint32_t idx = cid - SERVER_ID_START;
+            if (idx == d->server_count) {
+                if (!wire_grow((void **)&d->server_objects, &d->server_cap, idx + 1, sizeof(*d->server_objects))) goto invalid;
+                d->server_objects[d->server_count++] = NULL;
             }
             struct wl_proxy *created = calloc(1, sizeof(*created));
             if (!created) goto invalid;
-            created->interface = message->types[i];
-            created->display = display;
-            created->version = proxy->version;
-            created->id = created_id;
-            display->server_objects[index] = created;
-            args[i].o = (struct wl_object *)created;
-        } else if (arg.type == 'o') {
-            uint32_t object = args[i].u;
-            struct entry *target = lookup(display, object);
-            if (object && !target->proxy && !target->zombie) {
-                fprintf(stderr, "unknown object (%u), message %s(%s)\n", object, message->name, message->signature);
+            *created = (struct wl_proxy){ .interface = m->types[i], .display = d, .version = proxy->version, .id = cid };
+            d->server_objects[idx] = created; args[i].o = (struct wl_object *)created;
+        } else if (sig.type[i] == 'o') {
+            uint32_t obj = args[i].u;
+            struct entry *t = lookup(d, obj);
+            if (obj && !t->proxy && !t->zombie) {
+                fprintf(stderr, "unknown object (%u), message %s(%s)\n", obj, m->name, m->signature);
                 goto invalid;
             }
-            if (target->proxy && message->types[i] && target->proxy->interface != message->types[i] &&
-                    strcmp(target->proxy->interface->name, message->types[i]->name)) {
-                fprintf(stderr, "invalid object (%u), type (%s), message %s(%s)\n", object,
-                    target->proxy->interface->name, message->name, message->signature);
+            if (t->proxy && m->types[i] && t->proxy->interface != m->types[i] &&
+                    strcmp(t->proxy->interface->name, m->types[i]->name)) {
+                fprintf(stderr, "invalid object (%u), type (%s), message %s(%s)\n", obj,
+                    t->proxy->interface->name, m->name, m->signature);
                 goto invalid;
             }
-            args[i].o = (struct wl_object *)target->proxy;
+            args[i].o = (struct wl_object *)t->proxy;
         }
     }
-    if (debug_client) wire_log(false, false, proxy->interface, proxy->id, message, raw, object_name, display);
-    if (proxy == &display->proxy) {
-        if (opcode == 0) protocol_error(display, (struct wl_proxy *)args[0].o, args[1].u, args[2].s);
-        else if (opcode == 1) delete_id(display, args[0].u);
+    if (debug_client) wire_log(false, false, proxy->interface, proxy->id, m, &sig, raw, object_name, d);
+    if (proxy == &d->proxy) {
+        if (opcode == 0) protocol_error(d, (struct wl_proxy *)args[0].o, args[1].u, args[2].s);
+        else if (opcode == 1) delete_id(d, args[0].u);
         return 1;
     }
-    void (* const *implementation)(void) = proxy->implementation;
-    if (!implementation) {
-        wire_close_fds(message, args, count);
-        return 1;
-    }
-    if (!implementation[opcode]) {
-        fprintf(stderr, "listener function for opcode %u of %s is NULL\n", opcode, proxy->interface->name);
-        abort();
-    }
-    wire_invoke(implementation[opcode], proxy->user_data, proxy, message, args);
+    void (* const *impl)(void) = proxy->implementation;
+    if (!impl) { wire_close_fds(&sig, args, count); return 1; }
+    if (!impl[opcode]) { fprintf(stderr, "listener function for opcode %u of %s is NULL\n", opcode, proxy->interface->name); abort(); }
+    wire_invoke(impl[opcode], proxy->user_data, proxy, &sig, args);
     return 1;
 invalid:
-    wire_close_fds(message, args, count);
-    errno = EINVAL;
-    return -1;
+    wire_close_fds(&sig, args, count); errno = EINVAL; return -1;
 }
-
-int wl_display_dispatch_pending(struct wl_display *display) {
-    if (display->last_error) {
-        errno = display->last_error;
-        return -1;
-    }
+int wl_display_dispatch_pending(struct wl_display *d) {
+    if (d->last_error) { errno = d->last_error; return -1; }
     int dispatched = 0;
-    while (wire_pending(&display->wire) >= 8) {
-        int r = dispatch_one(display);
-        if (r < 0) {
-            fatal(display, errno);
-            errno = display->last_error;
-            return -1;
-        }
-        if (r == 0) break;
+    while (wire_pending(&d->wire) >= 8) {
+        int r = dispatch_one(d);
+        if (r < 0) { fatal(d, errno); errno = d->last_error; return -1; }
+        if (!r) break;
         dispatched++;
-        if (display->last_error) {
-            errno = display->last_error;
-            return -1;
-        }
+        if (d->last_error) { errno = d->last_error; return -1; }
     }
     return dispatched;
 }
-
-static bool complete_pending(struct wl_display *display) {
-    uint32_t pending = wire_pending(&display->wire);
-    if (pending < 8) return false;
-    uint32_t header[2];
-    memcpy(header, wire_peek(&display->wire), sizeof(header));
-    return (header[1] >> 16) <= pending;
-}
-
-int wl_display_prepare_read(struct wl_display *display) {
-    if (complete_pending(display)) {
-        errno = EAGAIN;
-        return -1;
+int wl_display_prepare_read(struct wl_display *d) {
+    uint32_t pending = wire_pending(&d->wire);
+    if (pending >= 8) {
+        uint32_t h[2]; memcpy(h, wire_peek(&d->wire), sizeof(h));
+        if ((h[1] >> 16) <= pending) { errno = EAGAIN; return -1; }
     }
-    display->reading = true;
+    d->reading = true;
     return 0;
 }
+void wl_display_cancel_read(struct wl_display *d) { d->reading = false; }
 
-void wl_display_cancel_read(struct wl_display *display) {
-    display->reading = false;
-}
-
-int wl_display_read_events(struct wl_display *display) {
-    display->reading = false;
-    if (display->last_error) {
-        errno = display->last_error;
-        return -1;
-    }
-    int total = wire_read(&display->wire);
-    if (total == -1) {
-        if (errno == EAGAIN) return 0;
-        fatal(display, errno);
-        return -1;
-    }
-    if (total == 0) {
-        errno = EPIPE;
-        fatal(display, errno);
-        return -1;
-    }
+int wl_display_read_events(struct wl_display *d) {
+    d->reading = false;
+    if (d->last_error) { errno = d->last_error; return -1; }
+    int total = wire_read(&d->wire);
+    if (total == -1) { if (errno == EAGAIN) return 0; fatal(d, errno); return -1; }
+    if (total == 0) { errno = EPIPE; fatal(d, errno); return -1; }
     return 0;
 }
-
-int wl_display_flush(struct wl_display *display) {
-    if (display->last_error) {
-        errno = display->last_error;
-        return -1;
-    }
-    int ret = wire_flush(&display->wire);
-    if (ret < 0 && errno != EAGAIN && errno != EPIPE) fatal(display, errno);
+int wl_display_flush(struct wl_display *d) {
+    if (d->last_error) { errno = d->last_error; return -1; }
+    int ret = wire_flush(&d->wire);
+    if (ret < 0 && errno != EAGAIN && errno != EPIPE) fatal(d, errno);
     return ret;
 }
-
-int wl_display_dispatch(struct wl_display *display) {
-    if (wl_display_prepare_read(display) == -1) return wl_display_dispatch_pending(display);
+int wl_display_dispatch(struct wl_display *d) {
+    if (wl_display_prepare_read(d) == -1) return wl_display_dispatch_pending(d);
     int ret;
     for (;;) {
-        ret = wl_display_flush(display);
+        ret = wl_display_flush(d);
         if (ret != -1 || errno != EAGAIN) break;
-        struct pollfd pfd = { display->wire.fd, POLLOUT, 0 };
-        if (poll(&pfd, 1, -1) < 0 && errno != EINTR) {
-            wl_display_cancel_read(display);
-            return -1;
-        }
+        struct pollfd pfd = { d->wire.fd, POLLOUT, 0 };
+        if (poll(&pfd, 1, -1) < 0 && errno != EINTR) { wl_display_cancel_read(d); return -1; }
     }
-    if (ret < 0 && errno != EPIPE) {
-        wl_display_cancel_read(display);
-        return -1;
-    }
-    struct pollfd pfd = { display->wire.fd, POLLIN, 0 };
-    while (poll(&pfd, 1, -1) < 0) {
-        if (errno != EINTR) {
-            wl_display_cancel_read(display);
-            return -1;
-        }
-    }
-    if (wl_display_read_events(display) == -1) return -1;
-    return wl_display_dispatch_pending(display);
+    if (ret < 0 && errno != EPIPE) { wl_display_cancel_read(d); return -1; }
+    struct pollfd pfd = { d->wire.fd, POLLIN, 0 };
+    while (poll(&pfd, 1, -1) < 0) if (errno != EINTR) { wl_display_cancel_read(d); return -1; }
+    return wl_display_read_events(d) == -1 ? -1 : wl_display_dispatch_pending(d);
 }
-
-static void sync_done(void *data, struct wl_callback *callback, uint32_t serial) {
-    (void)serial;
-    *(int *)data = 1;
-    wl_callback_destroy(callback);
+static void sync_done(void *data, struct wl_callback *cb, uint32_t serial) {
+    (void)serial; *(int *)data = 1; wl_callback_destroy(cb);
 }
-
 static const struct wl_callback_listener sync_listener = { sync_done };
 
-int wl_display_roundtrip(struct wl_display *display) {
+int wl_display_roundtrip(struct wl_display *d) {
     int done = 0, ret = 0;
-    struct wl_callback *callback = wl_display_sync(display);
-    if (!callback) return -1;
-    wl_callback_add_listener(callback, &sync_listener, &done);
-    while (!done && ret >= 0) ret = wl_display_dispatch(display);
-    if (ret == -1 && !done) wl_callback_destroy(callback);
+    struct wl_callback *cb = wl_display_sync(d);
+    if (!cb) return -1;
+    wl_callback_add_listener(cb, &sync_listener, &done);
+    while (!done && ret >= 0) ret = wl_display_dispatch(d);
+    if (ret == -1 && !done) wl_callback_destroy(cb);
     return ret;
 }

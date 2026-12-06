@@ -612,8 +612,7 @@ static uint64_t ready_state(int epfd, const struct epoll_event *events, int got)
         if (ioctl(target, FIONREAD, &pending) == 0) hash = mix(hash, (uint64_t)pending);
         struct ucred peer;
         socklen_t peer_size = sizeof(peer);
-        if (pending > 0 && !getsockopt(target, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) &&
-                peer.pid == getpid()) {
+        if (pending > 0 && !getsockopt(target, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size)) {
             unsigned char head[64];
             long peeked = raw(SYS_recvfrom, target, (long)head, sizeof(head), MSG_PEEK | MSG_DONTWAIT, 0, 0);
             for (long c = 0; c < peeked; c++) hash = mix(hash, head[c]);
@@ -876,4 +875,40 @@ void glFlush(void) {
     }
     if (active && finish) finish();
     else if (flush) flush();
+}
+
+int32_t vkQueueSubmit(void *queue, uint32_t count, const void *submits, uint64_t fence) {
+    static int32_t (*real_submit)(void *, uint32_t, const void *, uint64_t);
+    static int32_t (*real_wait)(void *);
+    if (!real_submit) {
+        real_submit = (int32_t (*)(void *, uint32_t, const void *, uint64_t))dlsym(RTLD_NEXT, "vkQueueSubmit");
+        real_wait = (int32_t (*)(void *))dlsym(RTLD_NEXT, "vkQueueWaitIdle");
+    }
+    int32_t result = real_submit ? real_submit(queue, count, submits, fence) : -1;
+    if (active && result == 0 && real_wait) real_wait(queue);
+    return result;
+}
+
+int32_t vkQueueSubmit2(void *queue, uint32_t count, const void *submits, uint64_t fence) {
+    static int32_t (*real_submit)(void *, uint32_t, const void *, uint64_t);
+    static int32_t (*real_wait)(void *);
+    if (!real_submit) {
+        real_submit = (int32_t (*)(void *, uint32_t, const void *, uint64_t))dlsym(RTLD_NEXT, "vkQueueSubmit2");
+        real_wait = (int32_t (*)(void *))dlsym(RTLD_NEXT, "vkQueueWaitIdle");
+    }
+    int32_t result = real_submit ? real_submit(queue, count, submits, fence) : -1;
+    if (active && result == 0 && real_wait) real_wait(queue);
+    return result;
+}
+
+int32_t vkQueueSubmit2KHR(void *queue, uint32_t count, const void *submits, uint64_t fence) {
+    static int32_t (*real_submit)(void *, uint32_t, const void *, uint64_t);
+    static int32_t (*real_wait)(void *);
+    if (!real_submit) {
+        real_submit = (int32_t (*)(void *, uint32_t, const void *, uint64_t))dlsym(RTLD_NEXT, "vkQueueSubmit2KHR");
+        real_wait = (int32_t (*)(void *))dlsym(RTLD_NEXT, "vkQueueWaitIdle");
+    }
+    int32_t result = real_submit ? real_submit(queue, count, submits, fence) : -1;
+    if (active && result == 0 && real_wait) real_wait(queue);
+    return result;
 }

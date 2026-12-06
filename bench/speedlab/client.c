@@ -34,7 +34,7 @@ static struct xdg_toplevel *toplevel;
 static struct wl_callback *frame_callback;
 static struct buffer buffers[BUFFERS];
 static int width = 640, height = 480, pending_width, pending_height;
-static bool configured, closed, dirty;
+static bool configured, closed, dirty, announced;
 static uint32_t color = 0xff335577;
 static unsigned animate, frame_index;
 static unsigned typed;
@@ -163,6 +163,12 @@ static void xdg_configure(void *data, struct xdg_surface *surface_, uint32_t ser
     if (pending_height > 0) height = pending_height;
     configured = true;
     draw();
+    if (!announced) {
+        announced = true;
+        wl_display_flush(display);
+        printf("ready\n");
+        fflush(stdout);
+    }
 }
 
 static const struct xdg_surface_listener xdg_listener = { xdg_configure };
