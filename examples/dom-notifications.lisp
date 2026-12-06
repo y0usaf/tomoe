@@ -19,11 +19,11 @@
                :on-click (intern (format nil "DISMISS-~D" id) :keyword))))
 
 (defun dom-notifications--clicked (event)
-  (let ((name (and (eq (getf event :type) :ui) (symbol-name (getf event :command)))))
-    (when (and name (string-prefix-p "DISMISS-" name))
+  (let ((name (and (eq (getf event :type) :ui) (getf event :command))))
+    (when (and (stringp name) (>= (length name) 8) (string= "dismiss-" name :end2 8))
       (parse-integer name :start 8))))
 
-(define-extension "dom-notifications" (:reads (:services) :state nil) (snapshot state event)
+(define-extension "dom-notifications" (:reads (:services :ui) :state nil) (snapshot state event)
   (let* ((notes (getf (service-state snapshot :notifications) :notifications))
          (clicked (dom-notifications--clicked event))
          (swept (eq (getf event :name) :dom-notifications-sweep))
