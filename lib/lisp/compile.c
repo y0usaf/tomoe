@@ -1859,13 +1859,14 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
             if (!consp(clause))
                 return false;
             bool has_body = consp(CDR(clause));
-            if (!cc_emit_expr(cc, CAR(clause), !has_body && want_mv, false))
+            if (!cc_emit_expr(cc, CAR(clause), false, false))
                 return false;
             if (!has_body) {
+                if (want_mv)
+                    cc_emit(cc, INST(OP_MV1, 0, 0));
                 if (nend >= 128)
                     return false;
                 end_jmps[nend++] = cc_emit_jmp(cc, OP_JMP_NOT_NIL_KEEP);
-                cc_emit(cc, INST(OP_POP, 0, 0));
             } else {
                 int j_next = cc_emit_jmp(cc, OP_JMP_NIL);
                 if (!cc_emit_body(cc, CDR(clause), want_mv, tail))
