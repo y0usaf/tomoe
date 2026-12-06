@@ -566,6 +566,7 @@ struct calc_val {
     double px;
     double pct;
     bool is_number;
+    bool is_time;
 };
 
 struct calc_state {
@@ -705,28 +706,30 @@ static bool calc_parse_primary(struct calc_state *cs, struct calc_val *out) {
     size_t ust = cs->pos;
     if (cs->pos < cs->len && cs->s[cs->pos] == '%') {
         cs->pos++;
-        *out = (struct calc_val){ 0.0, num, false };
+        *out = (struct calc_val){ 0.0, num, false, false };
         return true;
     }
     while (cs->pos < cs->len && isalpha((unsigned char)cs->s[cs->pos])) cs->pos++;
     const char *u = cs->s + ust;
     size_t ul = cs->pos - ust;
     if (ul == 0) {
-        *out = (struct calc_val){ num, 0.0, true };
+        *out = (struct calc_val){ num, 0.0, true, false };
         return true;
     }
     double em = cs->ctx ? cs->ctx->font_size : 14.0;
     double rem = cs->ctx ? cs->ctx->root_font_size : 14.0;
     double vw = (cs->ctx && cs->ctx->doc) ? cs->ctx->doc->media.width : 1920.0;
     double vh = (cs->ctx && cs->ctx->doc) ? cs->ctx->doc->media.height : 1080.0;
-    if (css_strcaseeq_n(u, ul, "px")) { *out = (struct calc_val){ num, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "em")) { *out = (struct calc_val){ num * em, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "rem")) { *out = (struct calc_val){ num * rem, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "vw")) { *out = (struct calc_val){ num * vw * 0.01, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "vh")) { *out = (struct calc_val){ num * vh * 0.01, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "vmin")) { *out = (struct calc_val){ num * fmin(vw, vh) * 0.01, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "vmax")) { *out = (struct calc_val){ num * fmax(vw, vh) * 0.01, 0.0, false }; return true; }
-    if (css_strcaseeq_n(u, ul, "pt")) { *out = (struct calc_val){ num * (4.0 / 3.0), 0.0, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "px")) { *out = (struct calc_val){ num, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "em")) { *out = (struct calc_val){ num * em, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "rem")) { *out = (struct calc_val){ num * rem, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "vw")) { *out = (struct calc_val){ num * vw * 0.01, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "vh")) { *out = (struct calc_val){ num * vh * 0.01, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "vmin")) { *out = (struct calc_val){ num * fmin(vw, vh) * 0.01, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "vmax")) { *out = (struct calc_val){ num * fmax(vw, vh) * 0.01, 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "pt")) { *out = (struct calc_val){ num * (4.0 / 3.0), 0.0, false, false }; return true; }
+    if (css_strcaseeq_n(u, ul, "ms")) { *out = (struct calc_val){ num * 0.001, 0.0, false, true }; return true; }
+    if (css_strcaseeq_n(u, ul, "s")) { *out = (struct calc_val){ num, 0.0, false, true }; return true; }
     return false;
 }
 
@@ -779,6 +782,7 @@ static bool calc_parse_expr(struct calc_state *cs, struct calc_val *out) {
             out->pct -= rhs.pct;
         }
         out->is_number = out->is_number && rhs.is_number;
+        out->is_time = out->is_time || rhs.is_time;
     }
     return true;
 }
@@ -801,7 +805,7 @@ bool css_parse_len(const char *s, size_t len, const struct css_val_ctx *ctx,
     calc_ws(&cs);
     if (cs.pos != cs.len) return false;
 
-    if (v.is_number && fabs(v.px) > 1e-9) return false;
+    if (v.is_time || (v.is_number && fabs(v.px) > 1e-9)) return false;
     if (!isfinite(v.px) || !isfinite(v.pct)) return false;
     *out = (struct css_len){ (float)v.px, (float)v.pct, CSS_LEN_PX };
     return true;
@@ -809,12 +813,23 @@ bool css_parse_len(const char *s, size_t len, const struct css_val_ctx *ctx,
 
 double css_resolve_len(struct css_len l, double ref) {
     if (l.kind != CSS_LEN_PX) return 0.0;
+    if (l.pct == 0.0f || !isfinite(ref)) return (double)l.px;
     return (double)l.px + ref * ((double)l.pct * 0.01);
 }
 
 static bool parse_time_sec(const char *s, size_t len, float *sec_out) {
     trim_span(&s, &len);
     if (len == 0) return false;
+    if (memchr(s, '(', len) != NULL) {
+        struct calc_state cs = { s, len, 0, NULL, 0 };
+        struct calc_val v;
+        if (!calc_parse_primary(&cs, &v)) return false;
+        calc_ws(&cs);
+        if (cs.pos != cs.len || !isfinite(v.px)) return false;
+        if (!v.is_time && !(v.is_number && fabs(v.px) < 1e-12)) return false;
+        *sec_out = (float)v.px;
+        return true;
+    }
     char buf[64];
     if (len >= sizeof(buf)) return false;
     memcpy(buf, s, len); buf[len] = '\0';
@@ -1398,18 +1413,31 @@ static void apply_border_side(const char *s, size_t len, const struct css_val_ct
 }
 
 static void copy_font_family(struct css_style *st, const char *s, size_t len) {
-
-    const char *segs[2]; size_t slens[2];
-    if (split_comma(s, len, segs, slens, 2) == 0) return;
-    const char *f = segs[0]; size_t fl = slens[0];
-    trim_span(&f, &fl);
-    if (fl >= 2 && ((f[0] == '\'' && f[fl - 1] == '\'') || (f[0] == '"' && f[fl - 1] == '"'))) {
-        f++; fl -= 2;
+    const char *segs[8]; size_t slens[8];
+    size_t n = split_comma(s, len, segs, slens, 8);
+    if (n == 0) return;
+    char buf[CSS_MAX_FONT_LEN];
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *f = segs[i]; size_t fl = slens[i];
+        trim_span(&f, &fl);
+        if (fl >= 2 && ((f[0] == '\'' && f[fl - 1] == '\'') || (f[0] == '"' && f[fl - 1] == '"'))) {
+            f++; fl -= 2;
+        }
+        if (fl == 0) continue;
+        if (w > 0) {
+            if (w + 2 >= sizeof(buf)) break;
+            buf[w++] = ',';
+            buf[w++] = ' ';
+        }
+        if (w + fl >= sizeof(buf)) fl = sizeof(buf) - 1 - w;
+        if (fl == 0) break;
+        memcpy(buf + w, f, fl);
+        w += fl;
     }
-    if (fl == 0) return;
-    if (fl >= sizeof(st->font_family)) fl = sizeof(st->font_family) - 1;
-    memcpy(st->font_family, f, fl);
-    st->font_family[fl] = '\0';
+    if (w == 0) return;
+    buf[w] = '\0';
+    memcpy(st->font_family, buf, w + 1);
 }
 
 bool css_apply_decl(struct css_doc *doc, int32_t node_idx, struct css_style *st,
@@ -1797,14 +1825,22 @@ bool css_apply_decl(struct css_doc *doc, int32_t node_idx, struct css_style *st,
     case CSS_PROP_POINTER_EVENTS:
         st->pointer_events = css_strcaseeq_n(v, vlen, "none") ? 1 : 0;
         break;
-    case CSS_PROP_CURSOR:
-        if (css_strcaseeq_n(v, vlen, "pointer")) st->cursor = "pointer";
-        else if (css_strcaseeq_n(v, vlen, "text")) st->cursor = "text";
-        else if (css_strcaseeq_n(v, vlen, "not-allowed")) st->cursor = "not-allowed";
-        else if (css_strcaseeq_n(v, vlen, "grab")) st->cursor = "grab";
-        else if (css_strcaseeq_n(v, vlen, "move")) st->cursor = "move";
-        else st->cursor = "default";
+    case CSS_PROP_CURSOR: {
+        static const char *const cursors[] = {
+            "default", "context-menu", "help", "pointer", "progress", "wait",
+            "cell", "crosshair", "text", "vertical-text", "alias", "copy",
+            "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize",
+            "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize",
+            "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize",
+            "nwse-resize", "col-resize", "row-resize", "all-scroll",
+            "zoom-in", "zoom-out"
+        };
+        st->cursor = "default";
+        for (size_t ci = 0; ci < sizeof(cursors) / sizeof(cursors[0]); ci++) {
+            if (css_strcaseeq_n(v, vlen, cursors[ci])) { st->cursor = cursors[ci]; break; }
+        }
         break;
+    }
     case CSS_PROP_BACKDROP_FILTER: {
         if (css_strcaseeq_n(v, vlen, "none")) { st->backdrop_blur = 0.0f; break; }
         const char *t[6]; size_t tl[6];
@@ -2042,8 +2078,8 @@ bool css_apply_decl(struct css_doc *doc, int32_t node_idx, struct css_style *st,
         const char *segs[CSS_MAX_ANIMATIONS]; size_t slens[CSS_MAX_ANIMATIONS];
         size_t n = split_comma(v, vlen, segs, slens, CSS_MAX_ANIMATIONS);
         for (size_t i = 0; i < n && st->anim_count < CSS_MAX_ANIMATIONS; i++) {
-            const char *t[8]; size_t tl[8];
-            size_t tn = split_ws_tokens(segs[i], slens[i], t, tl, 8);
+            const char *t[12]; size_t tl[12];
+            size_t tn = split_ws_tokens(segs[i], slens[i], t, tl, 12);
             struct css_anim_spec sp;
             memset(&sp, 0, sizeof(sp));
             sp.iterations = 1.0f;

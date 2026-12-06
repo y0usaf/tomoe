@@ -35,7 +35,7 @@
 #define CSS_MAX_MATCHED_RULES   512
 #define CSS_MAX_INLINE_DECLS    64
 #define CSS_MAX_VAR_BUF         4096
-#define CSS_MAX_FONT_LEN        64
+#define CSS_MAX_FONT_LEN        128
 #define CSS_MAX_TEXT_SCRATCH    1024
 #define CSS_MAX_CLIP_DEPTH      32
 #define CSS_MAX_MEDIA_CONDS     8
@@ -845,6 +845,7 @@ struct css_doc {
     char var_buf_a[CSS_MAX_VAR_BUF];
     char var_buf_b[CSS_MAX_VAR_BUF];
     char text_scratch[CSS_MAX_TEXT_SCRATCH];
+    bool definite_w, definite_h;
     struct css_flex_item flex_scratch[CSS_MAX_FLEX_SCRATCH];
     struct css_sc_entry sc_scratch[CSS_MAX_NODES];
     uint8_t grid_occ[256 * 32];
@@ -887,9 +888,15 @@ bool css_doc_advance_anims(struct css_doc *doc, double now, double *next_deadlin
 const char *css_lookup_cprop(const struct css_doc *doc, int32_t node_idx,
     const char *name, size_t name_len, size_t *val_len_out);
 
-void css_layout_tree(struct css_doc *doc, double avail_w, double avail_h);
+void css_layout_tree(struct css_doc *doc, double avail_w, double avail_h,
+    bool definite_w, bool definite_h);
 void css_transform_text(const char *in, uint8_t text_transform, char *out, size_t cap);
-
+void css_format_font(const struct css_style *st, char *out, size_t cap);
+struct css_text_line { size_t start, len; double width; };
+size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
+    const char *font_desc, const char *txt, double max_w,
+    struct css_text_line *lines, size_t max_lines,
+    double *max_line_w_out, double *line_h_out, double *total_h_out);
 void css_mark_dirty(struct css_doc *doc, int32_t idx, uint32_t flags);
 
 #endif

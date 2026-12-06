@@ -23,28 +23,124 @@ void css_transform_text(const char *in, uint8_t text_transform, char *out, size_
     out[i] = '\0';
 }
 
+static const char *css_weight_name(int16_t w) {
+    if (w <= 0 || (w >= 380 && w <= 450)) return NULL;
+    if (w < 250) return "Thin";
+    if (w < 350) return "Light";
+    if (w < 380) return "SemiLight";
+    if (w <= 550) return "Medium";
+    if (w <= 650) return "SemiBold";
+    if (w <= 750) return "Bold";
+    if (w <= 850) return "ExtraBold";
+    return "Black";
+}
+
+void css_format_font(const struct css_style *st, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const char *fam = st->font_family[0] ? st->font_family : "sans";
+    const char *slant = st->font_style ? " italic" : "";
+    const char *wname = css_weight_name(st->font_weight);
+    if (wname)
+        snprintf(out, cap, "%s%s %s", fam, slant, wname);
+    else if (st->font_style)
+        snprintf(out, cap, "%s%s", fam, slant);
+    else
+        snprintf(out, cap, "%s", fam);
+}
+
+static void measure_span(struct css_doc *doc, const struct css_style *st,
+    const char *font_desc, const char *s, size_t len, double *w_out, double *h_out) {
+    if (len == 0) { *w_out = 0.0; *h_out = (double)st->line_height; return; }
+    char tmp[CSS_MAX_TEXT_SCRATCH];
+    if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+    memcpy(tmp, s, len);
+    tmp[len] = '\0';
+    if (doc->measure_text) {
+        doc->measure_text(doc->measure_ctx, tmp, font_desc,
+            st->font_size, st->line_height, w_out, h_out);
+    } else {
+        *w_out = (double)len * (double)st->font_size * 0.6;
+        *h_out = (double)st->line_height;
+    }
+}
+
+size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
+    const char *font_desc, const char *txt, double max_w,
+    struct css_text_line *lines, size_t max_lines,
+    double *max_line_w_out, double *line_h_out, double *total_h_out) {
+    size_t count = 0;
+    double max_lw = 0.0;
+    double single_h = (double)st->line_height;
+    if (!txt || !txt[0]) {
+        if (max_line_w_out) *max_line_w_out = 0.0;
+        if (line_h_out) *line_h_out = single_h;
+        if (total_h_out) *total_h_out = 0.0;
+        return 0;
+    }
+    bool do_wrap = (st->white_space == CSS_WS_NORMAL && max_w > 0.0 && isfinite(max_w));
+    size_t total_len = strlen(txt);
+    size_t pos = 0;
+    while (pos < total_len && count < max_lines) {
+        size_t para_end = pos;
+        while (para_end < total_len && txt[para_end] != '\n') para_end++;
+        size_t pstart = pos;
+        size_t plen = para_end - pstart;
+        double pw = 0.0, ph = 0.0;
+        measure_span(doc, st, font_desc, txt + pstart, plen, &pw, &ph);
+        if (ph > single_h) single_h = ph;
+        if (!do_wrap || plen == 0 || pw <= max_w + 0.5) {
+            if (lines) lines[count] = (struct css_text_line){ pstart, plen, pw };
+            count++;
+            if (pw > max_lw) max_lw = pw;
+        } else {
+            size_t cur = pstart;
+            while (cur < para_end && count < max_lines) {
+                while (cur < para_end && txt[cur] == ' ') cur++;
+                if (cur >= para_end) break;
+                size_t line_start = cur;
+                size_t best_end = cur;
+                double best_w = 0.0;
+                size_t scan = cur;
+                while (scan < para_end) {
+                    size_t wend = scan;
+                    while (wend < para_end && txt[wend] != ' ') wend++;
+                    double cw = 0.0, ch = 0.0;
+                    measure_span(doc, st, font_desc, txt + line_start, wend - line_start, &cw, &ch);
+                    if (ch > single_h) single_h = ch;
+                    if (cw <= max_w + 0.5 || best_end == line_start) {
+                        best_end = wend;
+                        best_w = cw;
+                        scan = wend;
+                        while (scan < para_end && txt[scan] == ' ') scan++;
+                    } else {
+                        break;
+                    }
+                }
+                if (lines) lines[count] = (struct css_text_line){ line_start, best_end - line_start, best_w };
+                count++;
+                if (best_w > max_lw) max_lw = best_w;
+                cur = best_end;
+                while (cur < para_end && txt[cur] == ' ') cur++;
+            }
+        }
+        pos = (para_end < total_len) ? (para_end + 1) : total_len;
+    }
+    if (max_line_w_out) *max_line_w_out = max_lw;
+    if (line_h_out) *line_h_out = single_h;
+    if (total_h_out) *total_h_out = (double)count * single_h;
+    return count;
+}
+
 static void measure_text_raw(struct css_doc *doc, const struct css_style *st,
     const char *text, double max_w, double *w_out, double *h_out) {
     if (!text || !text[0]) { *w_out = 0.0; *h_out = 0.0; return; }
     css_transform_text(text, st->text_transform, doc->text_scratch, sizeof(doc->text_scratch));
-    const char *t = doc->text_scratch;
-    double w = 0.0, h = 0.0;
-    if (doc->measure_text) {
-        doc->measure_text(doc->measure_ctx, t, st->font_family,
-            st->font_size, st->line_height, &w, &h);
-    } else {
-        w = (double)strlen(t) * (double)st->font_size * 0.6;
-        h = (double)st->line_height;
-    }
-
-    if (st->white_space == CSS_WS_NORMAL && max_w > 0.0 && isfinite(max_w) && w > max_w) {
-        int lines = (int)ceil(w / max_w);
-        if (lines < 1) lines = 1;
-        w = max_w;
-        h = (double)lines * (double)st->line_height;
-    }
-    *w_out = w;
-    *h_out = h;
+    char font_desc[CSS_MAX_FONT_LEN + 32];
+    css_format_font(st, font_desc, sizeof(font_desc));
+    double lw = 0.0, lh = 0.0, th = 0.0;
+    css_wrap_text(doc, st, font_desc, doc->text_scratch, max_w, NULL, 64, &lw, &lh, &th);
+    *w_out = lw;
+    *h_out = th;
 }
 
 static double border_pad_x(const struct css_style *st, double cb_w) {
@@ -105,8 +201,8 @@ static void measure_intrinsic(struct css_doc *doc, int32_t idx,
     double bpx = border_pad_x(st, cb_w);
     double bpy = border_pad_y(st, cb_w);
 
-    bool has_w = (st->width.kind == CSS_LEN_PX);
-    bool has_h = (st->height.kind == CSS_LEN_PX);
+    bool has_w = (st->width.kind == CSS_LEN_PX) && (st->width.pct == 0.0f || isfinite(avail_w));
+    bool has_h = (st->height.kind == CSS_LEN_PX) && (st->height.pct == 0.0f || isfinite(avail_h));
     double w = has_w ? resolve_border_size(st->width, cb_w, bpx, st->box_sizing) : 0.0;
     double h = has_h ? resolve_border_size(st->height, cb_h, bpy, st->box_sizing) : 0.0;
 
@@ -381,9 +477,22 @@ static void layout_flex(struct css_doc *doc, int32_t idx,
         total_cross += lcross;
     }
 
+    double min_cross = 0.0;
+    if (!cross_def) {
+        struct css_len mc = is_row ? st->min_height : st->min_width;
+        double mc_ref = is_row ? doc->avail_h : doc->avail_w;
+        double mc_bp = is_row ? border_pad_y(st, doc->avail_w) : border_pad_x(st, doc->avail_w);
+        if (mc.kind == CSS_LEN_PX && (mc.pct == 0.0f || isfinite(mc_ref))) {
+            double v = resolve_border_size(mc, mc_ref, mc_bp, st->box_sizing) - mc_bp;
+            if (v > min_cross) min_cross = v;
+        }
+    }
     double container_main = main_def ? main_avail : max_line_main;
-    double container_cross = cross_def ? cross_avail : total_cross;
-
+    double container_cross = cross_def ? cross_avail : fmax(total_cross, min_cross);
+    if (num_lines == 1 && !cross_def && container_cross > line_cross[0]) {
+        line_cross[0] = container_cross;
+        total_cross = container_cross;
+    }
     double cross_rem = container_cross - total_cross;
     double line_y_cursor = 0.0;
     double extra_line_gap = 0.0;
@@ -802,10 +911,11 @@ static void layout_node(struct css_doc *doc, int32_t idx,
     bool has_h = def_h;
     if (def_w) {
         w = fixed_w;
-    } else if (st->width.kind == CSS_LEN_PX) {
+    } else if (st->width.kind == CSS_LEN_PX && (st->width.pct == 0.0f || isfinite(avail_w))) {
         w = resolve_border_size(st->width, avail_w, bpx, st->box_sizing);
         has_w = true;
-    } else if (st->display == CSS_DISP_BLOCK || st->display == CSS_DISP_FLEX || st->display == CSS_DISP_GRID) {
+    } else if (isfinite(avail_w) &&
+               (st->display == CSS_DISP_BLOCK || st->display == CSS_DISP_FLEX || st->display == CSS_DISP_GRID)) {
         double ml = css_resolve_len(st->margin[3], avail_w);
         double mr = css_resolve_len(st->margin[1], avail_w);
         w = fmax(bpx, avail_w - ml - mr);
@@ -819,7 +929,7 @@ static void layout_node(struct css_doc *doc, int32_t idx,
 
     if (def_h) {
         h = fixed_h;
-    } else if (st->height.kind == CSS_LEN_PX) {
+    } else if (st->height.kind == CSS_LEN_PX && (st->height.pct == 0.0f || isfinite(avail_h))) {
         h = resolve_border_size(st->height, avail_h, bpy, st->box_sizing);
         has_h = true;
     } else if (st->aspect_ratio > 0.0f && has_w) {
@@ -906,12 +1016,33 @@ static void layout_node(struct css_doc *doc, int32_t idx,
     n->layout_valid = true;
 }
 
-void css_layout_tree(struct css_doc *doc, double avail_w, double avail_h) {
+void css_layout_tree(struct css_doc *doc, double avail_w, double avail_h,
+    bool definite_w, bool definite_h) {
     doc->stats.relaid_last = 0;
     doc->avail_w = avail_w;
     doc->avail_h = avail_h;
+    doc->definite_w = definite_w;
+    doc->definite_h = definite_h;
     doc->has_layout_size = true;
     if (doc->root < 0) return;
-    layout_node(doc, doc->root, 0.0, 0.0, avail_w, avail_h, false, false, 0, 0, 0, 0);
-    layout_abs_pass(doc, doc->root, 0.0, 0.0, avail_w, avail_h, 0, 0);
+    const struct css_style *rst = &doc->nodes[doc->root].effective;
+    double ref_w = isfinite(avail_w) ? avail_w : doc->media.width;
+    double ml = css_resolve_len(rst->margin[3], ref_w);
+    double mr = css_resolve_len(rst->margin[1], ref_w);
+    double mt = css_resolve_len(rst->margin[0], ref_w);
+    double mb = css_resolve_len(rst->margin[2], ref_w);
+    double pass_w = definite_w ? avail_w : INFINITY;
+    double pass_h = definite_h ? fmax(0.0, avail_h - mt - mb) : INFINITY;
+    layout_node(doc, doc->root, ml, mt, pass_w, pass_h,
+        false, definite_h, 0, definite_h ? pass_h : 0, 0, 0);
+    if (!definite_w && isfinite(avail_w) && avail_w > 0.0 &&
+        doc->nodes[doc->root].w + ml + mr > avail_w + 0.5) {
+        double clamped_w = fmax(0.0, avail_w - ml - mr);
+        doc->nodes[doc->root].dirty |= CSS_DIRTY_LAYOUT;
+        layout_node(doc, doc->root, ml, mt, avail_w, pass_h,
+            true, definite_h, clamped_w, definite_h ? pass_h : 0, 0, 0);
+    }
+    layout_abs_pass(doc, doc->root, 0.0, 0.0,
+        definite_w ? avail_w : (doc->nodes[doc->root].x + doc->nodes[doc->root].w + mr),
+        definite_h ? avail_h : (doc->nodes[doc->root].y + doc->nodes[doc->root].h + mb), 0, 0);
 }
