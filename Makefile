@@ -72,7 +72,9 @@ LIB_OBJECTS = $(patsubst lib/%.c,build/obj/lib/%.o,$(filter-out lib/wayland/%,$(
 WAYLAND_CORE = build/obj/lib/wayland/wire.o build/obj/wayland-protocol.o
 WAYLAND_SERVER = $(WAYLAND_CORE) build/obj/lib/wayland/loop.o build/obj/lib/wayland/server.o build/obj/lib/wayland/shm.o
 WAYLAND_CLIENT = $(WAYLAND_CORE) build/obj/lib/wayland/client.o
-NATIVE = $(patsubst native/%.c,build/obj/%.o,$(wildcard native/*.c)) $(LIB_OBJECTS) $(NAMES:%=build/obj/%-protocol.o) $(WAYLAND_SERVER) build/obj/lib/wayland/client.o
+CSS_OBJECTS = $(patsubst native/css/%.c,build/obj/css-%.o,$(wildcard native/css/*.c))
+UI_SHEETS = share/ui/ua.css share/ui/kit.css share/ui/theme-dark.css share/ui/theme-light.css
+NATIVE = $(patsubst native/%.c,build/obj/%.o,$(wildcard native/*.c)) $(CSS_OBJECTS) $(LIB_OBJECTS) $(NAMES:%=build/obj/%-protocol.o) $(WAYLAND_SERVER) build/obj/lib/wayland/client.o
 CFLAGS_CODE = $(OPT) $(LTO) $(CPU)
 CFLAGS_BASE = $(CFLAGS_CODE) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter
 CFLAGS_NATIVE = $(CFLAGS_BASE) -DTOMOE_VERSION='"$(VERSION)"' -DTOMOE_PATH_PREFIX='"$(PATH_PREFIX)"' -Ibuild -Inative $(LIB_INCLUDE) $(shell $(PKG_CONFIG) --cflags $(LIBS))
@@ -128,6 +130,22 @@ build/tomoe: $(NATIVE) $(SUPPORT:%=build/%.o)
 
 build/obj/%.o: native/%.c $(wildcard native/*.h) $(LIB_HEADERS) $(HEADERS) | build/obj
 	$(CC) $(CFLAGS_NATIVE) -c $< -o $@
+
+build/obj/css-parse.o: build/ui_sheets.h
+
+build/obj/css-%.o: native/css/%.c $(wildcard native/css/*.h) | build/obj
+	$(CC) $(CFLAGS_BASE) -DCSS_HAS_BUILTIN_SHEETS -Ibuild -Inative/css -c $< -o $@
+
+build/ui_sheets.h: $(UI_SHEETS) | build
+	@rm -f $@.tmp
+	@for f in $(UI_SHEETS); do \
+		sym=$$(basename "$$f" .css | tr '-' '_'); \
+		printf 'static const unsigned char css_builtin_%s_data[] = {\n' "$$sym" >> $@.tmp; \
+		od -An -v -tx1 "$$f" | awk '{ for (i = 1; i <= NF; i++) printf "0x%s,", $$i; if (NF) printf "\n" }' >> $@.tmp; \
+		printf '0x00 };\n' >> $@.tmp; \
+		printf 'static const size_t css_builtin_%s_len = sizeof(css_builtin_%s_data) - 1;\n' "$$sym" "$$sym" >> $@.tmp; \
+	done
+	@mv $@.tmp $@
 
 SHADER_SOURCES = $(wildcard native/shaders/*.vert native/shaders/*.frag native/shaders/*.comp)
 # Fragment shaders that discard: glslang turns discard into OpDemoteToHelperInvocation for
