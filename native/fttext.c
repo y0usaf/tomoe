@@ -1328,43 +1328,44 @@ static struct fte_glyph *fte_glyph_get(struct fte_scaled *scaled, unsigned glyph
     return entry;
 }
 
-static void fte_matrix_transform(const struct fte_matrix *m, double *x, double *y)
-{
-    double nx = m->xx * (*x) + m->xy * (*y) + m->x0;
-    double ny = m->yx * (*x) + m->yy * (*y) + m->y0;
-    *x = nx;
-    *y = ny;
-}
-
 static void fte_draw_glyph(uint32_t *pixels, int stride, int width, int height,
     struct fte_rect clip, const struct fte_glyph *glyph, int left, int top, uint32_t colour)
 {
     if (!glyph || glyph->failed || !glyph->data) return;
-    for (int j = 0; j < glyph->height; j++) {
-        int dy = top + j;
-        if (dy < clip.y0 || dy >= clip.y1 || dy < 0 || dy >= height) continue;
-        uint32_t *dst = pixels + (size_t)dy * (size_t)stride;
-        int start = left < clip.x0 ? clip.x0 : left;
-        if (start < 0) start = 0;
-        int end = left + glyph->width;
-        if (end > clip.x1) end = clip.x1;
-        if (end > width) end = width;
-        if (glyph->bpp == 4) {
+    int y0 = clip.y0 > 0 ? clip.y0 : 0;
+    int y1 = clip.y1 < height ? clip.y1 : height;
+    int j0 = y0 - top; if (j0 < 0) j0 = 0;
+    int j1 = y1 - top; if (j1 > glyph->height) j1 = glyph->height;
+    int start = left < clip.x0 ? clip.x0 : left;
+    if (start < 0) start = 0;
+    int end = left + glyph->width;
+    if (end > clip.x1) end = clip.x1;
+    if (end > width) end = width;
+    if (j0 >= j1 || start >= end) return;
+    if (glyph->bpp == 4) {
+        for (int j = j0; j < j1; j++) {
+            uint32_t *dst = pixels + (size_t)(top + j) * (size_t)stride;
             const uint32_t *row = (const uint32_t *)((const uint8_t *)glyph->data +
                 (size_t)j * (size_t)glyph->stride);
-            if (glyph->component)
-                for (int x = start; x < end; x++)
-                    dst[x] = dp_component_over(dst[x], colour, row[x - left]);
-            else
-                for (int x = start; x < end; x++)
-                    dst[x] = dp_masked_over(dst[x], row[x - left], 255);
-        } else {
-            const uint8_t *row = (const uint8_t *)glyph->data +
-                (size_t)j * (size_t)glyph->stride;
+            if (glyph->component) {
+                for (int x = start; x < end; x++) {
+                    uint32_t m = row[x - left];
+                    if (m) dst[x] = dp_component_over(dst[x], colour, m);
+                }
+            } else {
+                for (int x = start; x < end; x++) {
+                    uint32_t s = row[x - left];
+                    if (s) dst[x] = dp_masked_over(dst[x], s, 255);
+                }
+            }
+        }
+    } else {
+        for (int j = j0; j < j1; j++) {
+            uint32_t *dst = pixels + (size_t)(top + j) * (size_t)stride;
+            const uint8_t *row = (const uint8_t *)glyph->data + (size_t)j * (size_t)glyph->stride;
             for (int x = start; x < end; x++) {
                 uint8_t mask = row[x - left];
-                if (!mask) continue;
-                dst[x] = dp_masked_over(dst[x], colour, mask);
+                if (mask) dst[x] = dp_masked_over(dst[x], colour, mask);
             }
         }
     }
@@ -2910,8 +2911,8 @@ static void fte_fill_rect_ctm(uint32_t *pixels, int stride, struct fte_rect clip
     const struct fte_matrix *ctm, double x0, double y0, double x1, double y1, uint32_t colour)
 {
     double ax = x0, ay = y0, bx = x1, by = y1;
-    fte_matrix_transform(ctm, &ax, &ay);
-    fte_matrix_transform(ctm, &bx, &by);
+    fte_matrix_transform_point(ctm, &ax, &ay);
+    fte_matrix_transform_point(ctm, &bx, &by);
     double rx0 = fmax(fmin(ax, bx), (double)clip.x0);
     double ry0 = fmax(fmin(ay, by), (double)clip.y0);
     double rx1 = fmin(fmax(ax, bx), (double)clip.x1);
@@ -3014,20 +3015,15 @@ static void fte_draw_run(uint32_t *pixels, int stride, int width, int height,
     if (!pending) return;
     size_t count = 0;
     double reach_x = (double)width + 1048576.0, reach_y = (double)height + 1048576.0;
-    for (int pass = 0; pass < 2; pass++)
+    struct fte_glyph *table = scaled->glyphs;
     for (size_t k = 0; k < n; k++) {
         const struct fte_shaped_glyph *sg = &gs[k];
         if (sg->blank) continue;
         double dx = sg->x, dy = sg->y;
-        fte_matrix_transform(ctm, &dx, &dy);
+        fte_matrix_transform_point(ctm, &dx, &dy);
         if (!(dx > -1048576.0 && dx < reach_x && dy > -1048576.0 && dy < reach_y)) continue;
-        if (pass == 0) {
-            fte_glyph_get(scaled, sg->glyph_id, (unsigned)fte_phase(dx), (unsigned)fte_phase(dy),
-                colour);
-            continue;
-        }
-        struct fte_glyph *entry = fte_glyph_lookup(scaled, fte_glyph_key(scaled, sg->glyph_id,
-            (unsigned)fte_phase(dx), (unsigned)fte_phase(dy), colour));
+        struct fte_glyph *entry = fte_glyph_get(scaled, sg->glyph_id,
+            (unsigned)fte_phase(dx), (unsigned)fte_phase(dy), colour);
         if (!entry || entry->failed || !entry->data) continue;
         pending[count++] = (struct fte_pending){ entry, dx, dy, false, 0, 0, 0, 0 };
         struct fte_pending *pg = &pending[count - 1];
@@ -3036,6 +3032,27 @@ static void fte_draw_run(uint32_t *pixels, int stride, int width, int height,
         if (m && m->valid) {
             fte_glyph_device_box(scaled, m, dx, dy, &pg->x1, &pg->y1, &pg->x2, &pg->y2);
             pg->boxed = true;
+        }
+    }
+    if (scaled->glyphs != table) {
+        count = 0;
+        for (size_t k = 0; k < n; k++) {
+            const struct fte_shaped_glyph *sg = &gs[k];
+            if (sg->blank) continue;
+            double dx = sg->x, dy = sg->y;
+            fte_matrix_transform_point(ctm, &dx, &dy);
+            if (!(dx > -1048576.0 && dx < reach_x && dy > -1048576.0 && dy < reach_y)) continue;
+            struct fte_glyph *entry = fte_glyph_lookup(scaled, fte_glyph_key(scaled, sg->glyph_id,
+                (unsigned)fte_phase(dx), (unsigned)fte_phase(dy), colour));
+            if (!entry || entry->failed || !entry->data) continue;
+            pending[count++] = (struct fte_pending){ entry, dx, dy, false, 0, 0, 0, 0 };
+            struct fte_pending *pg = &pending[count - 1];
+            if (entry->color) continue;
+            struct fte_metric *m = fte_metric_get(base, sg->glyph_id);
+            if (m && m->valid) {
+                fte_glyph_device_box(scaled, m, dx, dy, &pg->x1, &pg->y1, &pg->x2, &pg->y2);
+                pg->boxed = true;
+            }
         }
     }
     bool have = false, overlap = false;
@@ -3077,7 +3094,9 @@ static void fte_draw_run(uint32_t *pixels, int stride, int width, int height,
         for (size_t k = 0; k < count; k++)
             if (!pending[k].entry->color) component = pending[k].entry->component;
         size_t pitch = (size_t)(mw > 0 ? mw : 0) * (component ? 4 : 1);
-        unsigned char *mask = mw > 0 && mh > 0 ? calloc((size_t)mh, pitch) : NULL;
+        unsigned char stack_mask[4096];
+        size_t bytes = mw > 0 && mh > 0 ? (size_t)mh * pitch : 0;
+        unsigned char *mask = bytes ? (bytes <= sizeof(stack_mask) ? memset(stack_mask, 0, bytes) : calloc((size_t)mh, pitch)) : NULL;
         if (mask) {
             for (size_t k = 0; k < count; k++) {
                 const struct fte_glyph *entry = pending[k].entry;
@@ -3085,20 +3104,24 @@ static void fte_draw_run(uint32_t *pixels, int stride, int width, int height,
                 if (!component && entry->bpp != 1) continue;
                 int left = fte_position(pending[k].x) - entry->off_x;
                 int top = fte_position(pending[k].y) - entry->off_y;
-                for (int j = 0; j < entry->height; j++) {
-                    int my = top + j - box.y0;
-                    if (my < 0 || my >= mh) continue;
-                    unsigned char *dst = mask + (size_t)my * pitch;
+                int j0 = box.y0 - top; if (j0 < 0) j0 = 0;
+                int j1 = box.y1 - top; if (j1 > entry->height) j1 = entry->height;
+                int ix0 = box.x0 - left; if (ix0 < 0) ix0 = 0;
+                int ix1 = box.x1 - left; if (ix1 > entry->width) ix1 = entry->width;
+                if (j0 >= j1 || ix0 >= ix1) continue;
+                for (int j = j0; j < j1; j++) {
+                    unsigned char *dst = mask + (size_t)(top + j - box.y0) * pitch;
                     const uint8_t *src = (const uint8_t *)entry->data + (size_t)j * (size_t)entry->stride;
-                    for (int ix = 0; ix < entry->width; ix++) {
-                        int mx = left + ix - box.x0;
-                        if (mx < 0 || mx >= mw) continue;
-                        if (component) {
-                            uint32_t *dw = (uint32_t *)dst;
-                            dw[mx] = dp_component_add(dw[mx], ((const uint32_t *)src)[ix]);
-                        } else {
-                            unsigned sum = dst[mx] + src[ix];
-                            dst[mx] = (unsigned char)(sum > 255 ? 255 : sum);
+                    if (component) {
+                        uint32_t *dw = (uint32_t *)dst + (left - box.x0);
+                        const uint32_t *sw = (const uint32_t *)src;
+                        for (int ix = ix0; ix < ix1; ix++)
+                            if (sw[ix]) dw[ix] = dp_component_add(dw[ix], sw[ix]);
+                    } else {
+                        unsigned char *db = dst + (left - box.x0);
+                        for (int ix = ix0; ix < ix1; ix++) {
+                            unsigned sum = db[ix] + src[ix];
+                            db[ix] = (unsigned char)(sum > 255 ? 255 : sum);
                         }
                     }
                 }
@@ -3106,16 +3129,20 @@ static void fte_draw_run(uint32_t *pixels, int stride, int width, int height,
             for (int py = box.y0; py < box.y1; py++) {
                 const unsigned char *row = mask + (size_t)(py - box.y0) * pitch;
                 uint32_t *dst = pixels + (size_t)py * (size_t)stride;
-                for (int px = box.x0; px < box.x1; px++) {
-                    if (component) {
-                        dst[px] = dp_component_over(dst[px], colour, ((const uint32_t *)row)[px - box.x0]);
-                    } else {
+                if (component) {
+                    const uint32_t *rw = (const uint32_t *)row;
+                    for (int px = box.x0; px < box.x1; px++) {
+                        uint32_t mv = rw[px - box.x0];
+                        if (mv) dst[px] = dp_component_over(dst[px], colour, mv);
+                    }
+                } else {
+                    for (int px = box.x0; px < box.x1; px++) {
                         uint8_t mv = row[px - box.x0];
                         if (mv) dst[px] = dp_masked_over(dst[px], colour, mv);
                     }
                 }
             }
-            free(mask);
+            if (mask != stack_mask) free(mask);
         } else if (mw > 0 && mh > 0) {
             for (size_t k = 0; k < count; k++)
                 if (!pending[k].entry->color)

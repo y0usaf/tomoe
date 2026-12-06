@@ -6,1606 +6,829 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FIXED_BITS 8
 #define FIXED_ONE 256
 #define MAGIC_FIXED 26388279066624.0
-#define FIXED_FRAC_MASK 0xff
 #define TOLERANCE 0.1
 
-void dp_polygon_init(struct dp_polygon *polygon)
-{
-    memset(polygon, 0, sizeof(*polygon));
-    polygon->status = PX_STATUS_SUCCESS;
-    polygon->extents.p1.x = INT32_MAX;
-    polygon->extents.p1.y = INT32_MAX;
-    polygon->extents.p2.x = INT32_MIN;
-    polygon->extents.p2.y = INT32_MIN;
+void dp_polygon_init(struct dp_polygon *p) {
+    memset(p, 0, sizeof(*p));
+    p->status = PX_STATUS_SUCCESS;
+    p->extents = (px_box_t){ { INT32_MAX, INT32_MAX }, { INT32_MIN, INT32_MIN } };
 }
 
-void dp_polygon_set_limit(struct dp_polygon *polygon, px_box_t limit)
-{
-    polygon->limit = limit;
-    polygon->has_limit = 1;
-    polygon->limits = &polygon->limit;
-    polygon->num_limits = 1;
+void dp_polygon_set_limit(struct dp_polygon *p, px_box_t limit) {
+    p->limit = limit;
+    p->has_limit = 1;
+    p->limits = &p->limit;
+    p->num_limits = 1;
 }
 
-void dp_polygon_fini(struct dp_polygon *polygon)
-{
-    free(polygon->edges);
-    polygon->edges = NULL;
-    polygon->count = polygon->capacity = 0;
+void dp_polygon_fini(struct dp_polygon *p) {
+    free(p->edges);
+    p->edges = NULL;
+    p->count = p->capacity = 0;
 }
 
-struct filler {
-    struct dp_polygon *polygon;
-    struct dpoint current, last_move;
-};
+static inline int32_t i32_max(int32_t a, int32_t b) { return a > b ? a : b; }
+static inline int32_t i32_min(int32_t a, int32_t b) { return a < b ? a : b; }
+static inline int fixed_floor(int32_t f) { return f >= 0 ? (f >> 8) : -(((-f - 1) >> 8)) - 1; }
+static inline int fixed_ceil(int32_t f) { return f > 0 ? (((f - 1) >> 8) + 1) : -((int32_t)(-((uint32_t)f) >> 8)); }
 
-static int fixed_floor(int32_t f)
-{
-    if (f >= 0) return f >> 8;
-    return -(((-f - 1) >> 8)) - 1;
-}
-
-static int fixed_ceil(int32_t f)
-{
-    if (f > 0) return ((f - 1) >> 8) + 1;
-    return -((int32_t)(-((uint32_t)f) >> 8));
-}
-
-int32_t dp_fixed_from_double(double d)
-{
-    union { double d; int32_t i[2]; } u;
-    u.d = d + MAGIC_FIXED;
+int32_t dp_fixed_from_double(double d) {
+    union { double d; int32_t i[2]; } u = { .d = d + MAGIC_FIXED };
     return u.i[0];
 }
 
-double dp_fixed_to_double(int32_t f)
-{
-    return (double)f / FIXED_ONE;
-}
+double dp_fixed_to_double(int32_t f) { return (double)f / FIXED_ONE; }
 
-static int32_t fixed_mul_div_floor(int32_t a, int32_t b, int32_t c)
-{
-    return (int32_t)(((int64_t)a * (int64_t)b) / (int64_t)c);
-}
-
-static int32_t edge_x_for_y(const px_point_t *p1, const px_point_t *p2, int32_t y)
-{
+static inline int32_t edge_x_for_y(const px_point_t *p1, const px_point_t *p2, int32_t y) {
     if (y == p1->y) return p1->x;
     if (y == p2->y) return p2->x;
-    int32_t x = p1->x;
     int32_t dy = p2->y - p1->y;
-    if (dy != 0)
-        x += fixed_mul_div_floor(y - p1->y, p2->x - p1->x, dy);
-    return x;
+    return dy ? p1->x + (int32_t)(((int64_t)(y - p1->y) * (p2->x - p1->x)) / dy) : p1->x;
 }
 
-static int32_t edge_y_for_x(const px_point_t *p1, const px_point_t *p2, int32_t x)
-{
+static inline int32_t edge_y_for_x(const px_point_t *p1, const px_point_t *p2, int32_t x) {
     if (x == p1->x) return p1->y;
     if (x == p2->x) return p2->y;
-    int32_t y = p1->y;
     int32_t dx = p2->x - p1->x;
-    if (dx != 0)
-        y += fixed_mul_div_floor(x - p1->x, p2->y - p1->y, dx);
-    return y;
+    return dx ? p1->y + (int32_t)(((int64_t)(x - p1->x) * (p2->y - p1->y)) / dx) : p1->y;
 }
 
-static bool point_in_box(const px_box_t *box, const px_point_t *p)
-{
-    return box->p1.x <= p->x && p->x <= box->p2.x &&
-        box->p1.y <= p->y && p->y <= box->p2.y;
-}
-
-static bool spline_intersects(const px_point_t *a, const px_point_t *b,
-    const px_point_t *c, const px_point_t *d, const px_box_t *box)
-{
-    if (point_in_box(box, a) || point_in_box(box, b) ||
-        point_in_box(box, c) || point_in_box(box, d))
-        return true;
-    px_box_t bounds;
-    bounds.p1 = bounds.p2 = *a;
-    const px_point_t *points[3] = { b, c, d };
-    for (int i = 0; i < 3; i++) {
-        if (points[i]->x < bounds.p1.x) bounds.p1.x = points[i]->x;
-        if (points[i]->y < bounds.p1.y) bounds.p1.y = points[i]->y;
-        if (points[i]->x > bounds.p2.x) bounds.p2.x = points[i]->x;
-        if (points[i]->y > bounds.p2.y) bounds.p2.y = points[i]->y;
+static void polygon_add_edges(struct dp_polygon *p, px_point_t p1, px_point_t p2,
+                              int32_t top, int32_t bottom, int dir) {
+    if (p->count == p->capacity) {
+        int cap = p->capacity ? p->capacity * 2 : 64;
+        struct dp_edge *e = realloc(p->edges, (size_t)cap * sizeof(*e));
+        if (!e) { p->status = PX_STATUS_NO_MEMORY; return; }
+        p->edges = e; p->capacity = cap;
     }
-    if (bounds.p2.x <= box->p1.x || bounds.p1.x >= box->p2.x ||
-        bounds.p2.y <= box->p1.y || bounds.p1.y >= box->p2.y)
-        return false;
-    return true;
-}
-
-static bool polygon_grow(struct dp_polygon *polygon)
-{
-    int capacity = polygon->capacity ? polygon->capacity * 2 : 64;
-    struct dp_edge *edges = realloc(polygon->edges, (size_t)capacity * sizeof(*edges));
-    if (!edges) {
-        polygon->status = PX_STATUS_NO_MEMORY;
-        return false;
+    p->edges[p->count++] = (struct dp_edge){ p1, p2, top, bottom, dir };
+    if (top < p->extents.p1.y) p->extents.p1.y = top;
+    if (bottom > p->extents.p2.y) p->extents.p2.y = bottom;
+    if (p1.x < p->extents.p1.x || p2.x < p->extents.p1.x) {
+        int32_t x = edge_x_for_y(&p1, &p2, top), xb = edge_x_for_y(&p1, &p2, bottom);
+        if (xb < x) x = xb;
+        if (x < p->extents.p1.x) p->extents.p1.x = x;
     }
-    polygon->edges = edges;
-    polygon->capacity = capacity;
-    return true;
-}
-
-static void polygon_add_edges(struct dp_polygon *polygon, px_point_t p1, px_point_t p2,
-    int32_t top, int32_t bottom, int dir)
-{
-    if (polygon->count == polygon->capacity && !polygon_grow(polygon)) return;
-    struct dp_edge *edge = &polygon->edges[polygon->count++];
-    edge->p1 = p1;
-    edge->p2 = p2;
-    edge->top = top;
-    edge->bottom = bottom;
-    edge->dir = dir;
-
-    if (top < polygon->extents.p1.y) polygon->extents.p1.y = top;
-    if (bottom > polygon->extents.p2.y) polygon->extents.p2.y = bottom;
-    if (p1.x < polygon->extents.p1.x || p1.x > polygon->extents.p2.x) {
-        int32_t x = p1.x;
-        if (top != p1.y) x = edge_x_for_y(&p1, &p2, top);
-        if (x < polygon->extents.p1.x) polygon->extents.p1.x = x;
-        if (x > polygon->extents.p2.x) polygon->extents.p2.x = x;
-    }
-    if (p2.x < polygon->extents.p1.x || p2.x > polygon->extents.p2.x) {
-        int32_t x = p2.x;
-        if (bottom != p2.y) x = edge_x_for_y(&p1, &p2, bottom);
-        if (x < polygon->extents.p1.x) polygon->extents.p1.x = x;
-        if (x > polygon->extents.p2.x) polygon->extents.p2.x = x;
+    if (p1.x > p->extents.p2.x || p2.x > p->extents.p2.x) {
+        int32_t x = edge_x_for_y(&p1, &p2, top), xb = edge_x_for_y(&p1, &p2, bottom);
+        if (xb > x) x = xb;
+        if (x > p->extents.p2.x) p->extents.p2.x = x;
     }
 }
 
-static void polygon_add_clipped_edge(struct dp_polygon *polygon,
-    const px_point_t *p1, const px_point_t *p2, int32_t top, int32_t bottom, int dir)
-{
-    const px_box_t *limits = &polygon->limit;
-    if (top >= limits->p2.y) return;
-    if (bottom <= limits->p1.y) return;
-
-    px_point_t bot_left = { limits->p1.x, limits->p2.y };
-    px_point_t top_right = { limits->p2.x, limits->p1.y };
-    int32_t top_y = top > limits->p1.y ? top : limits->p1.y;
-    int32_t bot_y = bottom < limits->p2.y ? bottom : limits->p2.y;
+static void polygon_add_clipped_edge(struct dp_polygon *p, const px_point_t *p1,
+                                     const px_point_t *p2, int32_t top, int32_t bottom, int dir) {
+    const px_box_t *lim = &p->limit;
+    if (top >= lim->p2.y || bottom <= lim->p1.y) return;
+    px_point_t bot_left = { lim->p1.x, lim->p2.y }, top_right = { lim->p2.x, lim->p1.y };
+    int32_t top_y = top > lim->p1.y ? top : lim->p1.y;
+    int32_t bot_y = bottom < lim->p2.y ? bottom : lim->p2.y;
     int32_t pleft = p1->x < p2->x ? p1->x : p2->x;
     int32_t pright = p1->x > p2->x ? p1->x : p2->x;
 
-    if (limits->p1.x <= pleft && pright <= limits->p2.x) {
-        polygon_add_edges(polygon, *p1, *p2, top_y, bot_y, dir);
-    } else if (pright <= limits->p1.x) {
-        polygon_add_edges(polygon, limits->p1, bot_left, top_y, bot_y, dir);
-    } else if (limits->p2.x <= pleft) {
-        polygon_add_edges(polygon, top_right, limits->p2, top_y, bot_y, dir);
+    if (lim->p1.x <= pleft && pright <= lim->p2.x) {
+        polygon_add_edges(p, *p1, *p2, top_y, bot_y, dir);
+    } else if (pright <= lim->p1.x) {
+        polygon_add_edges(p, lim->p1, bot_left, top_y, bot_y, dir);
+    } else if (lim->p2.x <= pleft) {
+        polygon_add_edges(p, top_right, lim->p2, top_y, bot_y, dir);
     } else {
-        bool top_left_to_bottom_right = (p1->x <= p2->x) == (p1->y <= p2->y);
-        int32_t left_y, right_y;
-        if (top_left_to_bottom_right) {
-            if (pleft >= limits->p1.x) left_y = top_y;
-            else {
-                left_y = edge_y_for_x(p1, p2, limits->p1.x);
-                if (edge_x_for_y(p1, p2, left_y) < limits->p1.x) left_y++;
-            }
-            left_y = left_y < bot_y ? left_y : bot_y;
-            if (top_y < left_y) {
-                polygon_add_edges(polygon, limits->p1, bot_left, top_y, left_y, dir);
-                top_y = left_y;
-            }
-            if (pright <= limits->p2.x) right_y = bot_y;
-            else {
-                right_y = edge_y_for_x(p1, p2, limits->p2.x);
-                if (edge_x_for_y(p1, p2, right_y) > limits->p2.x) right_y--;
-            }
-            right_y = right_y > top_y ? right_y : top_y;
-            if (bot_y > right_y) {
-                polygon_add_edges(polygon, top_right, limits->p2, right_y, bot_y, dir);
-                bot_y = right_y;
-            }
+        int32_t ly, ry;
+        if ((p1->x <= p2->x) == (p1->y <= p2->y)) {
+            if (pleft >= lim->p1.x) ly = top_y;
+            else { ly = edge_y_for_x(p1, p2, lim->p1.x); if (edge_x_for_y(p1, p2, ly) < lim->p1.x) ly++; }
+            if (ly > bot_y) ly = bot_y;
+            if (top_y < ly) { polygon_add_edges(p, lim->p1, bot_left, top_y, ly, dir); top_y = ly; }
+            if (pright <= lim->p2.x) ry = bot_y;
+            else { ry = edge_y_for_x(p1, p2, lim->p2.x); if (edge_x_for_y(p1, p2, ry) > lim->p2.x) ry--; }
+            if (ry < top_y) ry = top_y;
+            if (bot_y > ry) { polygon_add_edges(p, top_right, lim->p2, ry, bot_y, dir); bot_y = ry; }
         } else {
-            if (pright <= limits->p2.x) right_y = top_y;
-            else {
-                right_y = edge_y_for_x(p1, p2, limits->p2.x);
-                if (edge_x_for_y(p1, p2, right_y) > limits->p2.x) right_y++;
-            }
-            right_y = right_y < bot_y ? right_y : bot_y;
-            if (top_y < right_y) {
-                polygon_add_edges(polygon, top_right, limits->p2, top_y, right_y, dir);
-                top_y = right_y;
-            }
-            if (pleft >= limits->p1.x) left_y = bot_y;
-            else {
-                left_y = edge_y_for_x(p1, p2, limits->p1.x);
-                if (edge_x_for_y(p1, p2, left_y) < limits->p1.x) left_y--;
-            }
-            left_y = left_y > top_y ? left_y : top_y;
-            if (bot_y > left_y) {
-                polygon_add_edges(polygon, limits->p1, bot_left, left_y, bot_y, dir);
-                bot_y = left_y;
-            }
+            if (pright <= lim->p2.x) ry = top_y;
+            else { ry = edge_y_for_x(p1, p2, lim->p2.x); if (edge_x_for_y(p1, p2, ry) > lim->p2.x) ry++; }
+            if (ry > bot_y) ry = bot_y;
+            if (top_y < ry) { polygon_add_edges(p, top_right, lim->p2, top_y, ry, dir); top_y = ry; }
+            if (pleft >= lim->p1.x) ly = bot_y;
+            else { ly = edge_y_for_x(p1, p2, lim->p1.x); if (edge_x_for_y(p1, p2, ly) < lim->p1.x) ly--; }
+            if (ly < top_y) ly = top_y;
+            if (bot_y > ly) { polygon_add_edges(p, lim->p1, bot_left, ly, bot_y, dir); bot_y = ly; }
         }
-        if (top_y != bot_y) polygon_add_edges(polygon, *p1, *p2, top_y, bot_y, dir);
+        if (top_y != bot_y) polygon_add_edges(p, *p1, *p2, top_y, bot_y, dir);
     }
 }
 
-void dp_polygon_add_edge(struct dp_polygon *polygon, px_point_t p1, px_point_t p2, int dir)
-{
-    if (polygon->status != PX_STATUS_SUCCESS) return;
-    if (p1.y == p2.y) return;
-    if (p1.y > p2.y) {
-        px_point_t t = p1;
-        p1 = p2;
-        p2 = t;
-        dir = -dir;
-    }
-    if (polygon->has_limit) {
-        if (p2.y <= polygon->limit.p1.y) return;
-        if (p1.y >= polygon->limit.p2.y) return;
-        polygon_add_clipped_edge(polygon, &p1, &p2, p1.y, p2.y, dir);
+void dp_polygon_add_edge(struct dp_polygon *p, px_point_t p1, px_point_t p2, int dir) {
+    if (p->status != PX_STATUS_SUCCESS || p1.y == p2.y) return;
+    if (p1.y > p2.y) { px_point_t t = p1; p1 = p2; p2 = t; dir = -dir; }
+    if (p->has_limit) {
+        if (p2.y <= p->limit.p1.y || p1.y >= p->limit.p2.y) return;
+        polygon_add_clipped_edge(p, &p1, &p2, p1.y, p2.y, dir);
     } else {
-        polygon_add_edges(polygon, p1, p2, p1.y, p2.y, dir);
+        polygon_add_edges(p, p1, p2, p1.y, p2.y, dir);
     }
 }
 
-void dp_polygon_add_line(struct dp_polygon *polygon, px_point_t p1, px_point_t p2,
-    int32_t top, int32_t bottom, int dir)
-{
-    if (polygon->status != PX_STATUS_SUCCESS) return;
-    if (p1.y == p2.y) return;
-    if (bottom <= top) return;
-    if (polygon->has_limit) {
-        if (p2.y <= polygon->limit.p1.y) return;
-        if (p1.y >= polygon->limit.p2.y) return;
-        polygon_add_clipped_edge(polygon, &p1, &p2, top, bottom, dir);
+struct filler { struct dp_polygon *polygon; struct dpoint current, last_move; };
+
+static void filler_line_to(struct filler *f, struct dpoint pt) {
+    dp_polygon_add_edge(f->polygon, (px_point_t){ f->current.x, f->current.y },
+                        (px_point_t){ pt.x, pt.y }, 1);
+    f->current = pt;
+}
+
+static void filler_close(struct filler *f) { filler_line_to(f, f->last_move); }
+
+static void filler_move_to(struct filler *f, struct dpoint pt) {
+    filler_close(f);
+    f->current = f->last_move = pt;
+}
+
+static cairo_status_t filler_spline_cb(void *closure, const cairo_point_t *pt, const cairo_slope_t *slope) {
+    (void)slope;
+    filler_line_to(closure, (struct dpoint){ pt->x, pt->y });
+    return CAIRO_STATUS_SUCCESS;
+}
+
+static void filler_curve_to(struct filler *f, const px_point_t *p1,
+                            const px_point_t *p2, const px_point_t *p3) {
+    cairo_point_t a = { f->current.x, f->current.y };
+    if (f->polygon->has_limit && !_cairo_spline_intersects(&a, p1, p2, p3, &f->polygon->limit)) {
+        filler_line_to(f, (struct dpoint){ p3->x, p3->y });
+        return;
+    }
+    cairo_spline_t spline;
+    if (!_cairo_spline_init(&spline, filler_spline_cb, f, &a, p1, p2, p3)) {
+        filler_line_to(f, (struct dpoint){ p3->x, p3->y });
+        return;
+    }
+    (void)_cairo_spline_decompose(&spline, TOLERANCE);
+    f->current = (struct dpoint){ p3->x, p3->y };
+}
+
+void dpath_init(struct dpath *p) {
+    memset(p, 0, sizeof(*p));
+    p->stroke_is_rectilinear = p->fill_is_rectilinear = 1;
+}
+
+void dpath_fini(struct dpath *p) { free(p->ops); p->ops = NULL; p->count = p->capacity = 0; }
+
+static void extents_add(struct dpath *p, int32_t x, int32_t y) {
+    if (!p->has_extents) { p->min = p->max = (struct dpoint){ x, y }; p->has_extents = true; return; }
+    if (x < p->min.x) p->min.x = x;
+    if (y < p->min.y) p->min.y = y;
+    if (x > p->max.x) p->max.x = x;
+    if (y > p->max.y) p->max.y = y;
+}
+
+static void find_extremes(double a, double b, double c, double *t, int *n) {
+    if (a == 0) {
+        if (b != 0) { double t0 = -c / (2 * b); if (t0 > 0 && t0 < 1) t[(*n)++] = t0; }
     } else {
-        polygon_add_edges(polygon, p1, p2, top, bottom, dir);
-    }
-}
-
-static void filler_close(struct filler *filler)
-{
-    dp_polygon_add_edge(filler->polygon,
-        (px_point_t){ filler->current.x, filler->current.y },
-        (px_point_t){ filler->last_move.x, filler->last_move.y }, 1);
-    filler->current = filler->last_move;
-}
-
-static void filler_line_to(struct filler *filler, struct dpoint point)
-{
-    dp_polygon_add_edge(filler->polygon,
-        (px_point_t){ filler->current.x, filler->current.y },
-        (px_point_t){ point.x, point.y }, 1);
-    filler->current = point;
-}
-
-static void filler_move_to(struct filler *filler, struct dpoint point)
-{
-    filler_close(filler);
-    filler->current = point;
-    filler->last_move = point;
-}
-
-static void spline_add_point(struct filler *filler, const px_point_t *point,
-    const px_point_t *knot, struct dpoint *last)
-{
-    (void)knot;
-    if (last->x == point->x && last->y == point->y) return;
-    *last = (struct dpoint){ point->x, point->y };
-    filler_line_to(filler, *last);
-}
-
-static void lerp_half(const px_point_t *a, const px_point_t *b, px_point_t *result)
-{
-    result->x = a->x + ((b->x - a->x) >> 1);
-    result->y = a->y + ((b->y - a->y) >> 1);
-}
-
-struct spline_knots { px_point_t a, b, c, d; };
-
-static void de_casteljau(struct spline_knots *s1, struct spline_knots *s2)
-{
-    px_point_t ab, bc, cd, abbc, bccd, final;
-    lerp_half(&s1->a, &s1->b, &ab);
-    lerp_half(&s1->b, &s1->c, &bc);
-    lerp_half(&s1->c, &s1->d, &cd);
-    lerp_half(&ab, &bc, &abbc);
-    lerp_half(&bc, &cd, &bccd);
-    lerp_half(&abbc, &bccd, &final);
-    s2->a = final;
-    s2->b = bccd;
-    s2->c = cd;
-    s2->d = s1->d;
-    s1->b = ab;
-    s1->c = abbc;
-    s1->d = final;
-}
-
-static double spline_error_squared(const struct spline_knots *knots)
-{
-    double bdx = dp_fixed_to_double(knots->b.x - knots->a.x);
-    double bdy = dp_fixed_to_double(knots->b.y - knots->a.y);
-    double cdx = dp_fixed_to_double(knots->c.x - knots->a.x);
-    double cdy = dp_fixed_to_double(knots->c.y - knots->a.y);
-
-    if (knots->a.x != knots->d.x || knots->a.y != knots->d.y) {
-        double dx = dp_fixed_to_double(knots->d.x - knots->a.x);
-        double dy = dp_fixed_to_double(knots->d.y - knots->a.y);
-        double v = dx * dx + dy * dy;
-        double u = bdx * dx + bdy * dy;
-        if (u <= 0) {
-        } else if (u >= v) {
-            bdx -= dx;
-            bdy -= dy;
-        } else {
-            bdx -= u / v * dx;
-            bdy -= u / v * dy;
-        }
-        u = cdx * dx + cdy * dy;
-        if (u <= 0) {
-        } else if (u >= v) {
-            cdx -= dx;
-            cdy -= dy;
-        } else {
-            cdx -= u / v * dx;
-            cdy -= u / v * dy;
+        double d = b * b - a * c;
+        if (d > 0) {
+            double sq = sqrt(d), t0 = (-b - sq) / a, t1 = (-b + sq) / a;
+            if (t0 > 0 && t0 < 1) t[(*n)++] = t0;
+            if (t1 > 0 && t1 < 1) t[(*n)++] = t1;
+        } else if (d == 0) {
+            double t0 = -b / a;
+            if (t0 > 0 && t0 < 1) t[(*n)++] = t0;
         }
     }
-    double berr = bdx * bdx + bdy * bdy;
-    double cerr = cdx * cdx + cdy * cdy;
-    return berr > cerr ? berr : cerr;
 }
 
-static void spline_decompose_into(struct spline_knots *s1, double tolerance_squared,
-    struct filler *filler, struct dpoint *last)
-{
-    if (spline_error_squared(s1) < tolerance_squared) {
-        spline_add_point(filler, &s1->a, &s1->b, last);
-        return;
-    }
-    struct spline_knots s2;
-    de_casteljau(s1, &s2);
-    spline_decompose_into(s1, tolerance_squared, filler, last);
-    spline_decompose_into(&s2, tolerance_squared, filler, last);
-}
-
-static void spline_decompose(const px_point_t *a, const px_point_t *b,
-    const px_point_t *c, const px_point_t *d, double tolerance,
-    struct filler *filler)
-{
-    px_point_t end = *d;
-    struct spline_knots s1 = { *a, *b, *c, *d };
-    struct dpoint last = { s1.a.x, s1.a.y };
-    spline_decompose_into(&s1, tolerance * tolerance, filler, &last);
-    spline_add_point(filler, &end, &end, &last);
-}
-
-static void filler_curve_to(struct filler *filler, const px_point_t *p1,
-    const px_point_t *p2, const px_point_t *p3)
-{
-    if (filler->polygon->has_limit &&
-        !spline_intersects((const px_point_t *)&filler->current, p1, p2, p3,
-            &filler->polygon->limit)) {
-        filler_line_to(filler, (struct dpoint){ p3->x, p3->y });
-        return;
-    }
-    bool a_is_b = filler->current.x == p1->x && filler->current.y == p1->y;
-    bool c_is_d = p2->x == p3->x && p2->y == p3->y;
-    bool b_is_d = p1->x == p3->x && p1->y == p3->y;
-    if ((a_is_b && c_is_d) || (c_is_d && b_is_d)) {
-        filler_line_to(filler, (struct dpoint){ p3->x, p3->y });
-        return;
-    }
-    px_point_t a = { filler->current.x, filler->current.y };
-    spline_decompose(&a, p1, p2, p3, TOLERANCE, filler);
-    filler->current = (struct dpoint){ p3->x, p3->y };
-}
-
-void dpath_init(struct dpath *path)
-{
-    memset(path, 0, sizeof(*path));
-    path->stroke_is_rectilinear = 1;
-    path->fill_is_rectilinear = 1;
-}
-
-void dpath_fini(struct dpath *path)
-{
-    free(path->ops);
-    path->ops = NULL;
-    path->count = path->capacity = 0;
-}
-
-static void extents_add(struct dpath *path, int32_t x, int32_t y)
-{
-    if (!path->has_extents) {
-        path->min = (struct dpoint){ x, y };
-        path->max = path->min;
-        path->has_extents = true;
-        return;
-    }
-    if (x < path->min.x) path->min.x = x;
-    if (y < path->min.y) path->min.y = y;
-    if (x > path->max.x) path->max.x = x;
-    if (y > path->max.y) path->max.y = y;
-}
-
-static void extents_add_curve(struct dpath *path, const struct dpoint *p0,
-    const struct dpoint *p1, const struct dpoint *p2, const struct dpoint *p3)
-{
+static void extents_add_curve(struct dpath *p, const struct dpoint *p0,
+                              const struct dpoint *p1, const struct dpoint *p2, const struct dpoint *p3) {
     double x0 = dp_fixed_to_double(p0->x), y0 = dp_fixed_to_double(p0->y);
     double x1 = dp_fixed_to_double(p1->x), y1 = dp_fixed_to_double(p1->y);
     double x2 = dp_fixed_to_double(p2->x), y2 = dp_fixed_to_double(p2->y);
     double x3 = dp_fixed_to_double(p3->x), y3 = dp_fixed_to_double(p3->y);
     double t[4];
-    int count = 0;
-    double a, b, c;
-#define FIND_EXTREMES(a, b, c) do { \
-    if ((a) == 0) { if ((b) != 0) { double t0 = -(c) / (2 * (b)); if (t0 > 0 && t0 < 1) t[count++] = t0; } } \
-    else { \
-        double b2 = (b) * (b); \
-        double delta = b2 - (a) * (c); \
-        if (delta > 0) { \
-            double sq = sqrt(delta); \
-            double t0 = (-(b) - sq) / (a); \
-            double t1 = (-(b) + sq) / (a); \
-            if (t0 > 0 && t0 < 1) t[count++] = t0; \
-            if (t1 > 0 && t1 < 1) t[count++] = t1; \
-        } else if (delta == 0) { \
-            double t0 = -(b) / (a); \
-            if (t0 > 0 && t0 < 1) t[count++] = t0; \
-        } \
-    } } while (0)
-    a = -x0 + 3 * x1 - 3 * x2 + x3;
-    b = x0 - 2 * x1 + x2;
-    c = -x0 + x1;
-    FIND_EXTREMES(a, b, c);
-    a = -y0 + 3 * y1 - 3 * y2 + y3;
-    b = y0 - 2 * y1 + y2;
-    c = -y0 + y1;
-    FIND_EXTREMES(a, b, c);
-#undef FIND_EXTREMES
-    extents_add(path, p0->x, p0->y);
-    extents_add(path, p3->x, p3->y);
-    for (int i = 0; i < count; i++) {
+    int n = 0;
+    find_extremes(-x0 + 3 * x1 - 3 * x2 + x3, x0 - 2 * x1 + x2, -x0 + x1, t, &n);
+    find_extremes(-y0 + 3 * y1 - 3 * y2 + y3, y0 - 2 * y1 + y2, -y0 + y1, t, &n);
+    extents_add(p, p0->x, p0->y);
+    extents_add(p, p3->x, p3->y);
+    for (int i = 0; i < n; i++) {
         double tt = t[i], u = 1 - tt;
         double x = x0 * u * u * u + 3 * x1 * tt * u * u + 3 * x2 * tt * tt * u + x3 * tt * tt * tt;
         double y = y0 * u * u * u + 3 * y1 * tt * u * u + 3 * y2 * tt * tt * u + y3 * tt * tt * tt;
-        extents_add(path, dp_fixed_from_double(x), dp_fixed_from_double(y));
+        extents_add(p, dp_fixed_from_double(x), dp_fixed_from_double(y));
     }
 }
 
-static void path_append(struct dpath *path, int op, const struct dpoint *points, int count)
-{
-    if (path->failed) return;
-    if (path->count == path->capacity) {
-        int capacity = path->capacity ? path->capacity * 2 : 64;
-        struct dpath_op_entry *ops = realloc(path->ops, (size_t)capacity * sizeof(*ops));
-        if (!ops) {
-            path->failed = true;
-            return;
-        }
-        path->ops = ops;
-        path->capacity = capacity;
+static void path_append(struct dpath *p, int op, const struct dpoint *pts, int n) {
+    if (p->failed) return;
+    if (p->count == p->capacity) {
+        int cap = p->capacity ? p->capacity * 2 : 64;
+        struct dpath_op_entry *ops = realloc(p->ops, (size_t)cap * sizeof(*ops));
+        if (!ops) { p->failed = true; return; }
+        p->ops = ops; p->capacity = cap;
     }
-    struct dpath_op_entry *entry = &path->ops[path->count++];
-    entry->op = op;
-    for (int i = 0; i < count; i++) entry->p[i] = points[i];
+    struct dpath_op_entry *e = &p->ops[p->count++];
+    e->op = op;
+    for (int i = 0; i < n; i++) e->p[i] = pts[i];
 }
 
-static void path_move_to_apply(struct dpath *path)
-{
-    if (!path->needs_move) return;
-    path->needs_move = false;
-    path->last_move = path->current;
-    struct dpoint p = path->current;
-    extents_add(path, p.x, p.y);
-    path_append(path, DP_MOVE, &p, 1);
+static void path_move_to_apply(struct dpath *p) {
+    if (!p->needs_move) return;
+    p->needs_move = false;
+    p->last_move = p->current;
+    extents_add(p, p->current.x, p->current.y);
+    path_append(p, DP_MOVE, &p->current, 1);
 }
 
-static void path_move_to(struct dpath *path, int32_t x, int32_t y)
-{
-    dp_new_sub_path(path);
-    path->has_current = true;
-    path->current = (struct dpoint){ x, y };
-    path->last_move = path->current;
+static void path_move_to(struct dpath *p, int32_t x, int32_t y) {
+    dp_new_sub_path(p);
+    p->has_current = true;
+    p->current = p->last_move = (struct dpoint){ x, y };
 }
 
-static void path_line_to_fixed(struct dpath *path, int32_t x, int32_t y)
-{
-    if (path->failed) return;
-    if (!path->has_current) {
-        path_move_to(path, x, y);
+static void path_line_to_fixed(struct dpath *p, int32_t x, int32_t y) {
+    if (p->failed) return;
+    if (!p->has_current) { path_move_to(p, x, y); return; }
+    path_move_to_apply(p);
+    if (p->failed) return;
+    if (p->count > 0 && p->ops[p->count - 1].op != DP_MOVE && x == p->current.x && y == p->current.y) return;
+    if (p->stroke_is_rectilinear) p->stroke_is_rectilinear = p->current.x == x || p->current.y == y;
+    p->fill_is_rectilinear &= p->stroke_is_rectilinear;
+    struct dpoint pt = { x, y };
+    extents_add(p, pt.x, pt.y);
+    path_append(p, DP_LINE, &pt, 1);
+    p->current = pt;
+}
+
+void dp_new_sub_path(struct dpath *p) {
+    if (p->failed) return;
+    if (!p->needs_move) {
+        p->fill_is_rectilinear = p->current.x == p->last_move.x || p->current.y == p->last_move.y;
+        p->needs_move = true;
+    }
+    p->has_current = false;
+}
+
+void dp_move_to(struct dpath *p, double x, double y) {
+    if (!p->failed) path_move_to(p, dp_fixed_from_double(x), dp_fixed_from_double(y));
+}
+
+void dp_line_to(struct dpath *p, double x, double y) {
+    if (!p->failed) path_line_to_fixed(p, dp_fixed_from_double(x), dp_fixed_from_double(y));
+}
+
+void dp_curve_to(struct dpath *p, double x0, double y0, double x1, double y1, double x2, double y2) {
+    if (p->failed) return;
+    int32_t fx0 = dp_fixed_from_double(x0), fy0 = dp_fixed_from_double(y0);
+    int32_t fx1 = dp_fixed_from_double(x1), fy1 = dp_fixed_from_double(y1);
+    int32_t fx2 = dp_fixed_from_double(x2), fy2 = dp_fixed_from_double(y2);
+    if (p->current.x == fx2 && p->current.y == fy2 &&
+        fx1 == fx2 && fx0 == fx2 && fy1 == fy2 && fy0 == fy2) {
+        path_line_to_fixed(p, fx2, fy2);
         return;
     }
-    path_move_to_apply(path);
-    if (path->failed) return;
-    if (path->count > 0 && path->ops[path->count - 1].op != DP_MOVE &&
-        x == path->current.x && y == path->current.y)
-        return;
-    if (path->stroke_is_rectilinear)
-        path->stroke_is_rectilinear = path->current.x == x || path->current.y == y;
-    path->fill_is_rectilinear &= path->stroke_is_rectilinear;
-    struct dpoint p = { x, y };
-    extents_add(path, p.x, p.y);
-    path_append(path, DP_LINE, &p, 1);
-    path->current = p;
-}
-
-void dp_new_sub_path(struct dpath *path)
-{
-    if (path->failed) return;
-    if (!path->needs_move) {
-        path->fill_is_rectilinear = path->current.x == path->last_move.x ||
-            path->current.y == path->last_move.y;
-        path->needs_move = true;
-    }
-    path->has_current = false;
-}
-
-void dp_move_to(struct dpath *path, double x, double y)
-{
-    if (path->failed) return;
-    path_move_to(path, dp_fixed_from_double(x), dp_fixed_from_double(y));
-}
-
-void dp_line_to(struct dpath *path, double x, double y)
-{
-    if (path->failed) return;
-    path_line_to_fixed(path, dp_fixed_from_double(x), dp_fixed_from_double(y));
-}
-
-static int32_t penultimate_x(const struct dpath *path, int32_t fallback)
-{
-    if (path->count < 2) return fallback;
-    const struct dpath_op_entry *prev = &path->ops[path->count - 2];
-    int count = prev->op == DP_CURVE ? 3 : 1;
-    return prev->p[count - 1].x;
-}
-
-static int32_t penultimate_y(const struct dpath *path, int32_t fallback)
-{
-    if (path->count < 2) return fallback;
-    const struct dpath_op_entry *prev = &path->ops[path->count - 2];
-    int count = prev->op == DP_CURVE ? 3 : 1;
-    return prev->p[count - 1].y;
-}
-
-static void path_drop_line(struct dpath *path)
-{
-    if (path->count > 0 && path->ops[path->count - 1].op == DP_LINE) path->count--;
-}
-
-static void path_curve_to_fixed(struct dpath *path, int32_t x0, int32_t y0,
-    int32_t x1, int32_t y1, int32_t x2, int32_t y2)
-{
-    if (path->failed) return;
-    if (path->current.x == x2 && path->current.y == y2) {
-        if (x1 == x2 && x0 == x2 && y1 == y2 && y0 == y2) {
-            path_line_to_fixed(path, x2, y2);
-            return;
+    if (!p->has_current) path_move_to(p, fx0, fy0);
+    path_move_to_apply(p);
+    if (p->failed) return;
+    if (p->count > 0 && p->ops[p->count - 1].op == DP_LINE) {
+        struct dpoint prev_pt = p->current;
+        if (p->count >= 2) {
+            const struct dpath_op_entry *prev = &p->ops[p->count - 2];
+            prev_pt = prev->p[prev->op == DP_CURVE ? 2 : 0];
         }
+        if (prev_pt.x == p->current.x && prev_pt.y == p->current.y) p->count--;
     }
-    if (!path->has_current) path_move_to(path, x0, y0);
-    path_move_to_apply(path);
-    if (path->failed) return;
-    if (path->count > 0 && path->ops[path->count - 1].op == DP_LINE) {
-        if (penultimate_x(path, path->current.x) == path->current.x &&
-            penultimate_y(path, path->current.y) == path->current.y)
-            path_drop_line(path);
-    }
-    struct dpoint points[3] = { { x0, y0 }, { x1, y1 }, { x2, y2 } };
-    path->has_curve_to = true;
-    path->stroke_is_rectilinear = 0;
-    path->fill_is_rectilinear = 0;
-    extents_add_curve(path, &path->current, &points[0], &points[1], &points[2]);
-    path_append(path, DP_CURVE, points, 3);
-    path->current = points[2];
+    struct dpoint pts[3] = { { fx0, fy0 }, { fx1, fy1 }, { fx2, fy2 } };
+    p->has_curve_to = true;
+    p->stroke_is_rectilinear = p->fill_is_rectilinear = 0;
+    extents_add_curve(p, &p->current, &pts[0], &pts[1], &pts[2]);
+    path_append(p, DP_CURVE, pts, 3);
+    p->current = pts[2];
 }
 
-void dp_curve_to(struct dpath *path, double x0, double y0, double x1, double y1,
-    double x2, double y2)
-{
-    if (path->failed) return;
-    path_curve_to_fixed(path, dp_fixed_from_double(x0), dp_fixed_from_double(y0),
-        dp_fixed_from_double(x1), dp_fixed_from_double(y1),
-        dp_fixed_from_double(x2), dp_fixed_from_double(y2));
+void dp_close_path(struct dpath *p) {
+    if (p->failed || !p->has_current) return;
+    path_line_to_fixed(p, p->last_move.x, p->last_move.y);
+    if (p->failed) return;
+    if (p->count > 0 && p->ops[p->count - 1].op == DP_LINE) p->count--;
+    p->needs_move = true;
+    path_append(p, DP_CLOSE, NULL, 0);
 }
 
-void dp_close_path(struct dpath *path)
-{
-    if (path->failed) return;
-    if (!path->has_current) return;
-    path_line_to_fixed(path, path->last_move.x, path->last_move.y);
-    if (path->failed) return;
-    path_drop_line(path);
-    path->needs_move = true;
-    path_append(path, DP_CLOSE, NULL, 0);
+static void path_rel_line_to(struct dpath *p, double dx, double dy) {
+    if (p->has_current)
+        path_line_to_fixed(p, p->current.x + dp_fixed_from_double(dx),
+                           p->current.y + dp_fixed_from_double(dy));
 }
 
-static void path_rel_line_to(struct dpath *path, double dx, double dy)
-{
-    if (!path->has_current) return;
-    path_line_to_fixed(path, path->current.x + dp_fixed_from_double(dx),
-        path->current.y + dp_fixed_from_double(dy));
+void dp_rectangle(struct dpath *p, double x, double y, double w, double h) {
+    if (p->failed) return;
+    dp_move_to(p, x, y);
+    path_rel_line_to(p, w, 0);
+    path_rel_line_to(p, 0, h);
+    path_rel_line_to(p, -w, 0);
+    dp_close_path(p);
 }
 
-struct drect dp_path_extents(const struct dpath *path)
-{
-    struct drect rect = { 0, 0, 0, 0 };
-    if (!path->has_extents) return rect;
-    if (path->min.x >= path->max.x || path->min.y >= path->max.y) return rect;
-    rect.x0 = fixed_floor(path->min.x);
-    rect.y0 = fixed_floor(path->min.y);
-    rect.x1 = fixed_ceil(path->max.x);
-    rect.y1 = fixed_ceil(path->max.y);
-    return rect;
-}
-
-void dp_rectangle(struct dpath *path, double x, double y, double width, double height)
-{
-    if (path->failed) return;
-    dp_move_to(path, x, y);
-    path_rel_line_to(path, width, 0);
-    path_rel_line_to(path, 0, height);
-    path_rel_line_to(path, -width, 0);
-    dp_close_path(path);
-}
-
-static double arc_error_normalized(double angle)
-{
-    return 2.0 / 27.0 * pow(sin(angle / 4), 6) / pow(cos(angle / 4), 2);
-}
-
-static double arc_max_angle_for_tolerance(double tolerance)
-{
-    struct { double angle, error; } table[] = {
-        { M_PI / 1.0,   0.0185185185185185036127 },
-        { M_PI / 2.0,   0.000272567143730179811158 },
-        { M_PI / 3.0,   2.38647043651461047433e-05 },
-        { M_PI / 4.0,   4.2455377443222443279e-06 },
-        { M_PI / 5.0,   1.11281001494389081528e-06 },
-        { M_PI / 6.0,   3.72662000942734705475e-07 },
-        { M_PI / 7.0,   1.47783685574284411325e-07 },
-        { M_PI / 8.0,   6.63240432022601149057e-08 },
-        { M_PI / 9.0,   3.2715520137536980553e-08 },
-        { M_PI / 10.0,  1.73863223499021216974e-08 },
-        { M_PI / 11.0,  9.81410988043554039085e-09 },
+static double arc_max_angle_for_tolerance(double tol) {
+    static const struct { double angle, err; } table[] = {
+        { M_PI / 1.0,  0.0185185185185185036127 }, { M_PI / 2.0,  0.000272567143730179811158 },
+        { M_PI / 3.0,  2.38647043651461047433e-05 }, { M_PI / 4.0,  4.2455377443222443279e-06 },
+        { M_PI / 5.0,  1.11281001494389081528e-06 }, { M_PI / 6.0,  3.72662000942734705475e-07 },
+        { M_PI / 7.0,  1.47783685574284411325e-07 }, { M_PI / 8.0,  6.63240432022601149057e-08 },
+        { M_PI / 9.0,  3.2715520137536980553e-08 },  { M_PI / 10.0, 1.73863223499021216974e-08 },
+        { M_PI / 11.0, 9.81410988043554039085e-09 },
     };
-    int size = (int)(sizeof(table) / sizeof(*table));
-    int i;
-    for (i = 0; i < size; i++)
-        if (table[i].error < tolerance) return table[i].angle;
-    i++;
+    int i, n = (int)(sizeof(table) / sizeof(*table));
+    for (i = 0; i < n; i++) if (table[i].err < tol) return table[i].angle;
     double angle;
-    do {
-        angle = M_PI / i++;
-    } while (arc_error_normalized(angle) > tolerance && i < 1000);
+    i++;
+    do { angle = M_PI / i++; }
+    while (2.0 / 27.0 * pow(sin(angle / 4), 6) / pow(cos(angle / 4), 2) > tol && i < 1000);
     return angle;
 }
 
-static void arc_segment(struct dpath *path, double xc, double yc, double radius,
-    double angle_a, double angle_b)
-{
-    double r_sin_a = radius * sin(angle_a);
-    double r_cos_a = radius * cos(angle_a);
-    double r_sin_b = radius * sin(angle_b);
-    double r_cos_b = radius * cos(angle_b);
-    double h = 4.0 / 3.0 * tan((angle_b - angle_a) / 4.0);
-    dp_curve_to(path,
-        xc + r_cos_a - h * r_sin_a, yc + r_sin_a + h * r_cos_a,
-        xc + r_cos_b + h * r_sin_b, yc + r_sin_b - h * r_cos_b,
-        xc + r_cos_b, yc + r_sin_b);
+static void arc_segment(struct dpath *p, double xc, double yc, double r, double a, double b) {
+    double sa = r * sin(a), ca = r * cos(a), sb = r * sin(b), cb = r * cos(b);
+    double h = 4.0 / 3.0 * tan((b - a) / 4.0);
+    dp_curve_to(p, xc + ca - h * sa, yc + sa + h * ca, xc + cb + h * sb, yc + sb - h * cb, xc + cb, yc + sb);
 }
 
-static void arc_in_direction(struct dpath *path, double xc, double yc, double radius,
-    double angle_min, double angle_max, bool negative)
-{
-    if (!isfinite(angle_max) || !isfinite(angle_min)) return;
-    if (angle_max - angle_min > 2 * M_PI * 65536) {
-        angle_max = fmod(angle_max - angle_min, 2 * M_PI);
-        angle_min = fmod(angle_min, 2 * M_PI);
-        angle_max += angle_min + 2 * M_PI * 65536;
+static void arc_in_direction(struct dpath *p, double xc, double yc, double r,
+                             double amin, double amax, bool neg) {
+    if (!isfinite(amax) || !isfinite(amin)) return;
+    if (amax - amin > 2 * M_PI * 65536) {
+        amax = fmod(amax - amin, 2 * M_PI);
+        amin = fmod(amin, 2 * M_PI);
+        amax += amin + 2 * M_PI * 65536;
     }
-    if (angle_max - angle_min > M_PI) {
-        double angle_mid = angle_min + (angle_max - angle_min) / 2.0;
-        if (!negative) {
-            arc_in_direction(path, xc, yc, radius, angle_min, angle_mid, negative);
-            arc_in_direction(path, xc, yc, radius, angle_mid, angle_max, negative);
-        } else {
-            arc_in_direction(path, xc, yc, radius, angle_mid, angle_max, negative);
-            arc_in_direction(path, xc, yc, radius, angle_min, angle_mid, negative);
-        }
-    } else if (angle_max != angle_min) {
-        double major_axis = radius;
-        double max_angle = arc_max_angle_for_tolerance(TOLERANCE / major_axis);
-        int segments = (int)ceil(fabs(angle_max - angle_min) / max_angle);
-        double step = (angle_max - angle_min) / segments;
-        segments -= 1;
-        if (negative) {
-            double t = angle_min;
-            angle_min = angle_max;
-            angle_max = t;
-            step = -step;
-        }
-        dp_line_to(path, xc + radius * cos(angle_min), yc + radius * sin(angle_min));
-        for (int i = 0; i < segments; i++, angle_min += step)
-            arc_segment(path, xc, yc, radius, angle_min, angle_min + step);
-        arc_segment(path, xc, yc, radius, angle_min, angle_max);
+    if (amax - amin > M_PI) {
+        double amid = amin + (amax - amin) / 2.0;
+        if (!neg) { arc_in_direction(p, xc, yc, r, amin, amid, neg); arc_in_direction(p, xc, yc, r, amid, amax, neg); }
+        else { arc_in_direction(p, xc, yc, r, amid, amax, neg); arc_in_direction(p, xc, yc, r, amin, amid, neg); }
+    } else if (amax != amin) {
+        int segs = (int)ceil(fabs(amax - amin) / arc_max_angle_for_tolerance(TOLERANCE / r));
+        double step = (amax - amin) / segs;
+        segs--;
+        if (neg) { double t = amin; amin = amax; amax = t; step = -step; }
+        dp_line_to(p, xc + r * cos(amin), yc + r * sin(amin));
+        for (int i = 0; i < segs; i++, amin += step) arc_segment(p, xc, yc, r, amin, amin + step);
+        arc_segment(p, xc, yc, r, amin, amax);
     } else {
-        dp_line_to(path, xc + radius * cos(angle_min), yc + radius * sin(angle_min));
+        dp_line_to(p, xc + r * cos(amin), yc + r * sin(amin));
     }
 }
 
-void dp_arc(struct dpath *path, double cx, double cy, double radius,
-    double angle1, double angle2, bool negative)
-{
-    if (!negative && angle2 < angle1) {
-        angle2 = fmod(angle2 - angle1, 2 * M_PI);
-        if (angle2 < 0) angle2 += 2 * M_PI;
-        angle2 += angle1;
+void dp_arc(struct dpath *p, double cx, double cy, double r, double a1, double a2, bool neg) {
+    if (!neg && a2 < a1) {
+        a2 = fmod(a2 - a1, 2 * M_PI);
+        if (a2 < 0) a2 += 2 * M_PI;
+        a2 += a1;
     }
-    arc_in_direction(path, cx, cy, radius, negative ? angle2 : angle1,
-        negative ? angle1 : angle2, negative);
+    arc_in_direction(p, cx, cy, r, neg ? a2 : a1, neg ? a1 : a2, neg);
 }
 
-static uint32_t lerp8x2(uint32_t a, uint8_t b)
-{
+static inline uint32_t lerp8x2(uint32_t a, uint8_t b) {
     uint32_t t = (a & 0x00ff00ffu) * b + 0x007f007fu;
     return ((t + ((t >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
 }
 
-static uint32_t lerp_add8x2(uint32_t a, uint32_t b)
-{
+static inline uint32_t lerp_add8x2(uint32_t a, uint32_t b) {
     uint32_t t = a + b;
     t |= 0x01000100u - ((t >> 8) & 0x00ff00ffu);
     return t & 0x00ff00ffu;
 }
 
-uint32_t dp_lerp8x4(uint32_t src, uint8_t a, uint32_t dst)
-{
+uint32_t dp_lerp8x4(uint32_t src, uint8_t a, uint32_t dst) {
     return lerp_add8x2(lerp8x2(src, a), lerp8x2(dst, (uint8_t)~a)) |
-        (lerp_add8x2(lerp8x2(src >> 8, a), lerp8x2(dst >> 8, (uint8_t)~a)) << 8);
+           (lerp_add8x2(lerp8x2(src >> 8, a), lerp8x2(dst >> 8, (uint8_t)~a)) << 8);
 }
 
 struct span_ctx {
     px_span_renderer_t base;
     unsigned char *mask;
-    int stride;
+    int stride, mask_x, mask_y;
     struct drect clip;
-    int mask_x, mask_y;
-    struct dp_spans *spans;
 };
 
-static bool spans_entry(struct dp_spans *spans, int x, unsigned char coverage)
-{
-    if (spans->entry_count == spans->entry_capacity) {
-        int capacity = spans->entry_capacity ? spans->entry_capacity * 2 : 256;
-        struct dp_span_entry *grown = realloc(spans->entries,
-            (size_t)capacity * sizeof(*grown));
-        if (!grown) return false;
-        spans->entries = grown;
-        spans->entry_capacity = capacity;
-    }
-    spans->entries[spans->entry_count++] = (struct dp_span_entry){ x, coverage };
-    return true;
-}
-
-static bool spans_band(struct dp_spans *spans, int y, int height,
-    int first, int count, int end)
-{
-    if (spans->band_count == spans->band_capacity) {
-        int capacity = spans->band_capacity ? spans->band_capacity * 2 : 64;
-        struct dp_span_band *grown = realloc(spans->bands,
-            (size_t)capacity * sizeof(*grown));
-        if (!grown) return false;
-        spans->bands = grown;
-        spans->band_capacity = capacity;
-    }
-    spans->bands[spans->band_count++] =
-        (struct dp_span_band){ y, height, first, count, end };
-    return true;
-}
-
-void dp_spans_fini(struct dp_spans *spans)
-{
-    if (!spans) return;
-    free(spans->bands);
-    free(spans->entries);
-    memset(spans, 0, sizeof(*spans));
-}
-
 static px_status_t span_rows(void *closure, int y, int height,
-    const px_half_open_span_t *spans, unsigned num_spans)
-{
+                             const px_half_open_span_t *spans, unsigned num_spans) {
     struct span_ctx *ctx = closure;
     int y1 = y + height;
-    int first = 0, count = 0, end = 0;
-    if (num_spans == 0) return PX_STATUS_SUCCESS;
+    if (!num_spans) return PX_STATUS_SUCCESS;
     if (y < ctx->clip.y0) y = ctx->clip.y0;
     if (y1 > ctx->clip.y1) y1 = ctx->clip.y1;
     if (y1 <= y) return PX_STATUS_SUCCESS;
-    if (ctx->spans) first = ctx->spans->entry_count;
     for (unsigned i = 0; i + 1 < num_spans; i++) {
-        int x0 = spans[i].x;
-        int x1 = spans[i + 1].x;
-        unsigned char coverage = spans[i].coverage;
+        unsigned char cov = spans[i].coverage;
+        if (!cov) continue;
+        int x0 = spans[i].x, x1 = spans[i + 1].x;
         if (x0 < ctx->clip.x0) x0 = ctx->clip.x0;
         if (x1 > ctx->clip.x1) x1 = ctx->clip.x1;
         if (x1 <= x0) continue;
-        if (ctx->spans && !spans_entry(ctx->spans, x0, coverage))
-            return PX_STATUS_NO_MEMORY;
-        count++;
-        end = x1;
-        if (coverage == 0) continue;
         for (int row = y; row < y1; row++)
-            memset(ctx->mask + (size_t)(row - ctx->mask_y) * ctx->stride +
-                (x0 - ctx->mask_x), coverage, (size_t)(x1 - x0));
-    }
-    if (count && ctx->spans && !spans_band(ctx->spans, y, y1 - y, first, count, end)) {
-        ctx->spans->entry_count = first;
-        return PX_STATUS_NO_MEMORY;
+            memset(ctx->mask + (size_t)(row - ctx->mask_y) * ctx->stride + (x0 - ctx->mask_x),
+                   cov, (size_t)(x1 - x0));
     }
     return PX_STATUS_SUCCESS;
 }
 
-static bool points_rect_box(const px_point_t *p, int count, px_box_t *box)
-{
-    int n = count;
-    if (n == 5 && p[4].x == p[0].x && p[4].y == p[0].y) n = 4;
-    if (n != 4) return false;
-    for (int i = 0; i < 4; i++) {
-        const px_point_t *a = &p[i], *c = &p[(i + 1) & 3];
-        if (a->x != c->x && a->y != c->y) return false;
-    }
-    px_fixed_t minx = p[0].x, maxx = p[0].x, miny = p[0].y, maxy = p[0].y;
-    for (int i = 1; i < 4; i++) {
-        if (p[i].x < minx) minx = p[i].x;
-        if (p[i].x > maxx) maxx = p[i].x;
-        if (p[i].y < miny) miny = p[i].y;
-        if (p[i].y > maxy) maxy = p[i].y;
-    }
-    if (minx == maxx || miny == maxy) return false;
-    box->p1.x = minx;
-    box->p1.y = miny;
-    box->p2.x = maxx;
-    box->p2.y = maxy;
-    return true;
-}
-
-static bool path_is_rect_box(const struct dpath *path, int32_t *l, int32_t *t,
-    int32_t *r, int32_t *b)
-{
-    if (path->failed) return false;
-    const struct dpath_op_entry *ops = path->ops;
-    bool closed = path->count == 4 || (path->count == 5 &&
+static bool path_is_rect_box(const struct dpath *p, int32_t *l, int32_t *t, int32_t *r, int32_t *b) {
+    if (p->failed) return false;
+    const struct dpath_op_entry *ops = p->ops;
+    bool closed = p->count == 4 || (p->count == 5 &&
         (ops[4].op == DP_CLOSE || (ops[4].op == DP_LINE &&
             ops[4].p[0].x == ops[0].p[0].x && ops[4].p[0].y == ops[0].p[0].y)));
-    if (!closed) return false;
-    if (ops[0].op != DP_MOVE || ops[1].op != DP_LINE || ops[2].op != DP_LINE ||
-        ops[3].op != DP_LINE)
-        return false;
-    px_point_t p[4] = { { ops[0].p[0].x, ops[0].p[0].y }, { ops[1].p[0].x, ops[1].p[0].y },
-        { ops[2].p[0].x, ops[2].p[0].y }, { ops[3].p[0].x, ops[3].p[0].y } };
-    px_box_t box;
-    if (!points_rect_box(p, 4, &box)) return false;
-    *l = box.p1.x; *t = box.p1.y; *r = box.p2.x; *b = box.p2.y;
+    if (!closed || ops[0].op != DP_MOVE || ops[1].op != DP_LINE ||
+        ops[2].op != DP_LINE || ops[3].op != DP_LINE) return false;
+    int32_t minx = ops[0].p[0].x, maxx = minx, miny = ops[0].p[0].y, maxy = miny;
+    for (int i = 0; i < 4; i++) {
+        struct dpoint a = ops[i].p[0], c = ops[(i + 1) & 3].p[0];
+        if (a.x != c.x && a.y != c.y) return false;
+        if (a.x < minx) minx = a.x;
+        if (a.x > maxx) maxx = a.x;
+        if (a.y < miny) miny = a.y;
+        if (a.y > maxy) maxy = a.y;
+    }
+    if (minx == maxx || miny == maxy) return false;
+    *l = minx; *t = miny; *r = maxx; *b = maxy;
     return true;
-}
-
-int dp_path_rect_boxes(const struct dpath *path, px_box_t *boxes, int max)
-{
-    if (path->failed || !path->fill_is_rectilinear || path->has_curve_to) return -1;
-    int count = 0, n = 0;
-    px_point_t p[5];
-    for (int i = 0; i < path->count; i++) {
-        const struct dpath_op_entry *op = &path->ops[i];
-        if (op->op == DP_MOVE) {
-            if (n > 0) {
-                if (!points_rect_box(p, n, &boxes[count])) return -1;
-                if (++count == max) return -1;
-                n = 0;
-            }
-            p[n++] = (px_point_t){ op->p[0].x, op->p[0].y };
-        } else if (op->op == DP_LINE) {
-            if (n == 0 || n == 5) return -1;
-            p[n++] = (px_point_t){ op->p[0].x, op->p[0].y };
-        } else if (op->op == DP_CLOSE) {
-            if (n == 0 || !points_rect_box(p, n, &boxes[count])) return -1;
-            if (++count == max) return -1;
-            n = 0;
-        } else {
-            return -1;
-        }
-    }
-    if (n > 0) {
-        if (!points_rect_box(p, n, &boxes[count])) return -1;
-        count++;
-    }
-    return count;
 }
 
 static void box_row_deltas(int32_t l, int32_t t, int32_t r, int32_t b, int y,
-    int *dl, int *du, int count, int x0)
-{
-    int32_t top_y = t >> 8, bottom_y = b >> 8;
-    if (y < top_y || y > bottom_y) return;
-    int height = 256;
-    if (y == bottom_y) {
-        height = b & 0xff;
-        if (height == 0) return;
-    }
-    if (y == top_y) height -= t & 0xff;
-    if (height == 0) return;
-    int32_t left_int = l >> 8, right_int = r >> 8;
-    int frac_l = l & 0xff, frac_r = r & 0xff;
-    int ileft = (int)(left_int - x0);
-    int iright = (int)(right_int - x0);
-    if (ileft >= 0 && ileft < count) {
-        dl[ileft] += (256 - frac_l) * height;
-        du[ileft] += frac_l * height;
-    }
-    if (iright >= 0 && iright < count) {
-        dl[iright] -= (256 - frac_r) * height;
-        du[iright] -= frac_r * height;
-    }
+                           int *dl, int *du, int count, int x0) {
+    int32_t top_y = t >> 8, bot_y = b >> 8;
+    if (y < top_y || y > bot_y) return;
+    int h = y == bot_y ? (b & 0xff) : 256;
+    if (!h) return;
+    if (y == top_y) h -= t & 0xff;
+    if (!h) return;
+    int fl = l & 0xff, fr = r & 0xff;
+    int il = (int)((l >> 8) - x0), ir = (int)((r >> 8) - x0);
+    if (il >= 0 && il < count) { dl[il] += (256 - fl) * h; du[il] += fl * h; }
+    if (ir >= 0 && ir < count) { dl[ir] -= (256 - fr) * h; du[ir] -= fr * h; }
 }
 
-static bool fill_box_mask(int32_t l, int32_t t, int32_t r, int32_t b, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, struct dp_spans *spans)
-{
-    int bx0 = fixed_floor(l), bx1 = fixed_ceil(r);
-    if (bx0 < clip.x0) bx0 = clip.x0;
-    if (bx1 > clip.x1) bx1 = clip.x1;
-    int width = bx1 - bx0;
-    if (width <= 0) return true;
-    int *dl = calloc((size_t)width, sizeof(int));
-    int *du = calloc((size_t)width, sizeof(int));
-    unsigned char *alphas = malloc((size_t)width);
-    unsigned char *previous = spans ? malloc((size_t)width) : NULL;
-    int band_y = 0, band_height = 0, band_first = 0, band_count = 0;
-    bool ok = false;
-    if (!dl || !du || !alphas || (spans && !previous)) goto out;
-    int32_t top_y = t >> 8, bottom_y = b >> 8;
-    for (int32_t y = top_y; y <= bottom_y; y++) {
-        if (y < clip.y0 || y >= clip.y1) continue;
-        memset(dl, 0, (size_t)width * sizeof(int));
-        memset(du, 0, (size_t)width * sizeof(int));
-        box_row_deltas(l, t, r, b, y, dl, du, width, bx0);
-        int coverage = 0, prev = 0, prev_x = INT_MIN;
-        int span_start = 0, span_alpha = 0;
-        for (int i = 0; i < width; i++) {
-            int x = bx0 + i;
-            if (x != prev_x && coverage != prev) {
-                int c = coverage >> 8;
-                int alpha = c - (c >> 8);
-                int at = prev_x - bx0;
-                if (at < 0) at = 0;
-                if (at > width) at = width;
-                for (int k = span_start; k < at; k++) alphas[k] = (unsigned char)span_alpha;
-                span_start = at;
-                span_alpha = alpha;
-                prev = coverage;
-            }
-            coverage += dl[i];
-            if (coverage != prev) {
-                int c = coverage >> 8;
-                int alpha = c - (c >> 8);
-                for (int k = span_start; k < i; k++) alphas[k] = (unsigned char)span_alpha;
-                span_start = i;
-                span_alpha = alpha;
-                prev = coverage;
-            }
-            coverage += du[i];
-            prev_x = x + 1;
+static void box_row_emit(const int *dl, const int *du, int width, int x0, int x1, unsigned char *dst) {
+    int cov = 0, prev = 0, prev_x = INT_MIN, start = 0, sa = 0;
+    for (int i = 0; i < width; i++) {
+        int x = x0 + i;
+        if (x != prev_x && cov != prev) {
+            int c = cov >> 8, alpha = c - (c >> 8), at = prev_x - x0;
+            if (at < 0) at = 0; else if (at > width) at = width;
+            if (at > start) memset(dst + start, sa, (size_t)(at - start));
+            start = at; sa = alpha; prev = cov;
         }
-        int c = coverage >> 8;
-        int alpha = c - (c >> 8);
-        if (prev_x <= bx1 || span_alpha != alpha) {
-            for (int k = span_start; k < width; k++) alphas[k] = (unsigned char)span_alpha;
-        } else {
-            for (int k = span_start; k < width; k++) alphas[k] = (unsigned char)alpha;
+        cov += dl[i];
+        if (cov != prev) {
+            int c = cov >> 8, alpha = c - (c >> 8);
+            if (i > start) memset(dst + start, sa, (size_t)(i - start));
+            start = i; sa = alpha; prev = cov;
         }
-        memcpy(mask + (size_t)(y - mask_y) * (size_t)stride + (size_t)(bx0 - mask_x),
-            alphas, (size_t)width);
-        if (!spans) continue;
-        if (band_height && memcmp(previous, alphas, (size_t)width) == 0) {
-            band_height++;
-            continue;
-        }
-        if (band_height && !spans_band(spans, band_y, band_height, band_first, band_count, bx1))
-            goto out;
-        band_y = (int)y;
-        band_first = spans->entry_count;
-        band_count = 0;
-        band_height = 1;
-        for (int start = 0; start < width; ) {
-            int stop = start + 1;
-            while (stop < width && alphas[stop] == alphas[start]) stop++;
-            if (!spans_entry(spans, bx0 + start, alphas[start])) goto out;
-            band_count++;
-            start = stop;
-        }
-        memcpy(previous, alphas, (size_t)width);
+        cov += du[i];
+        prev_x = x + 1;
     }
-    if (band_height && !spans_band(spans, band_y, band_height, band_first, band_count, bx1))
-        goto out;
-    ok = true;
-out:
-    free(dl);
-    free(du);
-    free(alphas);
-    free(previous);
-    return ok;
-}
-
-bool dp_fill_mask(const struct dpath *path, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias)
-{
-    return dp_fill_mask_spans(path, clip, mask, stride, mask_x, mask_y, antialias, NULL);
-}
-
-static bool path_polygon(const struct dpath *path, struct dp_polygon *polygon)
-{
-    struct filler filler;
-    memset(&filler, 0, sizeof(filler));
-    filler.polygon = polygon;
-
-    for (int i = 0; i < path->count; i++) {
-        const struct dpath_op_entry *op = &path->ops[i];
-        switch (op->op) {
-        case DP_MOVE:
-            filler_move_to(&filler, (struct dpoint){ op->p[0].x, op->p[0].y });
-            break;
-        case DP_LINE:
-            filler_line_to(&filler, (struct dpoint){ op->p[0].x, op->p[0].y });
-            break;
-        case DP_CURVE: {
-            px_point_t p1 = { op->p[0].x, op->p[0].y };
-            px_point_t p2 = { op->p[1].x, op->p[1].y };
-            px_point_t p3 = { op->p[2].x, op->p[2].y };
-            filler_curve_to(&filler, &p1, &p2, &p3);
-            break;
-        }
-        case DP_CLOSE:
-            filler_close(&filler);
-            break;
-        }
-    }
-    if (path->needs_move && path->has_current)
-        filler_move_to(&filler, (struct dpoint){ path->current.x, path->current.y });
-    filler_close(&filler);
-    return polygon->status == PX_STATUS_SUCCESS;
-}
-
-bool dp_path_fill_to_polygon(const struct dpath *path, const px_box_t *limit,
-    struct dp_polygon *polygon)
-{
-    if (path->failed) return false;
-    dp_polygon_init(polygon);
-    if (limit) dp_polygon_set_limit(polygon, *limit);
-    return path_polygon(path, polygon);
-}
-
-bool dp_box_mask(px_box_t box, struct drect clip, unsigned char *mask, int stride,
-    int mask_x, int mask_y, struct dp_spans *spans)
-{
-    int32_t l = box.p1.x, t = box.p1.y, r = box.p2.x, b = box.p2.y;
-    int32_t limit_l = (int32_t)clip.x0 * FIXED_ONE, limit_t = (int32_t)clip.y0 * FIXED_ONE;
-    int32_t limit_r = (int32_t)clip.x1 * FIXED_ONE, limit_b = (int32_t)clip.y1 * FIXED_ONE;
-    if (l < limit_l) l = limit_l;
-    if (t < limit_t) t = limit_t;
-    if (r > limit_r) r = limit_r;
-    if (b > limit_b) b = limit_b;
-    if (l >= r || t >= b) return true;
-    return fill_box_mask(l, t, r, b, clip, mask, stride, mask_x, mask_y, spans);
-}
-
-bool dp_fill_mask_spans(const struct dpath *path, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias,
-    struct dp_spans *spans)
-{
-    if (path->failed) return false;
-    int32_t bl, bt, br, bb;
-    if (antialias == PX_ANTIALIAS_GRAY && path_is_rect_box(path, &bl, &bt, &br, &bb)) {
-        int32_t limit_l = (int32_t)clip.x0 * FIXED_ONE, limit_t = (int32_t)clip.y0 * FIXED_ONE;
-        int32_t limit_r = (int32_t)clip.x1 * FIXED_ONE, limit_b = (int32_t)clip.y1 * FIXED_ONE;
-        if (bl < limit_l) bl = limit_l;
-        if (bt < limit_t) bt = limit_t;
-        if (br > limit_r) br = limit_r;
-        if (bb > limit_b) bb = limit_b;
-        if (bl >= br || bt >= bb) return true;
-        if (spans)
-            spans->extents = (struct drect){ fixed_floor(bl), fixed_floor(bt),
-                fixed_ceil(br), fixed_ceil(bb) };
-        return fill_box_mask(bl, bt, br, bb, clip, mask, stride, mask_x, mask_y, spans);
-    }
-    struct dp_polygon polygon;
-    dp_polygon_init(&polygon);
-    dp_polygon_set_limit(&polygon, (px_box_t){ { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },
-        { clip.x1 * FIXED_ONE, clip.y1 * FIXED_ONE } });
-    if (!path_polygon(path, &polygon)) {
-        dp_polygon_fini(&polygon);
-        return false;
-    }
-
-    int cx0 = clip.x0, cy0 = clip.y0, cx1 = clip.x1, cy1 = clip.y1;
-    if (path->has_extents) {
-        int bx0 = fixed_floor(path->min.x), by0 = fixed_floor(path->min.y);
-        int bx1 = fixed_ceil(path->max.x), by1 = fixed_ceil(path->max.y);
-        if (bx0 > cx0) cx0 = bx0;
-        if (by0 > cy0) cy0 = by0;
-        if (bx1 < cx1) cx1 = bx1;
-        if (by1 < cy1) cy1 = by1;
-    }
-    if (cx0 >= cx1 || cy0 >= cy1 || polygon.count == 0) {
-        dp_polygon_fini(&polygon);
-        return true;
-    }
-    if (spans)
-        spans->extents = (struct drect){ fixed_floor(polygon.extents.p1.x),
-            fixed_floor(polygon.extents.p1.y), fixed_ceil(polygon.extents.p2.x),
-            fixed_ceil(polygon.extents.p2.y) };
-    px_scan_converter_t *converter = tor_create(cx0, cy0, cx1, cy1,
-        PX_FILL_RULE_WINDING, antialias);
-    if (!converter) {
-        dp_polygon_fini(&polygon);
-        return false;
-    }
-    if (tor_add_edges(converter, (const px_edge_t *)polygon.edges, polygon.count) !=
-            PX_STATUS_SUCCESS) {
-        converter->destroy(converter);
-        dp_polygon_fini(&polygon);
-        return false;
-    }
-    struct span_ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.mask = mask;
-    ctx.stride = stride;
-    ctx.clip = clip;
-    ctx.mask_x = mask_x;
-    ctx.mask_y = mask_y;
-    ctx.spans = spans;
-    ctx.base.render_rows = span_rows;
-    px_status_t status = converter->generate(converter, &ctx.base);
-    converter->destroy(converter);
-    dp_polygon_fini(&polygon);
-    return status == PX_STATUS_SUCCESS;
-}
-
-static bool raster_polygon(const struct dp_polygon *polygon, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias,
-    struct dp_spans *spans)
-{
-    if (polygon->extents.p2.x <= polygon->extents.p1.x ||
-        polygon->extents.p2.y <= polygon->extents.p1.y)
-        return true;
-    int cx0 = fixed_floor(polygon->extents.p1.x);
-    int cy0 = fixed_floor(polygon->extents.p1.y);
-    int cx1 = fixed_ceil(polygon->extents.p2.x);
-    int cy1 = fixed_ceil(polygon->extents.p2.y);
-    if (cx0 < clip.x0) cx0 = clip.x0;
-    if (cy0 < clip.y0) cy0 = clip.y0;
-    if (cx1 > clip.x1) cx1 = clip.x1;
-    if (cy1 > clip.y1) cy1 = clip.y1;
-    if (cx0 >= cx1 || cy0 >= cy1) return true;
-    px_scan_converter_t *converter = tor_create(cx0, cy0, cx1, cy1,
-        PX_FILL_RULE_WINDING, antialias);
-    if (!converter) return false;
-    if (tor_add_edges(converter, (const px_edge_t *)polygon->edges, polygon->count) !=
-            PX_STATUS_SUCCESS) {
-        converter->destroy(converter);
-        return false;
-    }
-    struct span_ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.mask = mask;
-    ctx.stride = stride;
-    ctx.clip = clip;
-    ctx.mask_x = mask_x;
-    ctx.mask_y = mask_y;
-    ctx.spans = spans;
-    ctx.base.render_rows = span_rows;
-    px_status_t status = converter->generate(converter, &ctx.base);
-    converter->destroy(converter);
-    return status == PX_STATUS_SUCCESS;
-}
-
-bool dp_polygon_fill_mask(const struct dp_polygon *polygon, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, struct dp_spans *spans)
-{
-    return raster_polygon(polygon, clip, mask, stride, mask_x, mask_y,
-        PX_ANTIALIAS_GRAY, spans);
+    int c = cov >> 8, alpha = c - (c >> 8);
+    if (width > start) memset(dst + start, (prev_x <= x1 || sa != alpha) ? sa : alpha, (size_t)(width - start));
 }
 
 static bool fill_boxes_mask(const cairo_boxes_t *boxes, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y)
-{
+                            unsigned char *mask, int stride, int mask_x, int mask_y) {
     int width = clip.x1 - clip.x0;
     if (width <= 0 || boxes->num_boxes == 0) return true;
-    int *dl = calloc((size_t)width, sizeof(int));
-    int *du = calloc((size_t)width, sizeof(int));
-    unsigned char *alphas = malloc((size_t)width);
-    if (!dl || !du || !alphas) {
-        free(dl);
-        free(du);
-        free(alphas);
-        return false;
-    }
-    int32_t top = INT32_MAX, bottom = INT32_MIN;
-    for (const struct _cairo_boxes_chunk *chunk = &boxes->chunks; chunk; chunk = chunk->next) {
-        for (int i = 0; i < chunk->count; i++) {
-            int32_t t = chunk->base[i].p1.y, b = chunk->base[i].p2.y;
-            if (t < top) top = t;
-            if (b > bottom) bottom = b;
+    int32_t top = INT32_MAX, bot = INT32_MIN;
+    for (const struct _cairo_boxes_chunk *ch = &boxes->chunks; ch; ch = ch->next) {
+        for (int i = 0; i < ch->count; i++) {
+            if (ch->base[i].p1.y < top) top = ch->base[i].p1.y;
+            if (ch->base[i].p2.y > bot) bot = ch->base[i].p2.y;
         }
     }
-    if (top > bottom) { free(dl); free(du); free(alphas); return true; }
-    int32_t top_y = top >> 8, bottom_y = bottom >> 8;
-    for (int32_t y = top_y; y <= bottom_y; y++) {
+    if (top > bot) return true;
+    int *dl = malloc((size_t)width * 2 * sizeof(int));
+    if (!dl) return false;
+    int *du = dl + width;
+    for (int32_t y = top >> 8, by = bot >> 8; y <= by; y++) {
         if (y < clip.y0 || y >= clip.y1) continue;
-        memset(dl, 0, (size_t)width * sizeof(int));
-        memset(du, 0, (size_t)width * sizeof(int));
-        for (const struct _cairo_boxes_chunk *chunk = &boxes->chunks; chunk; chunk = chunk->next) {
-            for (int i = 0; i < chunk->count; i++) {
-                const cairo_box_t *b = &chunk->base[i];
+        memset(dl, 0, (size_t)width * 2 * sizeof(int));
+        for (const struct _cairo_boxes_chunk *ch = &boxes->chunks; ch; ch = ch->next) {
+            for (int i = 0; i < ch->count; i++) {
+                const cairo_box_t *b = &ch->base[i];
                 box_row_deltas(b->p1.x, b->p1.y, b->p2.x, b->p2.y, y, dl, du, width, clip.x0);
             }
         }
-        int coverage = 0, prev = 0, prev_x = INT_MIN;
-        int span_start = 0, span_alpha = 0;
-        for (int i = 0; i < width; i++) {
-            int x = clip.x0 + i;
-            if (x != prev_x && coverage != prev) {
-                int c = coverage >> 8;
-                int alpha = c - (c >> 8);
-                int at = prev_x - clip.x0;
-                if (at < 0) at = 0;
-                if (at > width) at = width;
-                for (int k = span_start; k < at; k++) alphas[k] = (unsigned char)span_alpha;
-                span_start = at;
-                span_alpha = alpha;
-                prev = coverage;
-            }
-            coverage += dl[i];
-            if (coverage != prev) {
-                int c = coverage >> 8;
-                int alpha = c - (c >> 8);
-                for (int k = span_start; k < i; k++) alphas[k] = (unsigned char)span_alpha;
-                span_start = i;
-                span_alpha = alpha;
-                prev = coverage;
-            }
-            coverage += du[i];
-            prev_x = x + 1;
-        }
-        int c = coverage >> 8;
-        int alpha = c - (c >> 8);
-        if (prev_x <= clip.x1 || span_alpha != alpha) {
-            for (int k = span_start; k < width; k++) alphas[k] = (unsigned char)span_alpha;
-        } else {
-            for (int k = span_start; k < width; k++) alphas[k] = (unsigned char)alpha;
-        }
-        unsigned char *row = mask + (size_t)(y - mask_y) * (size_t)stride +
-            (size_t)(clip.x0 - mask_x);
-        memcpy(row, alphas, (size_t)width);
+        box_row_emit(dl, du, width, clip.x0, clip.x1,
+                     mask + (size_t)(y - mask_y) * (size_t)stride + (size_t)(clip.x0 - mask_x));
     }
-    free(dl); free(du); free(alphas);
+    free(dl);
     return true;
 }
 
-bool dp_stroke_mask(const struct dpath *path, double width, int cap, int join,
-    double miter_limit, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias)
-{
-    cairo_stroke_style_t style;
-    memset(&style, 0, sizeof(style));
-    style.line_width = width;
-    style.line_cap = (cairo_line_cap_t)cap;
-    style.line_join = (cairo_line_join_t)join;
-    style.miter_limit = miter_limit;
-    cairo_matrix_t identity = { 1, 0, 0, 1, 0, 0 };
+static bool raster_polygon(const struct dp_polygon *poly, int cx0, int cy0, int cx1, int cy1,
+                           struct drect clip, unsigned char *mask, int stride,
+                           int mask_x, int mask_y, int antialias) {
+    if (cx0 >= cx1 || cy0 >= cy1 || poly->count == 0) return true;
+    px_scan_converter_t *conv = tor_create(cx0, cy0, cx1, cy1, PX_FILL_RULE_WINDING, antialias);
+    if (!conv) return false;
+    if (tor_add_edges(conv, (const px_edge_t *)poly->edges, poly->count) != PX_STATUS_SUCCESS) {
+        conv->destroy(conv);
+        return false;
+    }
+    struct span_ctx ctx = { .base = { .render_rows = span_rows },
+        .mask = mask, .stride = stride, .mask_x = mask_x, .mask_y = mask_y, .clip = clip };
+    px_status_t st = conv->generate(conv, &ctx.base);
+    conv->destroy(conv);
+    return st == PX_STATUS_SUCCESS;
+}
+
+bool dp_fill_mask(const struct dpath *path, struct drect clip,
+                  unsigned char *mask, int stride, int mask_x, int mask_y, int antialias) {
     if (path->failed) return false;
-    if (path->stroke_is_rectilinear) {
+    int32_t bl, bt, br, bb;
+    if (antialias == PX_ANTIALIAS_GRAY && path_is_rect_box(path, &bl, &bt, &br, &bb)) {
+        int32_t ll = (int32_t)clip.x0 * FIXED_ONE, lt = (int32_t)clip.y0 * FIXED_ONE;
+        int32_t lr = (int32_t)clip.x1 * FIXED_ONE, lb = (int32_t)clip.y1 * FIXED_ONE;
+        bl = i32_max(bl, ll); bt = i32_max(bt, lt);
+        br = i32_min(br, lr); bb = i32_min(bb, lb);
+        if (bl >= br || bt >= bb) return true;
+        int bx0 = fixed_floor(bl), bx1 = fixed_ceil(br);
+        if (bx0 < clip.x0) bx0 = clip.x0;
+        if (bx1 > clip.x1) bx1 = clip.x1;
+        cairo_box_t box = { { bl, bt }, { br, bb } };
+        cairo_boxes_t single = { .num_boxes = 1, .chunks = { .base = &box, .count = 1 } };
+        return fill_boxes_mask(&single, (struct drect){ bx0, clip.y0, bx1, clip.y1 },
+                               mask, stride, mask_x, mask_y);
+    }
+    struct dp_polygon poly;
+    dp_polygon_init(&poly);
+    dp_polygon_set_limit(&poly, (px_box_t){ { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },
+                                            { clip.x1 * FIXED_ONE, clip.y1 * FIXED_ONE } });
+    struct filler f = { .polygon = &poly };
+    for (int i = 0; i < path->count; i++) {
+        const struct dpath_op_entry *op = &path->ops[i];
+        if (op->op == DP_MOVE) filler_move_to(&f, op->p[0]);
+        else if (op->op == DP_LINE) filler_line_to(&f, op->p[0]);
+        else if (op->op == DP_CURVE) {
+            px_point_t p1 = { op->p[0].x, op->p[0].y }, p2 = { op->p[1].x, op->p[1].y }, p3 = { op->p[2].x, op->p[2].y };
+            filler_curve_to(&f, &p1, &p2, &p3);
+        } else if (op->op == DP_CLOSE) filler_close(&f);
+    }
+    if (path->needs_move && path->has_current) filler_move_to(&f, path->current);
+    filler_close(&f);
+    bool ok = false;
+    if (poly.status == PX_STATUS_SUCCESS) {
+        int cx0 = clip.x0, cy0 = clip.y0, cx1 = clip.x1, cy1 = clip.y1;
+        if (path->has_extents) {
+            int bx0 = fixed_floor(path->min.x), by0 = fixed_floor(path->min.y);
+            int bx1 = fixed_ceil(path->max.x), by1 = fixed_ceil(path->max.y);
+            cx0 = i32_max(cx0, bx0); cy0 = i32_max(cy0, by0);
+            cx1 = i32_min(cx1, bx1); cy1 = i32_min(cy1, by1);
+        }
+        ok = raster_polygon(&poly, cx0, cy0, cx1, cy1, clip, mask, stride, mask_x, mask_y, antialias);
+    }
+    dp_polygon_fini(&poly);
+    return ok;
+}
+
+bool dp_stroke_mask(const struct dpath *path, double width, int cap, int join,
+                    double miter_limit, struct drect clip,
+                    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias) {
+    if (path->failed || !(width > 0.0)) return !path->failed;
+    cairo_stroke_style_t style = {
+        .line_width = width, .line_cap = cap, .line_join = join, .miter_limit = miter_limit
+    };
+    cairo_matrix_t id = { 1, 0, 0, 1, 0, 0 };
+    if (antialias == PX_ANTIALIAS_GRAY) {
         cairo_boxes_t boxes;
         _cairo_boxes_init(&boxes);
-        cairo_box_t limit;
-        limit.p1.x = (cairo_fixed_t)clip.x0 * FIXED_ONE;
-        limit.p1.y = (cairo_fixed_t)clip.y0 * FIXED_ONE;
-        limit.p2.x = (cairo_fixed_t)clip.x1 * FIXED_ONE;
-        limit.p2.y = (cairo_fixed_t)clip.y1 * FIXED_ONE;
-        _cairo_boxes_limit(&boxes, &limit, 1);
-        cairo_int_status_t st = _cairo_path_fixed_stroke_rectilinear_to_boxes(
-            path, &style, &identity, CAIRO_ANTIALIAS_GRAY, &boxes);
-        if (st == CAIRO_INT_STATUS_SUCCESS) {
+        cairo_box_t lim = { { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },
+                            { clip.x1 * FIXED_ONE, clip.y1 * FIXED_ONE } };
+        _cairo_boxes_limit(&boxes, &lim, 1);
+        if (_cairo_path_fixed_stroke_rectilinear_to_boxes(path, &style, &id, CAIRO_ANTIALIAS_GRAY, &boxes) == CAIRO_INT_STATUS_SUCCESS) {
             bool ok = boxes.status == CAIRO_STATUS_SUCCESS &&
-                fill_boxes_mask(&boxes, clip, mask, stride, mask_x, mask_y);
+                      fill_boxes_mask(&boxes, clip, mask, stride, mask_x, mask_y);
             _cairo_boxes_fini(&boxes);
             return ok;
         }
         _cairo_boxes_fini(&boxes);
     }
-    struct dp_polygon polygon;
-    dp_polygon_init(&polygon);
-    dp_polygon_set_limit(&polygon, (px_box_t){ { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },
-        { clip.x1 * FIXED_ONE, clip.y1 * FIXED_ONE } });
-    cairo_status_t status = _cairo_path_fixed_stroke_to_polygon(path, &style,
-        &identity, &identity, TOLERANCE, &polygon);
+    struct dp_polygon poly;
+    dp_polygon_init(&poly);
+    dp_polygon_set_limit(&poly, (px_box_t){ { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },
+                                            { clip.x1 * FIXED_ONE, clip.y1 * FIXED_ONE } });
     bool ok = false;
-    if (status == CAIRO_STATUS_SUCCESS && polygon.status == PX_STATUS_SUCCESS)
-        ok = raster_polygon(&polygon, clip, mask, stride, mask_x, mask_y, antialias, NULL);
-    dp_polygon_fini(&polygon);
+    if (_cairo_path_fixed_stroke_to_polygon(path, &style, &id, &id, TOLERANCE, &poly) == CAIRO_STATUS_SUCCESS &&
+        poly.status == PX_STATUS_SUCCESS) {
+        int cx0 = clip.x0, cy0 = clip.y0, cx1 = clip.x1, cy1 = clip.y1;
+        int px0 = fixed_floor(poly.extents.p1.x), py0 = fixed_floor(poly.extents.p1.y);
+        int px1 = fixed_ceil(poly.extents.p2.x), py1 = fixed_ceil(poly.extents.p2.y);
+        cx0 = i32_max(cx0, px0); cy0 = i32_max(cy0, py0);
+        cx1 = i32_min(cx1, px1); cy1 = i32_min(cy1, py1);
+        ok = raster_polygon(&poly, cx0, cy0, cx1, cy1, clip, mask, stride, mask_x, mask_y, antialias);
+    }
+    dp_polygon_fini(&poly);
     return ok;
 }
 
 void dp_composite_mask(uint32_t *dst, int dst_stride, struct drect clip,
-    const uint32_t *mask, int mask_stride, int mask_w, int mask_h,
-    int mask_x, int mask_y, const struct dmatrix *matrix, double tx, double ty)
-{
+                       const uint32_t *mask, int mask_stride, int mask_w, int mask_h,
+                       int mask_x, int mask_y, const struct dmatrix *m, double tx, double ty) {
     for (int v = 0; v < mask_h; v++) {
         double y = mask_y + v + 0.5;
+        const uint32_t *mrow = mask + (size_t)v * (size_t)mask_stride;
         for (int u = 0; u < mask_w; u++) {
-            double x = mask_x + u + 0.5;
-            double sx = matrix->xx * x + matrix->xy * y + matrix->x0 + tx;
-            double sy = matrix->yx * x + matrix->yy * y + matrix->y0 + ty;
-            int dx = (int)floor (sx - 0.5 + 1e-7);
-            int dy = (int)floor (sy - 0.5 + 1e-7);
-            if (dx < clip.x0 || dx >= clip.x1 || dy < clip.y0 || dy >= clip.y1) continue;
-            uint32_t src = mask[(size_t)v * (size_t)mask_stride + u];
+            uint32_t src = mrow[u];
             if (!(src >> 24)) continue;
-            dst[(size_t)dy * dst_stride + dx] = dp_masked_over(dst[(size_t)dy * dst_stride + dx],
-                src, 255);
+            double x = mask_x + u + 0.5;
+            int dx = (int)floor(m->xx * x + m->xy * y + m->x0 + tx - 0.5 + 1e-7);
+            int dy = (int)floor(m->yx * x + m->yy * y + m->y0 + ty - 0.5 + 1e-7);
+            if (dx < clip.x0 || dx >= clip.x1 || dy < clip.y0 || dy >= clip.y1) continue;
+            uint32_t *p = &dst[(size_t)dy * dst_stride + dx];
+            *p = dp_masked_over(*p, src, 255);
         }
     }
-}
-
-bool dp_fill_color(uint32_t *dst, int stride, struct drect clip, const struct dpath *path,
-    uint32_t color, int source_opaque)
-{
-    int width = clip.x1 - clip.x0;
-    if (path->failed || width <= 0 || clip.y1 <= clip.y0) return !path->failed;
-    unsigned char *mask = calloc((size_t)width * (size_t)(clip.y1 - clip.y0), 1);
-    if (!mask) return false;
-    bool ok = dp_fill_mask(path, clip, mask, width, clip.x0, clip.y0, PX_ANTIALIAS_GRAY);
-    if (ok) dp_composite_over(dst, stride, clip, mask, width, clip.x0, clip.y0, color, source_opaque);
-    free(mask);
-    return ok;
-}
-
-bool dp_stroke_color(uint32_t *dst, int stride, struct drect clip, const struct dpath *path,
-    double width, int cap, int join, uint32_t color, int source_opaque)
-{
-    int span = clip.x1 - clip.x0;
-    if (path->failed || span <= 0 || clip.y1 <= clip.y0) return !path->failed;
-    unsigned char *mask = calloc((size_t)span * (size_t)(clip.y1 - clip.y0), 1);
-    if (!mask) return false;
-    bool ok = dp_stroke_mask(path, width, cap, join, 10.0, clip, mask, span, clip.x0, clip.y0,
-        PX_ANTIALIAS_GRAY);
-    if (ok) dp_composite_over(dst, stride, clip, mask, span, clip.x0, clip.y0, color, source_opaque);
-    free(mask);
-    return ok;
 }
 
 void dp_composite_over(uint32_t *dst, int stride, struct drect rect,
-    const unsigned char *mask, int mask_stride, int mask_x, int mask_y, uint32_t color,
-    int source_opaque)
-{
+                       const unsigned char *mask, int mask_stride, int mask_x, int mask_y,
+                       uint32_t color, int source_opaque) {
     for (int y = rect.y0; y < rect.y1; y++) {
-        const unsigned char *m = mask + (size_t)(y - mask_y) * (size_t)mask_stride +
-            (size_t)(rect.x0 - mask_x);
+        const unsigned char *m = mask + (size_t)(y - mask_y) * (size_t)mask_stride + (size_t)(rect.x0 - mask_x);
         uint32_t *row = dst + (size_t)y * (size_t)stride;
-        for (int x = rect.x0; x < rect.x1; x++, m++) {
-            if (*m == 0) continue;
-            if (source_opaque)
-                row[x] = (*m == 0xff) ? color : dp_lerp8x4(color, *m, row[x]);
-            else
-                row[x] = dp_masked_over(row[x], color, *m);
+        if (source_opaque) {
+            for (int x = rect.x0; x < rect.x1; x++, m++) {
+                uint8_t cov = *m;
+                if (!cov) continue;
+                row[x] = cov == 0xff ? color : dp_lerp8x4(color, cov, row[x]);
+            }
+        } else {
+            for (int x = rect.x0; x < rect.x1; x++, m++) {
+                uint8_t cov = *m;
+                if (cov) row[x] = dp_masked_over(row[x], color, cov);
+            }
         }
     }
 }
 
-struct dp_grad_stop {
-    double offset;
-    double a, r, g, b;
-};
-
-static double dp_ign(int x, int y)
-{
-    double v = 0.06711056 * (double)x + 0.00583715 * (double)y;
-    v -= floor(v);
-    v *= 52.9829189;
-    return v - floor(v);
+static bool mask_and_composite(uint32_t *dst, int stride, struct drect clip, const struct dpath *path,
+                               bool is_stroke, double w, int cap, int join, uint32_t color, int opaque) {
+    int span = clip.x1 - clip.x0, h = clip.y1 - clip.y0;
+    if (path->failed || span <= 0 || h <= 0) return !path->failed;
+    unsigned char stack_mask[4096];
+    size_t bytes = (size_t)span * (size_t)h;
+    unsigned char *mask = bytes <= sizeof(stack_mask) ? memset(stack_mask, 0, bytes) : calloc(bytes, 1);
+    if (!mask) return false;
+    bool ok = is_stroke ? dp_stroke_mask(path, w, cap, join, 10.0, clip, mask, span, clip.x0, clip.y0, PX_ANTIALIAS_GRAY)
+                        : dp_fill_mask(path, clip, mask, span, clip.x0, clip.y0, PX_ANTIALIAS_GRAY);
+    if (ok) dp_composite_over(dst, stride, clip, mask, span, clip.x0, clip.y0, color, opaque);
+    if (mask != stack_mask) free(mask);
+    return ok;
 }
 
-static uint8_t dp_dither_u8(double v, double n, int max_val)
-{
+bool dp_fill_color(uint32_t *dst, int stride, struct drect clip, const struct dpath *path,
+                   uint32_t color, int source_opaque) {
+    return mask_and_composite(dst, stride, clip, path, false, 0.0, 0, 0, color, source_opaque);
+}
+
+bool dp_stroke_color(uint32_t *dst, int stride, struct drect clip, const struct dpath *path,
+                     double width, int cap, int join, uint32_t color, int source_opaque) {
+    return mask_and_composite(dst, stride, clip, path, true, width, cap, join, color, source_opaque);
+}
+
+struct dp_grad_stop { double offset, a, r, g, b; };
+
+static inline uint8_t dp_dither_u8(double v, double n, int max_val) {
     int q = (int)floor(v + n);
-    if (q < 0) return 0;
-    if (q > max_val) return (uint8_t)max_val;
-    return (uint8_t)q;
+    return q < 0 ? 0 : (q > max_val ? (uint8_t)max_val : (uint8_t)q);
 }
 
-static uint32_t dp_pack_dither(double a, double r, double g, double b, int x, int y)
-{
-    double n = dp_ign(x, y);
+static inline uint32_t dp_pack_dither(double a, double r, double g, double b, int x, int y) {
+    double v = 0.06711056 * (double)x + 0.00583715 * (double)y;
+    v = (v - floor(v)) * 52.9829189;
+    double n = v - floor(v);
     uint8_t a8 = dp_dither_u8(a, n, 255);
     if (!a8) return 0;
-    uint8_t r8 = dp_dither_u8(r, n, a8);
-    uint8_t g8 = dp_dither_u8(g, n, a8);
-    uint8_t b8 = dp_dither_u8(b, n, a8);
-    return ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) | ((uint32_t)g8 << 8) | (uint32_t)b8;
+    return ((uint32_t)a8 << 24) | ((uint32_t)dp_dither_u8(r, n, a8) << 16) |
+           ((uint32_t)dp_dither_u8(g, n, a8) << 8) | dp_dither_u8(b, n, a8);
 }
 
-static bool dp_gradient_sample(const struct dp_grad_stop *stops, int count, double t,
-    int extend, double *oa, double *or_, double *og, double *ob)
-{
+static bool dp_gradient_sample(const struct dp_grad_stop *s, int n, double t, int ext,
+                               double *oa, double *or_, double *og, double *ob) {
     if (!isfinite(t)) return false;
-    switch (extend) {
-    case DP_EXTEND_NONE:
-        if (t < 0.0 || t > 1.0) return false;
-        break;
-    case DP_EXTEND_REPEAT:
-        t -= floor(t);
-        break;
-    case DP_EXTEND_REFLECT: {
-        double p = t - 2.0 * floor(0.5 * t);
-        t = p > 1.0 ? 2.0 - p : p;
-        break;
-    }
-    default:
-        break;
-    }
-    if (t < stops[0].offset) {
-        *oa = stops[0].a;
-        *or_ = stops[0].r;
-        *og = stops[0].g;
-        *ob = stops[0].b;
-        return true;
-    }
-    if (t >= stops[count - 1].offset) {
-        *oa = stops[count - 1].a;
-        *or_ = stops[count - 1].r;
-        *og = stops[count - 1].g;
-        *ob = stops[count - 1].b;
-        return true;
-    }
-    int idx = 0;
-    while (idx + 1 < count && stops[idx + 1].offset <= t)
-        idx++;
-    double span = stops[idx + 1].offset - stops[idx].offset;
-    double u = (t - stops[idx].offset) / span;
-    double inv = 1.0 - u;
-    *oa = stops[idx].a * inv + stops[idx + 1].a * u;
-    *or_ = stops[idx].r * inv + stops[idx + 1].r * u;
-    *og = stops[idx].g * inv + stops[idx + 1].g * u;
-    *ob = stops[idx].b * inv + stops[idx + 1].b * u;
+    if (ext == DP_EXTEND_NONE) { if (t < 0.0 || t > 1.0) return false; }
+    else if (ext == DP_EXTEND_REPEAT) t -= floor(t);
+    else if (ext == DP_EXTEND_REFLECT) { double p = t - 2.0 * floor(0.5 * t); t = p > 1.0 ? 2.0 - p : p; }
+    if (t < s[0].offset) { *oa = s[0].a; *or_ = s[0].r; *og = s[0].g; *ob = s[0].b; return true; }
+    if (t >= s[n - 1].offset) { *oa = s[n - 1].a; *or_ = s[n - 1].r; *og = s[n - 1].g; *ob = s[n - 1].b; return true; }
+    int i = 0;
+    while (i + 1 < n && s[i + 1].offset <= t) i++;
+    double u = (t - s[i].offset) / (s[i + 1].offset - s[i].offset), inv = 1.0 - u;
+    *oa = s[i].a * inv + s[i + 1].a * u;
+    *or_ = s[i].r * inv + s[i + 1].r * u;
+    *og = s[i].g * inv + s[i + 1].g * u;
+    *ob = s[i].b * inv + s[i + 1].b * u;
     return true;
 }
 
 void dp_paint_gradient(uint32_t *dst, int dst_stride, struct drect clip,
-    const struct dp_gradient *gradient, const struct dp_coverage *coverage,
-    int dst_w, int dst_h, int extents_x, int extents_y, int extents_w, int extents_h)
-{
-    if (!dst || !gradient || gradient->stop_count <= 0) return;
-    int nstops = gradient->stop_count;
-    if (nstops > DP_GRADIENT_STOPS) nstops = DP_GRADIENT_STOPS;
+                       const struct dp_gradient *g, const struct dp_coverage *cov_in,
+                       int dst_w, int dst_h, int ex, int ey, int ew, int eh) {
+    (void)ex; (void)ey; (void)ew; (void)eh;
+    if (!dst || !g || g->stop_count <= 0) return;
+    int nstops = g->stop_count > DP_GRADIENT_STOPS ? DP_GRADIENT_STOPS : g->stop_count;
     struct drect area = clip;
-    if (area.x0 < 0) area.x0 = 0;
-    if (area.y0 < 0) area.y0 = 0;
-    if (area.x1 > dst_w) area.x1 = dst_w;
-    if (area.y1 > dst_h) area.y1 = dst_h;
-    if (coverage && coverage->pixels) {
-        if (area.x0 < coverage->x) area.x0 = coverage->x;
-        if (area.y0 < coverage->y) area.y0 = coverage->y;
+    area.x0 = i32_max(area.x0, 0); area.y0 = i32_max(area.y0, 0);
+    area.x1 = i32_min(area.x1, dst_w); area.y1 = i32_min(area.y1, dst_h);
+    if (cov_in && cov_in->pixels) {
+        if (area.x0 < cov_in->x) area.x0 = cov_in->x;
+        if (area.y0 < cov_in->y) area.y0 = cov_in->y;
     }
     if (area.x0 >= area.x1 || area.y0 >= area.y1) return;
 
     struct dp_grad_stop stops[DP_GRADIENT_STOPS];
     for (int i = 0; i < nstops; i++) {
-        uint32_t c = gradient->stops[i].rgba;
-        double a = (double)(c & 0xffu);
-        double scale = a / 255.0;
-        stops[i].offset = gradient->stops[i].offset;
-        stops[i].a = a;
-        stops[i].r = (double)((c >> 24) & 0xffu) * scale;
-        stops[i].g = (double)((c >> 16) & 0xffu) * scale;
-        stops[i].b = (double)((c >> 8) & 0xffu) * scale;
+        uint32_t c = g->stops[i].rgba;
+        double a = (double)(c & 0xffu), sc = a / 255.0;
+        stops[i] = (struct dp_grad_stop){
+            g->stops[i].offset, a,
+            (double)((c >> 24) & 0xffu) * sc,
+            (double)((c >> 16) & 0xffu) * sc,
+            (double)((c >> 8) & 0xffu) * sc,
+        };
     }
     for (int i = 1; i < nstops; i++) {
         struct dp_grad_stop key = stops[i];
         int j = i - 1;
-        while (j >= 0 && stops[j].offset > key.offset) {
-            stops[j + 1] = stops[j];
-            j--;
-        }
+        while (j >= 0 && stops[j].offset > key.offset) { stops[j + 1] = stops[j]; j--; }
         stops[j + 1] = key;
     }
 
-    struct dp_pattern m = gradient->matrix;
+    struct dp_pattern m = g->matrix;
     if (m.xx == 0.0 && m.xy == 0.0 && m.yx == 0.0 && m.yy == 0.0)
         m = (struct dp_pattern){ 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
 
-    if (!gradient->radial) {
-        double gdx = gradient->p2x - gradient->p1x;
-        double gdy = gradient->p2y - gradient->p1y;
-        double len2 = gdx * gdx + gdy * gdy;
+    if (!g->radial) {
+        double gdx = g->p2x - g->p1x, gdy = g->p2y - g->p1y, len2 = gdx * gdx + gdy * gdy;
         double tx = 0.0, ty = 0.0, t0 = 0.0;
         if (len2 > 1e-18) {
             double ux = gdx / len2, uy = gdy / len2;
             tx = m.xx * ux + m.yx * uy;
             ty = m.xy * ux + m.yy * uy;
-            t0 = (m.x0 - gradient->p1x) * ux + (m.y0 - gradient->p1y) * uy;
+            t0 = (m.x0 - g->p1x) * ux + (m.y0 - g->p1y) * uy;
         }
         for (int y = area.y0; y < area.y1; y++) {
             uint32_t *row = dst + (size_t)y * (size_t)dst_stride;
-            const unsigned char *mask = coverage && coverage->pixels ?
-                coverage->pixels + (size_t)(y - coverage->y) * (size_t)coverage->stride +
-                (size_t)(area.x0 - coverage->x) : NULL;
+            const unsigned char *mask = cov_in && cov_in->pixels ?
+                cov_in->pixels + (size_t)(y - cov_in->y) * (size_t)cov_in->stride + (size_t)(area.x0 - cov_in->x) : NULL;
             double row_t = ty * ((double)y + 0.5) + t0 + tx * 0.5;
             for (int x = area.x0; x < area.x1; x++) {
                 uint8_t cov = mask ? *mask++ : 0xffu;
                 if (!cov) continue;
-                double a, r, g, b;
-                if (!dp_gradient_sample(stops, nstops, row_t + tx * (double)x,
-                        gradient->extend, &a, &r, &g, &b))
-                    continue;
-                uint32_t src = dp_pack_dither(a, r, g, b, x, y);
-                if (!src) continue;
-                row[x] = dp_masked_over(row[x], src, cov);
+                double a, r, gr, b;
+                if (!dp_gradient_sample(stops, nstops, row_t + tx * (double)x, g->extend, &a, &r, &gr, &b)) continue;
+                uint32_t src = dp_pack_dither(a, r, gr, b, x, y);
+                if (src) row[x] = dp_masked_over(row[x], src, cov);
             }
         }
         return;
     }
 
-    double cdx = gradient->p2x - gradient->p1x;
-    double cdy = gradient->p2y - gradient->p1y;
-    double dr = gradient->r2 - gradient->r1;
-    bool concentric = cdx == 0.0 && cdy == 0.0 && gradient->r1 == 0.0 && gradient->r2 > 0.0;
-    double inv_r2 = concentric ? 1.0 / gradient->r2 : 0.0;
+    double cdx = g->p2x - g->p1x, cdy = g->p2y - g->p1y, dr = g->r2 - g->r1;
+    bool conc = cdx == 0.0 && cdy == 0.0 && g->r1 == 0.0 && g->r2 > 0.0;
+    double inv_r2 = conc ? 1.0 / g->r2 : 0.0;
     double qa = cdx * cdx + cdy * cdy - dr * dr;
-
     for (int y = area.y0; y < area.y1; y++) {
         uint32_t *row = dst + (size_t)y * (size_t)dst_stride;
-        const unsigned char *mask = coverage && coverage->pixels ?
-            coverage->pixels + (size_t)(y - coverage->y) * (size_t)coverage->stride +
-            (size_t)(area.x0 - coverage->x) : NULL;
-        double base_px = m.xy * ((double)y + 0.5) + m.x0 - gradient->p1x + m.xx * 0.5;
-        double base_py = m.yy * ((double)y + 0.5) + m.y0 - gradient->p1y + m.yx * 0.5;
+        const unsigned char *mask = cov_in && cov_in->pixels ?
+            cov_in->pixels + (size_t)(y - cov_in->y) * (size_t)cov_in->stride + (size_t)(area.x0 - cov_in->x) : NULL;
+        double bpx = m.xy * ((double)y + 0.5) + m.x0 - g->p1x + m.xx * 0.5;
+        double bpy = m.yy * ((double)y + 0.5) + m.y0 - g->p1y + m.yx * 0.5;
         for (int x = area.x0; x < area.x1; x++) {
             uint8_t cov = mask ? *mask++ : 0xffu;
             if (!cov) continue;
-            double px = base_px + m.xx * (double)x;
-            double py = base_py + m.yx * (double)x;
-            double t;
-            if (concentric) {
+            double px = bpx + m.xx * (double)x, py = bpy + m.yx * (double)x, t;
+            if (conc) {
                 t = sqrt(px * px + py * py) * inv_r2;
             } else {
-                double qb = px * cdx + py * cdy + gradient->r1 * dr;
-                double qc = px * px + py * py - gradient->r1 * gradient->r1;
+                double qb = px * cdx + py * cdy + g->r1 * dr;
+                double qc = px * px + py * py - g->r1 * g->r1;
                 if (fabs(qa) < 1e-12) {
                     if (fabs(qb) < 1e-12) continue;
                     t = 0.5 * qc / qb;
-                    if (gradient->r1 + t * dr < 0.0) continue;
+                    if (g->r1 + t * dr < 0.0) continue;
                 } else {
                     double disc = qb * qb - qa * qc;
                     if (disc < 0.0) continue;
-                    double root = sqrt(disc);
-                    double t1 = (qb + root) / qa;
-                    double t2 = (qb - root) / qa;
-                    bool v1 = gradient->r1 + t1 * dr >= 0.0;
-                    bool v2 = gradient->r1 + t2 * dr >= 0.0;
+                    double root = sqrt(disc), t1 = (qb + root) / qa, t2 = (qb - root) / qa;
+                    bool v1 = g->r1 + t1 * dr >= 0.0, v2 = g->r1 + t2 * dr >= 0.0;
                     if (v1 && v2) t = t1 > t2 ? t1 : t2;
                     else if (v1) t = t1;
                     else if (v2) t = t2;
                     else continue;
                 }
             }
-            double a, r, g, b;
-            if (!dp_gradient_sample(stops, nstops, t, gradient->extend, &a, &r, &g, &b))
-                continue;
-            uint32_t src = dp_pack_dither(a, r, g, b, x, y);
-            if (!src) continue;
-            row[x] = dp_masked_over(row[x], src, cov);
+            double a, r, gr, b;
+            if (!dp_gradient_sample(stops, nstops, t, g->extend, &a, &r, &gr, &b)) continue;
+            uint32_t src = dp_pack_dither(a, r, gr, b, x, y);
+            if (src) row[x] = dp_masked_over(row[x], src, cov);
         }
     }
 }

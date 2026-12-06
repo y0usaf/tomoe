@@ -845,14 +845,11 @@ static void shape_path(struct dpath *path, const struct ui_op *op, double dx, do
 }
 
 
-static bool fill_path_color(struct ui_canvas *canvas, struct drect area,
-        const struct dpath *path, double red, double green, double blue, double alpha) {
-    uint32_t rgba = ((uint32_t)(red * 255.0 + 0.5) << 24) |
-        ((uint32_t)(green * 255.0 + 0.5) << 16) |
-        ((uint32_t)(blue * 255.0 + 0.5) << 8) | (uint32_t)(alpha * 255.0 + 0.5);
+static bool fill_path(struct ui_canvas *canvas, struct drect area, const struct dpath *path,
+        uint32_t rgba) {
     uint32_t color;
     int opaque;
-    color_pixel(rgba, alpha, &color, &opaque);
+    color_pixel(rgba, (rgba & 0xff) / 255.0, &color, &opaque);
     return dp_fill_color((uint32_t *)canvas->pixels, (int)(canvas->stride / 4), area,
         path, color, opaque);
 }
@@ -870,18 +867,13 @@ static bool stroke_path_color(struct ui_canvas *canvas, struct drect area,
         path, width, cap, join, color, opaque);
 }
 
-static bool fill_path(struct ui_canvas *canvas, struct drect area, const struct dpath *path,
-        uint32_t rgba) {
-    double red, green, blue, alpha;
-    color_components(rgba, &red, &green, &blue, &alpha);
-    return fill_path_color(canvas, area, path, red, green, blue, alpha);
-}
-
 static bool stroke_path(struct ui_canvas *canvas, struct drect area, const struct dpath *path,
         double width, int cap, int join, uint32_t rgba) {
-    double red, green, blue, alpha;
-    color_components(rgba, &red, &green, &blue, &alpha);
-    return stroke_path_color(canvas, area, path, width, cap, join, red, green, blue, alpha);
+    uint32_t color;
+    int opaque;
+    color_pixel(rgba, (rgba & 0xff) / 255.0, &color, &opaque);
+    return dp_stroke_color((uint32_t *)canvas->pixels, (int)(canvas->stride / 4), area,
+        path, width, cap, join, color, opaque);
 }
 
 static bool clip_paints(const struct ui_surface *surface) {
@@ -1384,6 +1376,25 @@ static bool shape_fill_opaque(const struct ui_op *op) {
     return true;
 }
 
+static inline double shadow_base_mask(double bx, double by, double hx, double hy, double r,
+        bool inset, bool opaque_fill) {
+    double bd = rounded_box_sdf(bx, by, hx, hy, r);
+    if (inset) return bd >= 0.5 ? 0.0 : (bd <= -0.5 ? 1.0 : 0.5 - bd);
+    if (opaque_fill) return bd <= -1.0 ? 0.0 : 1.0;
+    return bd <= -0.5 ? 0.0 : (bd >= 0.5 ? 1.0 : bd + 0.5);
+}
+
+static inline void shadow_blend(uint32_t *dst, double red, double green, double blue,
+        double ea, double n) {
+    uint8_t a8 = ui_quantize_u8(ea, n, 255);
+    if (!a8) return;
+    uint32_t src = ((uint32_t)a8 << 24) |
+        ((uint32_t)ui_quantize_u8(red * ea, n, a8) << 16) |
+        ((uint32_t)ui_quantize_u8(green * ea, n, a8) << 8) |
+        (uint32_t)ui_quantize_u8(blue * ea, n, a8);
+    *dst = dp_masked_over(*dst, src, 0xffu);
+}
+
 static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op, int index,
         struct drect area, bool inset) {
     static const double gl8_x[8] = {
@@ -1397,12 +1408,10 @@ static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op,
     const double *shadow = op->shadow[index];
     double red, green, blue, alpha;
     color_components(op->shadow_rgba[index], &red, &green, &blue, &alpha);
-    if (!(alpha > 0.0)) return true;
-    if (inset && !(op->width > 0.0 && op->height > 0.0)) return true;
+    if (!(alpha > 0.0) || (inset && !(op->width > 0.0 && op->height > 0.0))) return true;
 
     double ox = shadow[0], oy = shadow[1];
-    double blur = shadow[2] > 0.0 ? shadow[2] : 0.0;
-    double spread = shadow[3];
+    double blur = shadow[2] > 0.0 ? shadow[2] : 0.0, spread = shadow[3];
     double base_hx = op->width * 0.5, base_hy = op->height * 0.5;
     double base_cx = op->x + base_hx, base_cy = op->y + base_hy;
     double base_r = fmax(0.0, fmin(op->radius, fmin(base_hx, base_hy)));
@@ -1418,73 +1427,52 @@ static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op,
     double sigma = crisp ? 0.0 : blur * 0.5;
     double pad = crisp ? 1.0 : ceil(4.0 * sigma) + 1.0;
 
-    struct drect bounds;
-    if (inset) {
-        bounds = (struct drect){
-            (int)floor(op->x) - 1, (int)floor(op->y) - 1,
-            (int)ceil(op->x + op->width) + 1, (int)ceil(op->y + op->height) + 1
-        };
-    } else {
-        bounds = (struct drect){
-            (int)floor(sh_cx - sh_hx - pad), (int)floor(sh_cy - sh_hy - pad),
-            (int)ceil(sh_cx + sh_hx + pad), (int)ceil(sh_cy + sh_hy + pad)
-        };
-    }
+    struct drect bounds = inset
+        ? (struct drect){ (int)floor(op->x) - 1, (int)floor(op->y) - 1,
+                          (int)ceil(op->x + op->width) + 1, (int)ceil(op->y + op->height) + 1 }
+        : (struct drect){ (int)floor(sh_cx - sh_hx - pad), (int)floor(sh_cy - sh_hy - pad),
+                          (int)ceil(sh_cx + sh_hx + pad), (int)ceil(sh_cy + sh_hy + pad) };
     struct drect rect = drect_intersect(area, bounds);
     if (rect.x0 >= rect.x1 || rect.y0 >= rect.y1) return true;
 
     uint32_t *pixels = (uint32_t *)canvas->pixels;
     int stride = (int)(canvas->stride / 4);
     bool opaque_fill = !inset && shape_fill_opaque(op);
+    double skip_margin = opaque_fill ? 1.0 : 0.5;
+    double skip_hx = fmin(base_hx - base_r, base_hx - skip_margin) - 1e-6;
+    double skip_hy = fmin(base_hy - base_r, base_hy - skip_margin) - 1e-6;
+    int skip_x0 = 0, skip_x1 = 0;
+    bool can_skip_interior = !inset && skip_hx > 0.0 && skip_hy > 0.0;
+    if (can_skip_interior) {
+        skip_x0 = (int)ceil(base_cx - skip_hx - 0.5);
+        skip_x1 = (int)floor(base_cx + skip_hx - 0.5) + 1;
+        if (skip_x0 >= skip_x1) can_skip_interior = false;
+    }
 
     if (crisp) {
         for (int y = rect.y0; y < rect.y1; y++) {
             uint32_t *row = pixels + (size_t)y * (size_t)stride;
-            double py = (double)y + 0.5;
-            double by = py - base_cy;
-            double sy = py - sh_cy;
+            double py = (double)y + 0.5, by = py - base_cy, sy = py - sh_cy;
+            bool skip_row = can_skip_interior && fabs(by) <= skip_hy;
             for (int x = rect.x0; x < rect.x1; x++) {
+                if (skip_row && x >= skip_x0 && x < skip_x1) { x = skip_x1 - 1; continue; }
                 double px = (double)x + 0.5;
-                double bx = px - base_cx;
-                double bd = rounded_box_sdf(bx, by, base_hx, base_hy, base_r);
-                double mask;
-                if (inset) {
-                    mask = 0.5 - bd;
-                    if (!(mask > 0.0)) continue;
-                    if (mask > 1.0) mask = 1.0;
-                } else if (opaque_fill) {
-                    if (bd <= -1.0) continue;
-                    mask = 1.0;
-                } else {
-                    mask = bd + 0.5;
-                    if (!(mask > 0.0)) continue;
-                    if (mask > 1.0) mask = 1.0;
-                }
-                double val;
-                if (sh_empty) {
-                    val = 1.0;
-                } else {
+                double mask = shadow_base_mask(px - base_cx, by, base_hx, base_hy, base_r, inset, opaque_fill);
+                if (!(mask > 0.0)) continue;
+                double val = 1.0;
+                if (!sh_empty) {
                     double sd = rounded_box_sdf(px - sh_cx, sy, sh_hx, sh_hy, sh_r);
                     val = inset ? (0.5 + sd) : (0.5 - sd);
                     if (!(val > 0.0)) continue;
                     if (val > 1.0) val = 1.0;
                 }
-                double ea = alpha * val * mask * 255.0;
-                uint8_t a8 = ui_quantize_u8(ea, 0.5, 255);
-                if (!a8) continue;
-                uint8_t r8 = ui_quantize_u8(red * ea, 0.5, a8);
-                uint8_t g8 = ui_quantize_u8(green * ea, 0.5, a8);
-                uint8_t b8 = ui_quantize_u8(blue * ea, 0.5, a8);
-                uint32_t src = ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
-                    ((uint32_t)g8 << 8) | (uint32_t)b8;
-                row[x] = dp_masked_over(row[x], src, 0xffu);
+                shadow_blend(&row[x], red, green, blue, alpha * val * mask * 255.0, 0.5);
             }
         }
         return true;
     }
 
-    const double sqrt2 = 1.41421356237309504880;
-    double s_sqrt2 = sigma * sqrt2;
+    double s_sqrt2 = sigma * 1.41421356237309504880;
     double inv_s = 1.0 / s_sqrt2;
     double cy_flat = sh_hy - sh_r;
     double x_flat_limit = sh_hx - sh_r - 3.5 * sigma;
@@ -1492,46 +1480,36 @@ static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op,
 
     for (int y = rect.y0; y < rect.y1; y++) {
         uint32_t *row = pixels + (size_t)y * (size_t)stride;
-        double py = (double)y + 0.5;
-        double by = py - base_cy;
-        double ay = fabs(py - sh_cy);
-        double ymid = 0.0;
-        double y_full = 0.0;
-        double tap_w[16], tap_wt[16];
+        double py = (double)y + 0.5, by = py - base_cy, ay = fabs(py - sh_cy);
+        double ymid = 0.0, y_full = 0.0, tap_w[16], tap_wt[16];
         int tap_count = 0;
 
         if (!sh_empty) {
             if (sh_r <= 0.0 || ay + 3.5 * sigma <= cy_flat) {
                 y_full = ui_erf_box(ay, sh_hy, inv_s);
             } else {
-                if (cy_flat > 0.0)
-                    ymid = ui_erf_box(ay, cy_flat, inv_s);
+                if (cy_flat > 0.0) ymid = ui_erf_box(ay, cy_flat, inv_s);
                 double cap_sum = 0.0;
                 double caps[2][2] = { { cy_flat, sh_hy }, { -sh_hy, -cy_flat } };
                 for (int c = 0; c < 2; c++) {
                     double lo = fmax(caps[c][0], ay - 4.0 * sigma);
                     double hi = fmin(caps[c][1], ay + 4.0 * sigma);
                     if (!(hi > lo)) continue;
-                    double ca = 0.5 * erf((lo - ay) * inv_s);
-                    double cb = 0.5 * erf((hi - ay) * inv_s);
+                    double ca = 0.5 * erf((lo - ay) * inv_s), cb = 0.5 * erf((hi - ay) * inv_s);
                     double dc = cb - ca;
                     if (dc <= 1e-7) continue;
-                    double mid = 0.5 * (ca + cb);
-                    double half = 0.5 * dc;
+                    double mid = 0.5 * (ca + cb), half = 0.5 * dc;
                     for (int k = 0; k < 8; k++) {
-                        double u = mid + half * gl8_x[k];
-                        double yp = ay + s_sqrt2 * ui_erfinv(2.0 * u);
+                        double yp = ay + s_sqrt2 * ui_erfinv(2.0 * (mid + half * gl8_x[k]));
                         if (yp < lo) yp = lo;
                         if (yp > hi) yp = hi;
                         double dy = fabs(yp) - cy_flat;
                         if (dy < 0.0) dy = 0.0;
                         if (dy > sh_r) dy = sh_r;
-                        double w = (sh_hx - sh_r) + sqrt(fmax(0.0, sh_r * sh_r - dy * dy));
+                        tap_w[tap_count] = (sh_hx - sh_r) + sqrt(fmax(0.0, sh_r * sh_r - dy * dy));
                         double wt = gl8_w[k] * half;
-                        tap_w[tap_count] = w;
-                        tap_wt[tap_count] = wt;
+                        tap_wt[tap_count++] = wt;
                         cap_sum += wt;
-                        tap_count++;
                     }
                 }
                 y_full = ymid + cap_sum;
@@ -1539,28 +1517,16 @@ static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op,
             if (!inset && !(y_full > 1e-6)) continue;
         }
 
+        bool skip_row = can_skip_interior && fabs(by) <= skip_hy;
         for (int x = rect.x0; x < rect.x1; x++) {
+            if (skip_row && x >= skip_x0 && x < skip_x1) { x = skip_x1 - 1; continue; }
             double px = (double)x + 0.5;
-            double bx = px - base_cx;
-            double bd = rounded_box_sdf(bx, by, base_hx, base_hy, base_r);
-            double mask;
-            if (inset) {
-                mask = 0.5 - bd;
-                if (!(mask > 0.0)) continue;
-                if (mask > 1.0) mask = 1.0;
-            } else if (opaque_fill) {
-                if (bd <= -1.0) continue;
-                mask = 1.0;
-            } else {
-                mask = bd + 0.5;
-                if (!(mask > 0.0)) continue;
-                if (mask > 1.0) mask = 1.0;
-            }
-            double val;
-            if (sh_empty) {
-                val = 1.0;
-            } else {
-                double ax = fabs(px - sh_cx);
+            double ax = fabs(px - sh_cx);
+            if (!inset && !sh_empty && ax >= x_reach) continue;
+            double mask = shadow_base_mask(px - base_cx, by, base_hx, base_hy, base_r, inset, opaque_fill);
+            if (!(mask > 0.0)) continue;
+            double val = 1.0;
+            if (!sh_empty) {
                 double box_v;
                 if (ax >= x_reach) {
                     box_v = 0.0;
@@ -1575,16 +1541,7 @@ static bool rounded_box_shadow(struct ui_canvas *canvas, const struct ui_op *op,
                 if (!(val > 0.0)) continue;
                 if (val > 1.0) val = 1.0;
             }
-            double n = ui_ign(x, y);
-            double ea = alpha * val * mask * 255.0;
-            uint8_t a8 = ui_quantize_u8(ea, n, 255);
-            if (!a8) continue;
-            uint8_t r8 = ui_quantize_u8(red * ea, n, a8);
-            uint8_t g8 = ui_quantize_u8(green * ea, n, a8);
-            uint8_t b8 = ui_quantize_u8(blue * ea, n, a8);
-            uint32_t src = ((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
-                ((uint32_t)g8 << 8) | (uint32_t)b8;
-            row[x] = dp_masked_over(row[x], src, 0xffu);
+            shadow_blend(&row[x], red, green, blue, alpha * val * mask * 255.0, ui_ign(x, y));
         }
     }
     return true;
@@ -2412,80 +2369,83 @@ void ui_render(struct output *o, struct frame *f, const struct presentation *pla
     if (plan ? !presentation_output_for(plan, o->screen) :
             (!output_is_active(o) && !o->server->configuring_outputs)) return;
     const struct ui_set *set = plan ? plan->ui : o->server->ui;
-    if (!set) return;
-    double now = f->sample > 0 ? f->sample : monotonic_seconds();
+    if (!set || !set->count) return;
+    const char *screen_name = o->screen->name;
+    const struct settings *st = &o->server->settings;
+    double now = f->sample > 0 ? f->sample : -1.0;
     for (size_t i = 0; i < set->count; i++) {
         const struct ui_surface *surface = set->surfaces[i];
-        if (surface->layer != layer || !surface_matches_output(surface, o, plan)) continue;
-        struct ui_asset *shown = shown_backdrop(surface);
-        int x, y;
-        double epoch;
-        struct texture *image = ui_asset_backdrop(shown, &x, &y);
-        struct gfx_prog *shader = ui_asset_shader(shown, &epoch);
+        if (surface->layer != layer) continue;
+        if (surface->output[0] && (!screen_name || strcmp(surface->output, screen_name) != 0))
+            continue;
+        struct texture *image = NULL;
+        struct gfx_prog *shader = NULL;
+        int x = 0, y = 0;
+        double epoch = 0.0;
+        if (surface->backdrop) {
+            struct ui_asset *shown = shown_backdrop(surface);
+            image = ui_asset_backdrop(shown, &x, &y);
+            shader = ui_asset_shader(shown, &epoch);
+        }
         int left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
-        const struct settings *st = &o->server->settings;
         if (surface->blur >= 0 && st->blur_enabled)
             effect_blur(f, (struct fbox){ left, top, surface->width, surface->height },
                 surface->blur, st->blur_passes, st->blur_offset, st->blur_margin, 1);
         if (image) draw_texture(f, image, left + x, top + y, NULL);
         if (shader || surface->trail_on) {
-            bool still = shader_still(o->server, surface, now);
-            struct tomoe *server = o->server;
-            double clock = surface_clock(server, surface, now);
-            struct fbox area = { left, top, surface->width, surface->height };
-            float windows[4 * UI_SHADER_WINDOWS];
-            float selection[16], marks_box[4];
-            struct shader_inputs inputs = { surface->shader_data, surface->shader_data_count,
-                windows, surface->shader_window_count, NULL, NULL, NULL, NULL,
-                surface->shader_opaque, NULL, effects_frost_stamp(o->server), NULL, 0, surface };
-            if (layer == UI_LAYER_SCREENSHOT) {
-                struct texture *marks;
-                struct fbox marks_at;
-                marks_box[0] = marks_box[1] = marks_box[2] = marks_box[3] = 0;
-                inputs.marks_box = marks_box;
-                if (screenshot_selection(o, area, now, selection)) inputs.selection = selection;
-                if (screenshot_marks(o, &marks, &marks_at, &inputs.marks_owner,
-                        &inputs.marks_seq)) {
-                    inputs.marks = marks;
-                    marks_box[0] = (float)(o->x - area.x + marks_at.x);
-                    marks_box[1] = (float)(area.y + area.height -
-                        (o->y + marks_at.y + marks_at.height));
-                    marks_box[2] = (float)marks_at.width;
-                    marks_box[3] = (float)marks_at.height;
-                    inputs.marks_box = marks_box;
+            if (now < 0.0) now = monotonic_seconds();
+            if (!shader_still(o->server, surface, now)) {
+                struct fbox area = { left, top, surface->width, surface->height };
+                if (shader) {
+                    double clock = surface_clock(o->server, surface, now);
+                    float windows[4 * UI_SHADER_WINDOWS], selection[16], marks_box[4];
+                    struct shader_inputs inputs = { surface->shader_data, surface->shader_data_count,
+                        windows, surface->shader_window_count, NULL, NULL, NULL, NULL,
+                        surface->shader_opaque, NULL, effects_frost_stamp(o->server), NULL, 0, surface };
+                    if (layer == UI_LAYER_SCREENSHOT) {
+                        struct texture *marks;
+                        struct fbox marks_at;
+                        marks_box[0] = marks_box[1] = marks_box[2] = marks_box[3] = 0;
+                        inputs.marks_box = marks_box;
+                        if (screenshot_selection(o, area, now, selection)) inputs.selection = selection;
+                        if (screenshot_marks(o, &marks, &marks_at, &inputs.marks_owner, &inputs.marks_seq)) {
+                            inputs.marks = marks;
+                            marks_box[0] = (float)(o->x - area.x + marks_at.x);
+                            marks_box[1] = (float)(area.y + area.height - (o->y + marks_at.y + marks_at.height));
+                            marks_box[2] = (float)marks_at.width;
+                            marks_box[3] = (float)marks_at.height;
+                        }
+                    }
+                    for (int w = 0; w < surface->shader_window_count; w++) {
+                        struct fbox box;
+                        float *out = &windows[4 * w];
+                        if (!window_drawn_box(o->server, plan, f, surface->shader_windows[w], &box)) {
+                            out[0] = out[1] = out[2] = out[3] = 0;
+                            continue;
+                        }
+                        out[0] = box.x - area.x;
+                        out[1] = area.y + area.height - (box.y + box.height);
+                        out[2] = box.width;
+                        out[3] = box.height;
+                    }
+                    if (surface->shader_clocked) epoch = surface->shader_clock;
+                    double time;
+                    int frame = (int)fmin((double)o->frames, (double)INT_MAX);
+                    if (shader_settled(surface, clock)) {
+                        time = surface->shader_until;
+                    } else if (surface->fps > 0) {
+                        double tick = floor((clock - epoch) * surface->fps);
+                        time = tick / surface->fps;
+                        frame = (int)fmin(tick, INT_MAX);
+                    } else {
+                        time = clock - epoch;
+                    }
+                    if (surface->shader_reach > 0)
+                        shader_reach(f, shader, area, time, frame, &inputs, surface->shader_reach);
+                    else
+                        effect_shader(f, shader, area, time, frame, &inputs);
                 }
-            }
-            for (int w = 0; w < surface->shader_window_count; w++) {
-                struct fbox box;
-                float *out = &windows[4 * w];
-                if (!window_drawn_box(o->server, plan, f, surface->shader_windows[w], &box)) {
-                    out[0] = out[1] = out[2] = out[3] = 0;
-                    continue;
-                }
-                out[0] = box.x - area.x;
-                out[1] = area.y + area.height - (box.y + box.height);
-                out[2] = box.width;
-                out[3] = box.height;
-            }
-            if (surface->shader_clocked) epoch = surface->shader_clock;
-            if (!still && shader) {
-                double time;
-                int frame = (int)fmin((double)o->frames, (double)INT_MAX);
-                if (shader_settled(surface, clock)) {
-                    time = surface->shader_until;
-                } else if (surface->fps > 0) {
-                    double tick = floor((clock - epoch) * surface->fps);
-                    time = tick / surface->fps;
-                    frame = (int)fmin(tick, INT_MAX);
-                } else {
-                    time = clock - epoch;
-                }
-                if (surface->shader_reach > 0) shader_reach(f, shader, area, time, frame, &inputs,
-                    surface->shader_reach);
-                else effect_shader(f, shader, area, time, frame, &inputs);
-            }
-            if (!still && surface->trail_on) {
-                effect_trail(f, area, &surface->trail);
+                if (surface->trail_on) effect_trail(f, area, &surface->trail);
             }
         }
         if (surface->canvas && surface->canvas->texture)

@@ -1,42 +1,21 @@
 #define _GNU_SOURCE
 
 #include "network.h"
+#include "common.h"
 
 #include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <stdarg.h>
-#include <poll.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
-
-#include "bus.h"
 
 #define NETWORK_NM "org.freedesktop.NetworkManager"
 #define NETWORK_ROOT_PATH "/org/freedesktop/NetworkManager"
 #define NETWORK_ROOT_IFACE "org.freedesktop.NetworkManager"
 #define NETWORK_CONN_IFACE "org.freedesktop.NetworkManager.Connection.Active"
 #define NETWORK_AP_IFACE "org.freedesktop.NetworkManager.AccessPoint"
-#define NETWORK_PROPERTIES "org.freedesktop.DBus.Properties"
-#define NETWORK_DBUS "org.freedesktop.DBus"
-#define NETWORK_DBUS_PATH "/org/freedesktop/DBus"
 #define NETWORK_NO_PATH "/"
 #define NETWORK_WIFI_TYPE "802-11-wireless"
 #define NETWORK_STATE_CONNECTED 50U
 #define NETWORK_DEFAULT_ROOT "/sys/class/net"
-#define NETWORK_SYSTEM_ADDRESS "unix:path=/run/dbus/system_bus_socket"
 
-#define NETWORK_SETUP_USEC 2000000ULL
-#define NETWORK_REQUEST_USEC 2000000ULL
-#define NETWORK_SYSFS_INTERVAL_USEC 30000000ULL
-#define NETWORK_POLL_MESSAGES 64U
-#define NETWORK_POLL_BUDGET_USEC 4000ULL
 #define NETWORK_MAX_TEXT 4096U
 #define NETWORK_MAX_PATH 4096U
 #define NETWORK_MAX_SSID 4096U
@@ -44,1400 +23,716 @@
 #define NETWORK_MAX_DIRS 256U
 #define NETWORK_MAX_PENDING 64U
 
-enum network_call_kind {
-    NETWORK_CALL_OWNER,
-    NETWORK_CALL_GET_ALL,
-};
-
-enum network_scope {
-    NETWORK_SCOPE_ROOT,
-    NETWORK_SCOPE_CONN,
-    NETWORK_SCOPE_AP,
+enum { NETWORK_CALL_OWNER, NETWORK_CALL_GET_ALL };
+enum network_scope { NETWORK_SCOPE_ROOT, NETWORK_SCOPE_CONN, NETWORK_SCOPE_AP };
+enum {
+    INV_STATE = 1U << 0, INV_PRIMARY = 1U << 1, INV_TYPE = 1U << 2,
+    INV_SPECIFIC = 1U << 3, INV_SSID = 1U << 4, INV_STRENGTH = 1U << 5,
 };
 
 struct network_props {
-    int state;
+    int state, primary, type, specific, ssid, strength;
     uint32_t state_value;
-    int primary;
     char primary_value[NETWORK_MAX_PATH + 1U];
-    int type;
     char type_value[NETWORK_MAX_TEXT + 1U];
-    int specific;
     char specific_value[NETWORK_MAX_PATH + 1U];
-    int ssid;
     unsigned char ssid_value[NETWORK_MAX_SSID];
     size_t ssid_length;
-    int strength;
     uint8_t strength_value;
 };
 
-struct network_invalidated {
-    int state;
-    int primary;
-    int type;
-    int specific;
-    int ssid;
-    int strength;
-};
-
 struct network_call {
-    enum network_call_kind kind;
+    struct sup_call link;
+    int kind;
     enum network_scope scope;
     struct tomoe_network *network;
-    struct network_call *next;
-    tomoe_bus_slot *slot;
-    uint64_t owner_epoch;
-    uint64_t primary_chain_epoch;
-    uint64_t primary_signal_epoch;
-    uint64_t specific_chain_epoch;
-    uint64_t specific_signal_epoch;
-    uint64_t state_epoch;
-    uint64_t type_epoch;
-    uint64_t ssid_epoch;
-    uint64_t strength_epoch;
-    uint64_t request_serial;
-    uint64_t deadline_usec;
+    uint64_t owner_epoch, primary_chain_epoch, primary_signal_epoch;
+    uint64_t specific_chain_epoch, specific_signal_epoch;
+    uint64_t state_epoch, type_epoch, ssid_epoch, strength_epoch, request_serial;
     char path[NETWORK_MAX_PATH + 1U];
     char owner[256];
 };
 
 struct network_raw {
-    int state_known;
+    int state_known, primary_known, type_known, specific_known, ssid_known, strength_known;
     uint32_t state;
-    int primary_known;
     char primary[NETWORK_MAX_PATH + 1U];
-    int type_known;
     char type[NETWORK_MAX_TEXT + 1U];
-    int specific_known;
     char specific[NETWORK_MAX_PATH + 1U];
-    int ssid_known;
     unsigned char ssid[NETWORK_MAX_SSID];
     size_t ssid_length;
-    int strength_known;
     uint8_t strength;
-};
-
-struct text_buffer {
-    char *data;
-    size_t length;
-    size_t capacity;
 };
 
 struct tomoe_network {
     struct tomoe_bus *bus;
     tomoe_bus_slot *matches[3];
-    struct network_call *calls;
+    struct sup_call *calls;
     size_t pending_count;
 
     char sysfs_root[NETWORK_MAX_PATH + 1U];
-    int sysfs_enabled;
-    int sysfs_connected;
+    int sysfs_enabled, sysfs_connected;
     uint64_t sysfs_next_usec;
 
-    int bus_disabled;
-    int nm_authoritative;
+    int bus_disabled, nm_authoritative;
     char owner[256];
-    uint64_t owner_epoch;
+    uint64_t owner_epoch, state_epoch, primary_chain_epoch, primary_signal_epoch;
+    uint64_t type_epoch, specific_chain_epoch, specific_signal_epoch, ssid_epoch, strength_epoch;
+    uint64_t next_request_serial, applied_state_serial, applied_primary_serial;
+    uint64_t applied_type_serial, applied_specific_serial, applied_ssid_serial, applied_strength_serial;
+    int need_owner, need_root, need_conn, need_ap;
 
-    uint64_t state_epoch;
-    uint64_t primary_chain_epoch;
-    uint64_t primary_signal_epoch;
-    uint64_t type_epoch;
-    uint64_t specific_chain_epoch;
-    uint64_t specific_signal_epoch;
-    uint64_t ssid_epoch;
-    uint64_t strength_epoch;
-    uint64_t next_request_serial;
-    uint64_t applied_state_serial;
-    uint64_t applied_primary_serial;
-    uint64_t applied_type_serial;
-    uint64_t applied_specific_serial;
-    uint64_t applied_ssid_serial;
-    uint64_t applied_strength_serial;
-
-    int need_owner;
-    int need_root;
-    int need_conn;
-    int need_ap;
     struct network_raw raw;
-
-    int connected;
-    int ssid_present;
-    uint8_t strength;
+    int connected, ssid_present, changed;
     uint32_t public_ssid[NETWORK_MAX_SSID];
     size_t public_ssid_length;
+    uint8_t strength;
     uint64_t revision;
-    int changed;
     char *snapshot;
 };
 
-static void cancel_stale_calls(struct tomoe_network *network);
+static void cancel_stale_calls(struct tomoe_network *n);
 
-static uint64_t monotonic_usec(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return 0;
-    if ((uint64_t)ts.tv_sec > UINT64_MAX / 1000000ULL) return UINT64_MAX;
-    uint64_t seconds = (uint64_t)ts.tv_sec * 1000000ULL;
-    uint64_t micros = (uint64_t)ts.tv_nsec / 1000ULL;
-    return seconds > UINT64_MAX - micros ? UINT64_MAX : seconds + micros;
-}
+static int path_is_none(const char *p) { return !p[0] || !strcmp(p, NETWORK_NO_PATH); }
 
-static uint64_t deadline_after(uint64_t now, uint64_t duration) {
-    return now > UINT64_MAX - duration ? UINT64_MAX : now + duration;
-}
-
-static int bounded_string(const char *value, size_t limit) {
-    return value && strnlen(value, limit + 1U) <= limit;
-}
-
-static int valid_unique_name(const char *value) {
-    return bounded_string(value, 255U) && value[0] == ':';
-}
-
-static int valid_object_path(const char *value) {
-    return bounded_string(value, NETWORK_MAX_PATH) && value[0] == '/';
-}
-
-static int copy_bounded(char *destination, size_t capacity, const char *source,
-                        size_t limit) {
-    if (!source || !bounded_string(source, limit) ||
-        strlen(source) + 1U > capacity)
-        return -E2BIG;
-    memcpy(destination, source, strlen(source) + 1U);
-    return 0;
-}
-
-static void revision_bump(struct tomoe_network *network) {
-    network->revision++;
-    if (!network->revision) network->revision = 1;
-    network->changed = 1;
-}
-
-static int text_buffer_reserve(struct text_buffer *buffer, size_t extra) {
-    if (extra > SIZE_MAX - buffer->length - 1U) return -E2BIG;
-    size_t required = buffer->length + extra + 1U;
-    if (required <= buffer->capacity) return 0;
-    size_t capacity = buffer->capacity ? buffer->capacity : 128U;
-    while (capacity < required) {
-        if (capacity > SIZE_MAX / 2U) {
-            capacity = required;
-            break;
-        }
-        capacity *= 2U;
-    }
-    char *data = realloc(buffer->data, capacity);
-    if (!data) return -ENOMEM;
-    buffer->data = data;
-    buffer->capacity = capacity;
-    return 0;
-}
-
-static int text_buffer_append(struct text_buffer *buffer, const char *data,
-                              size_t length) {
-    int result = text_buffer_reserve(buffer, length);
-    if (result < 0) return result;
-    memcpy(buffer->data + buffer->length, data, length);
-    buffer->length += length;
-    buffer->data[buffer->length] = '\0';
-    return 0;
-}
-
-static int text_buffer_literal(struct text_buffer *buffer, const char *text) {
-    return text_buffer_append(buffer, text, strlen(text));
-}
-
-static int text_buffer_uint(struct text_buffer *buffer, unsigned value) {
-    char text[16];
-    int length = snprintf(text, sizeof(text), "%u", value);
-    if (length < 0 || (size_t)length >= sizeof(text)) return -EOVERFLOW;
-    return text_buffer_append(buffer, text, (size_t)length);
-}
-
-static int decode_ssid(const unsigned char *data, size_t length,
-                       uint32_t *output, size_t *output_length) {
-    size_t index = 0;
-    size_t count = 0;
-    while (index < length) {
-        uint32_t codepoint = 0xfffdU;
-        size_t consumed = 1U;
-        unsigned char first_byte = data[index];
-        if (first_byte < 0x80U) {
-            codepoint = first_byte;
-        } else if (first_byte >= 0xc2U && first_byte <= 0xdfU) {
-            if (index + 1U >= length) {
-                consumed = length - index;
-            } else if ((data[index + 1U] & 0xc0U) == 0x80U) {
-                codepoint = ((uint32_t)first_byte & 0x1fU) << 6U;
-                codepoint |= data[index + 1U] & 0x3fU;
-                consumed = 2U;
+static int decode_ssid(const unsigned char *data, size_t len, uint32_t *out, size_t *out_len) {
+    size_t i = 0, count = 0;
+    while (i < len) {
+        uint32_t cp = 0xfffdU;
+        size_t step = 1U;
+        unsigned char b0 = data[i];
+        if (b0 < 0x80U) {
+            cp = b0;
+        } else if (b0 >= 0xc2U && b0 <= 0xdfU) {
+            if (i + 1U >= len) step = len - i;
+            else if ((data[i + 1U] & 0xc0U) == 0x80U) {
+                cp = (((uint32_t)b0 & 0x1fU) << 6U) | (data[i + 1U] & 0x3fU);
+                step = 2U;
             }
-        } else if (first_byte >= 0xe0U && first_byte <= 0xefU) {
-            if (index + 1U < length) {
-                unsigned char second = data[index + 1U];
-                int second_ok = (second & 0xc0U) == 0x80U &&
-                    (first_byte != 0xe0U || second >= 0xa0U) &&
-                    (first_byte != 0xedu || second <= 0x9fU);
-                if (second_ok && index + 2U >= length) {
-                    consumed = length - index;
-                } else if (second_ok) {
-                    unsigned char third = data[index + 2U];
-                    if ((third & 0xc0U) == 0x80U) {
-                        codepoint = ((uint32_t)first_byte & 0x0fU) << 12U;
-                        codepoint |= ((uint32_t)second & 0x3fU) << 6U;
-                        codepoint |= third & 0x3fU;
-                        consumed = 3U;
-                    } else {
-                        consumed = 2U;
-                    }
-                }
+        } else if (b0 >= 0xe0U && b0 <= 0xefU && i + 1U < len) {
+            unsigned char b1 = data[i + 1U];
+            if ((b1 & 0xc0U) == 0x80U && (b0 != 0xe0U || b1 >= 0xa0U) && (b0 != 0xedU || b1 <= 0x9fU)) {
+                if (i + 2U >= len) step = len - i;
+                else if ((data[i + 2U] & 0xc0U) == 0x80U) {
+                    cp = (((uint32_t)b0 & 0x0fU) << 12U) | (((uint32_t)b1 & 0x3fU) << 6U) | (data[i + 2U] & 0x3fU);
+                    step = 3U;
+                } else step = 2U;
             }
-        } else if (first_byte >= 0xf0U && first_byte <= 0xf4U) {
-            if (index + 1U < length) {
-                unsigned char second = data[index + 1U];
-                int second_ok = (second & 0xc0U) == 0x80U &&
-                    (first_byte != 0xf0U || second >= 0x90U) &&
-                    (first_byte != 0xf4U || second <= 0x8fU);
-                if (second_ok && index + 2U >= length) {
-                    consumed = length - index;
-                } else if (second_ok) {
-                    unsigned char third = data[index + 2U];
-                    if ((third & 0xc0U) == 0x80U && index + 3U >= length) {
-                        consumed = length - index;
-                    } else if ((third & 0xc0U) == 0x80U) {
-                        unsigned char fourth = data[index + 3U];
-                        if ((fourth & 0xc0U) == 0x80U) {
-                            codepoint = ((uint32_t)first_byte & 0x07U) << 18U;
-                            codepoint |= ((uint32_t)second & 0x3fU) << 12U;
-                            codepoint |= ((uint32_t)third & 0x3fU) << 6U;
-                            codepoint |= fourth & 0x3fU;
-                            consumed = 4U;
-                        } else {
-                            consumed = 3U;
-                        }
-                    } else {
-                        consumed = 2U;
-                    }
-                }
+        } else if (b0 >= 0xf0U && b0 <= 0xf4U && i + 1U < len) {
+            unsigned char b1 = data[i + 1U];
+            if ((b1 & 0xc0U) == 0x80U && (b0 != 0xf0U || b1 >= 0x90U) && (b0 != 0xf4U || b1 <= 0x8fU)) {
+                if (i + 2U >= len) step = len - i;
+                else if ((data[i + 2U] & 0xc0U) == 0x80U) {
+                    if (i + 3U >= len) step = len - i;
+                    else if ((data[i + 3U] & 0xc0U) == 0x80U) {
+                        cp = (((uint32_t)b0 & 0x07U) << 18U) | (((uint32_t)b1 & 0x3fU) << 12U) |
+                             (((uint32_t)data[i + 2U] & 0x3fU) << 6U) | (data[i + 3U] & 0x3fU);
+                        step = 4U;
+                    } else step = 3U;
+                } else step = 2U;
             }
         }
         if (count >= NETWORK_MAX_SSID) return -E2BIG;
-        output[count++] = codepoint;
-        index += consumed;
+        out[count++] = cp;
+        i += step;
     }
-    *output_length = count;
+    *out_len = count;
     return 0;
 }
 
-static int append_ssid_list(struct text_buffer *buffer,
-                            const uint32_t *codepoints, size_t length) {
-    int result = text_buffer_literal(buffer, "(");
-    if (result < 0) return result;
-    for (size_t index = 0; index < length; index++) {
-        if (index) {
-            result = text_buffer_literal(buffer, " ");
-            if (result < 0) return result;
-        }
-        result = text_buffer_uint(buffer, codepoints[index]);
-        if (result < 0) return result;
-    }
-    return text_buffer_literal(buffer, ")");
-}
-
-static void public_default(struct tomoe_network *network) {
-    network->connected = 0;
-    network->ssid_present = 0;
-    network->strength = 0;
-}
-
-static int raw_is_connected(const struct network_raw *raw) {
-    return raw->state_known && raw->state >= NETWORK_STATE_CONNECTED;
-}
-
-static int raw_is_wifi(const struct network_raw *raw) {
-    return raw_is_connected(raw) && raw->type_known &&
-           !strncmp(raw->type, NETWORK_WIFI_TYPE,
-                    sizeof(NETWORK_WIFI_TYPE) - 1U);
-}
-
-static void public_from_source(struct tomoe_network *network) {
-    int connected = 0;
-    int ssid_present = 0;
+static void public_from_source(struct tomoe_network *n) {
+    int connected = 0, ssid_present = 0;
     uint8_t strength = 0;
-    if (network->nm_authoritative) {
-        connected = raw_is_connected(&network->raw);
-        if (raw_is_wifi(&network->raw)) {
-            strength = network->raw.strength_known ? network->raw.strength : 0;
-            ssid_present = network->raw.ssid_known &&
-                network->raw.ssid_length > 0U;
+    uint32_t decoded[NETWORK_MAX_SSID];
+    size_t ssid_len = 0;
+
+    if (n->nm_authoritative) {
+        connected = n->raw.state_known && n->raw.state >= NETWORK_STATE_CONNECTED;
+        if (connected && n->raw.primary_known && !path_is_none(n->raw.primary) &&
+            n->raw.type_known && !strcmp(n->raw.type, NETWORK_WIFI_TYPE) &&
+            n->raw.specific_known && !path_is_none(n->raw.specific)) {
+            if (n->raw.ssid_known && decode_ssid(n->raw.ssid, n->raw.ssid_length, decoded, &ssid_len) == 0)
+                ssid_present = 1;
+            if (n->raw.strength_known)
+                strength = n->raw.strength > 100U ? 100U : n->raw.strength;
         }
-    } else if (network->sysfs_enabled) {
-        connected = network->sysfs_connected;
+    } else if (n->sysfs_enabled) {
+        connected = n->sysfs_connected;
     }
-    uint32_t decoded_ssid[NETWORK_MAX_SSID] = {0};
-    const uint32_t *ssid = NULL;
-    size_t ssid_length = 0;
-    if (network->nm_authoritative && ssid_present) {
-        if (decode_ssid(network->raw.ssid, network->raw.ssid_length,
-                        decoded_ssid, &ssid_length) < 0) {
-            ssid_present = 0;
-            ssid_length = 0;
+
+    int ssid_changed = n->ssid_present != ssid_present || n->public_ssid_length != ssid_len ||
+                       (ssid_len && memcmp(n->public_ssid, decoded, ssid_len * sizeof(*decoded)));
+    if (n->connected != connected || ssid_changed || n->strength != strength) {
+        n->connected = connected;
+        n->ssid_present = ssid_present;
+        n->strength = strength;
+        n->public_ssid_length = ssid_len;
+        if (ssid_len) memcpy(n->public_ssid, decoded, ssid_len * sizeof(*decoded));
+        sup_revision_bump(&n->revision, &n->changed);
+    }
+}
+
+const char *tomoe_network_snapshot(struct tomoe_network *n) {
+    if (!n) return NULL;
+    struct sup_buf b = {0};
+    int r = sup_buf_fmt(&b, "(:connected %s :ssid ", n->connected ? "t" : "nil");
+    if (r >= 0) {
+        if (!n->ssid_present) {
+            r = sup_buf_lit(&b, "nil");
         } else {
-            ssid = decoded_ssid;
+            r = sup_buf_lit(&b, "(");
+            for (size_t i = 0; r >= 0 && i < n->public_ssid_length; i++)
+                r = sup_buf_fmt(&b, "%s%u", i ? " " : "", n->public_ssid[i]);
+            if (r >= 0) r = sup_buf_lit(&b, ")");
         }
     }
-    int ssid_changed = network->ssid_present != ssid_present ||
-        network->public_ssid_length != ssid_length ||
-        (ssid_length && memcmp(network->public_ssid, ssid,
-                               ssid_length * sizeof(*ssid)));
-    if (network->connected != connected || ssid_changed ||
-        network->strength != strength) {
-        network->connected = connected;
-        network->ssid_present = ssid_present;
-        network->strength = strength;
-        network->public_ssid_length = ssid_length;
-        if (ssid_length)
-            memcpy(network->public_ssid, ssid,
-                   ssid_length * sizeof(*ssid));
-        revision_bump(network);
-    }
+    if (r >= 0) r = sup_buf_fmt(&b, " :strength %u)", n->strength);
+    return sup_snapshot_commit(&n->snapshot, &b, r);
 }
 
-static int snapshot_build(struct tomoe_network *network, char **output) {
-    struct text_buffer buffer = {0};
-    int result = text_buffer_literal(&buffer, "(:connected ");
-    if (result < 0) goto failed;
-    result = text_buffer_literal(&buffer, network->connected ? "t" : "nil");
-    if (result < 0) goto failed;
-    result = text_buffer_literal(&buffer, " :ssid ");
-    if (result < 0) goto failed;
-    if (!network->ssid_present) {
-        result = text_buffer_literal(&buffer, "nil");
-    } else {
-        result = append_ssid_list(&buffer, network->public_ssid,
-                                  network->public_ssid_length);
-    }
-    if (result < 0) goto failed;
-    result = text_buffer_literal(&buffer, " :strength ");
-    if (result < 0) goto failed;
-    result = text_buffer_uint(&buffer, network->strength);
-    if (result < 0) goto failed;
-    result = text_buffer_literal(&buffer, ")");
-    if (result < 0) goto failed;
-    *output = buffer.data;
-    return 0;
-failed:
-    free(buffer.data);
-    return result;
-}
-
-const char *tomoe_network_snapshot(struct tomoe_network *network) {
-    if (!network) return NULL;
-    char *snapshot = NULL;
-    if (snapshot_build(network, &snapshot) < 0) return NULL;
-    free(network->snapshot);
-    network->snapshot = snapshot;
-    return snapshot;
-}
-
-static int read_attribute(int directory, const char *name, char *output,
-                          size_t capacity) {
-    int fd = openat(directory, name,
-                    O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) return -errno;
-    struct stat status;
-    if (fstat(fd, &status) < 0) {
-        int result = -errno;
-        close(fd);
-        return result;
-    }
-    if (!S_ISREG(status.st_mode)) {
-        close(fd);
-        return -EINVAL;
-    }
-    ssize_t length = read(fd, output, capacity - 1U);
-    int saved = errno;
-    if (length < 0) {
-        close(fd);
-        return -saved;
-    }
-    if (memchr(output, '\0', (size_t)length)) {
-        close(fd);
-        return -EBADMSG;
-    }
-    output[length] = '\0';
-    if ((size_t)length == capacity - 1U) {
-        char extra;
-        ssize_t more = read(fd, &extra, 1);
-        saved = errno;
-        if (more > 0) {
-            close(fd);
-            return -E2BIG;
-        }
-        if (more < 0) {
-            close(fd);
-            return -saved;
-        }
-    }
-    close(fd);
-    return 0;
-}
-
-static const char *trimmed_start(const char *text, const char **end_out) {
-    while (*text == ' ' || *text == '\t' || *text == '\n' ||
-           *text == '\r' || *text == '\f' || *text == '\v')
-        text++;
-    const char *end = text + strlen(text);
-    while (end > text && (end[-1] == ' ' || end[-1] == '\t' ||
-                          end[-1] == '\n' || end[-1] == '\r' ||
-                          end[-1] == '\f' || end[-1] == '\v'))
-        end--;
-    *end_out = end;
-    return text;
-}
-
-static int text_equals(const char *text, const char *expected) {
-    const char *end = NULL;
-    const char *start = trimmed_start(text, &end);
-    size_t length = (size_t)(end - start);
-    return length == strlen(expected) && !memcmp(start, expected, length);
-}
-
-static int sysfs_scan(struct tomoe_network *network, int *connected) {
-    int root = open(network->sysfs_root,
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+static int sysfs_scan(struct tomoe_network *n, int *connected) {
+    int root = open(n->sysfs_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
     if (root < 0) return -errno;
     int scan_fd = dup(root);
-    DIR *directory = scan_fd >= 0 ? fdopendir(scan_fd) : NULL;
-    if (!directory) {
+    DIR *dir = scan_fd >= 0 ? fdopendir(scan_fd) : NULL;
+    if (!dir) {
         if (scan_fd >= 0) close(scan_fd);
         close(root);
         return -errno;
     }
     size_t visited = 0;
-    struct dirent *entry;
     int found = 0;
-    while ((entry = readdir(directory))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
-            continue;
+    for (struct dirent *e; (e = readdir(dir)); ) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (++visited > NETWORK_MAX_DIRS) break;
-        if (!strcmp(entry->d_name, "lo") ||
-            !bounded_string(entry->d_name, NETWORK_MAX_TEXT))
-            continue;
-        int device = openat(root, entry->d_name,
-                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
-        if (device < 0) continue;
-        struct stat status;
-        char operstate[NETWORK_MAX_TEXT + 1U] = {0};
-        int valid = fstat(device, &status) == 0 && S_ISDIR(status.st_mode) &&
-            read_attribute(device, "operstate", operstate,
-                           sizeof(operstate)) >= 0;
-        if (valid) {
-            struct stat current;
-            if (fstatat(root, entry->d_name, &current, 0) < 0 ||
-                current.st_dev != status.st_dev ||
-                current.st_ino != status.st_ino)
-                valid = 0;
-        }
-        if (valid && text_equals(operstate, "up")) found = 1;
-        close(device);
+        if (!strcmp(e->d_name, "lo") || !sup_bounded_string(e->d_name, NETWORK_MAX_TEXT)) continue;
+        int dev = openat(root, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+        if (dev < 0) continue;
+        struct stat st, cur;
+        char oper[NETWORK_MAX_TEXT + 1U] = {0};
+        int ok = fstat(dev, &st) == 0 && S_ISDIR(st.st_mode) &&
+                 sup_read_attribute(dev, "operstate", oper, sizeof(oper)) >= 0 &&
+                 fstatat(root, e->d_name, &cur, 0) == 0 &&
+                 cur.st_dev == st.st_dev && cur.st_ino == st.st_ino;
+        if (ok && sup_text_equals(oper, "up")) found = 1;
+        close(dev);
         if (found) break;
     }
-    closedir(directory);
+    closedir(dir);
     close(root);
     *connected = found;
     return 0;
 }
 
-static int read_sysfs(struct tomoe_network *network) {
-    int connected = 0;
-    int result = sysfs_scan(network, &connected);
-    if (result < 0) {
-        network->sysfs_connected = 0;
+static int read_sysfs(struct tomoe_network *n) {
+    int conn = 0;
+    int r = sysfs_scan(n, &conn);
+    n->sysfs_connected = r < 0 ? 0 : conn;
+    if (!n->nm_authoritative) public_from_source(n);
+    return r;
+}
+
+static void start_sysfs(struct tomoe_network *n) {
+    n->nm_authoritative = 0;
+    n->sysfs_enabled = 1;
+    if (read_sysfs(n) >= 0) {
+        n->sysfs_next_usec = sup_deadline_after(sup_monotonic_usec(), SUP_SYSFS_INTERVAL_USEC);
     } else {
-        network->sysfs_connected = connected;
-    }
-    if (!network->nm_authoritative) public_from_source(network);
-    return result;
-}
-
-static void start_sysfs(struct tomoe_network *network) {
-    network->nm_authoritative = 0;
-    network->sysfs_enabled = 1;
-    if (read_sysfs(network) >= 0) {
-        network->sysfs_next_usec =
-            deadline_after(monotonic_usec(), NETWORK_SYSFS_INTERVAL_USEC);
-    } else {
-        network->sysfs_enabled = 0;
-        network->sysfs_connected = 0;
-        public_from_source(network);
+        n->sysfs_enabled = 0;
+        n->sysfs_connected = 0;
+        public_from_source(n);
     }
 }
 
-static void clear_ap(struct tomoe_network *network) {
-    network->raw.ssid_known = 0;
-    network->raw.ssid_length = 0;
-    network->raw.strength_known = 0;
-    network->raw.strength = 0;
-    network->ssid_epoch++;
-    network->strength_epoch++;
+static void clear_ap(struct tomoe_network *n) {
+    n->raw.ssid_known = n->raw.strength_known = 0;
+    n->raw.ssid_length = 0;
+    n->raw.strength = 0;
+    n->ssid_epoch++;
+    n->strength_epoch++;
 }
 
-static void clear_conn(struct tomoe_network *network) {
-    network->raw.type_known = 0;
-    network->raw.type[0] = '\0';
-    network->raw.specific_known = 0;
-    network->raw.specific[0] = '\0';
-    network->type_epoch++;
-    network->specific_signal_epoch++;
-    network->specific_chain_epoch++;
-    clear_ap(network);
+static void clear_conn(struct tomoe_network *n) {
+    n->raw.type_known = n->raw.specific_known = 0;
+    n->raw.type[0] = n->raw.specific[0] = '\0';
+    n->type_epoch++;
+    n->specific_signal_epoch++;
+    n->specific_chain_epoch++;
+    clear_ap(n);
 }
 
-static void clear_primary(struct tomoe_network *network) {
-    network->raw.primary_known = 0;
-    network->raw.primary[0] = '\0';
-    network->primary_chain_epoch++;
-    network->primary_signal_epoch++;
-    clear_conn(network);
+static void clear_primary(struct tomoe_network *n) {
+    n->raw.primary_known = 0;
+    n->raw.primary[0] = '\0';
+    n->primary_chain_epoch++;
+    n->primary_signal_epoch++;
+    clear_conn(n);
 }
 
-static void reset_nm_values(struct tomoe_network *network) {
-    network->raw.state_known = 0;
-    network->raw.state = 0;
-    network->state_epoch++;
-    clear_primary(network);
+static void reset_nm_values(struct tomoe_network *n) {
+    n->raw.state_known = 0;
+    n->raw.state = 0;
+    n->state_epoch++;
+    clear_primary(n);
 }
 
-static void clear_nm(struct tomoe_network *network) {
-    network->owner[0] = '\0';
-    network->owner_epoch++;
-    if (!network->owner_epoch) network->owner_epoch++;
-    cancel_stale_calls(network);
-    reset_nm_values(network);
-    network->nm_authoritative = 0;
-    public_from_source(network);
+static void fallback_to_sysfs(struct tomoe_network *n) {
+    n->owner[0] = '\0';
+    sup_bump_u64(&n->owner_epoch);
+    cancel_stale_calls(n);
+    reset_nm_values(n);
+    n->nm_authoritative = 0;
+    public_from_source(n);
+    start_sysfs(n);
 }
 
-static int read_string_value(tomoe_bus_message *message, char *destination,
-                             size_t capacity, size_t limit) {
-    const char *value = NULL;
-    int result = tomoe_message_read(message, "s", &value);
-    if (result < 0) return result;
-    return copy_bounded(destination, capacity, value, limit);
-}
-
-static int read_path_value(tomoe_bus_message *message, char *destination,
-                           size_t capacity) {
-    const char *value = NULL;
-    int result = tomoe_message_read(message, "o", &value);
-    if (result < 0) return result;
-    if (!valid_object_path(value)) return -EBADMSG;
-    return copy_bounded(destination, capacity, value, NETWORK_MAX_PATH);
-}
-
-static int read_property_dict(tomoe_bus_message *message,
-                              struct network_props *props) {
-    int result = tomoe_message_enter_container(message, 'a', "{sv}");
-    if (result < 0) return result;
-    if (!result) return -EBADMSG;
-    size_t entries = 0;
-    for (;;) {
-        result = tomoe_message_enter_container(message, 'e', "sv");
-        if (result < 0) return result;
-        if (!result) break;
-        if (++entries > NETWORK_MAX_DICT) return -E2BIG;
-        const char *key = NULL;
-        result = tomoe_message_read(message, "s", &key);
-        if (result < 0 || !bounded_string(key, NETWORK_MAX_TEXT))
-            return result < 0 ? result : -EBADMSG;
-        char type = 0;
-        const char *contents = NULL;
-        result = tomoe_message_peek_type(message, &type, &contents);
-        if (result <= 0 || type != 'v' || !contents)
-            return result < 0 ? result : -EBADMSG;
-        result = tomoe_message_enter_container(message, 'v', contents);
-        if (result < 0) return result;
-        char value_type = 0;
-        const char *value_contents = NULL;
-        result = tomoe_message_peek_type(message, &value_type, &value_contents);
-        if (result <= 0) return result < 0 ? result : -EBADMSG;
-        if (!strcmp(key, "State")) {
-            if (value_type != 'u') return -EBADMSG;
-            result = tomoe_message_read(message, "u", &props->state_value);
-            if (result < 0) return result;
-            props->state = 1;
-        } else if (!strcmp(key, "PrimaryConnection")) {
-            if (value_type != 'o') return -EBADMSG;
-            result = read_path_value(message, props->primary_value,
-                                     sizeof(props->primary_value));
-            if (result < 0) return result;
-            props->primary = 1;
-        } else if (!strcmp(key, "Type")) {
-            if (value_type != 's') return -EBADMSG;
-            result = read_string_value(message, props->type_value,
-                                       sizeof(props->type_value),
-                                       NETWORK_MAX_TEXT);
-            if (result < 0) return result;
-            props->type = 1;
-        } else if (!strcmp(key, "SpecificObject")) {
-            if (value_type != 'o') return -EBADMSG;
-            result = read_path_value(message, props->specific_value,
-                                     sizeof(props->specific_value));
-            if (result < 0) return result;
-            props->specific = 1;
-        } else if (!strcmp(key, "Ssid")) {
-            if (value_type != 'a' || !value_contents ||
-                strcmp(value_contents, "y")) return -EBADMSG;
-            const void *data = NULL;
-            size_t length = 0;
-            result = tomoe_message_read_array(message, 'y', &data, &length);
-            if (result < 0) return result;
-            if (length > NETWORK_MAX_SSID) return -E2BIG;
-            if (length) memcpy(props->ssid_value, data, length);
-            props->ssid_length = length;
-            props->ssid = 1;
-        } else if (!strcmp(key, "Strength")) {
-            if (value_type != 'y') return -EBADMSG;
-            result = tomoe_message_read(message, "y", &props->strength_value);
-            if (result < 0) return result;
-            props->strength = 1;
-        } else {
-            result = tomoe_message_skip(message, NULL);
-            if (result < 0) return result;
-        }
-        result = tomoe_message_exit_container(message);
-        if (result < 0) return result;
-        result = tomoe_message_exit_container(message);
-        if (result < 0) return result;
+static int network_dict_cb(tomoe_bus_message *m, const char *key,
+                           char vt, const char *vc, void *ctx) {
+    struct network_props *p = ctx;
+    const char *s = NULL;
+    int r;
+    if (!strcmp(key, "State")) {
+        if (vt != 'u') return -EBADMSG;
+        if ((r = tomoe_message_read(m, "u", &p->state_value)) < 0) return r;
+        p->state = 1;
+        return 1;
     }
-    return tomoe_message_exit_container(message);
-}
-
-static int read_invalidated(tomoe_bus_message *message,
-                            struct network_invalidated *invalidated) {
-    int result = tomoe_message_enter_container(message, 'a', "s");
-    if (result < 0) return result;
-    if (!result) return -EBADMSG;
-    size_t count = 0;
-    for (;;) {
-        const char *key = NULL;
-        result = tomoe_message_read(message, "s", &key);
-        if (result < 0) return result;
-        if (!result) break;
-        if (++count > NETWORK_MAX_DICT ||
-            !bounded_string(key, NETWORK_MAX_TEXT))
-            return -E2BIG;
-        if (!strcmp(key, "State")) invalidated->state = 1;
-        else if (!strcmp(key, "PrimaryConnection")) invalidated->primary = 1;
-        else if (!strcmp(key, "Type")) invalidated->type = 1;
-        else if (!strcmp(key, "SpecificObject")) invalidated->specific = 1;
-        else if (!strcmp(key, "Ssid")) invalidated->ssid = 1;
-        else if (!strcmp(key, "Strength")) invalidated->strength = 1;
+    if (!strcmp(key, "PrimaryConnection")) {
+        if (vt != 'o') return -EBADMSG;
+        if ((r = tomoe_message_read(m, "o", &s)) < 0) return r;
+        if (!sup_valid_object_path(s, NETWORK_MAX_PATH)) return -EBADMSG;
+        if ((r = sup_copy_bounded(p->primary_value, sizeof(p->primary_value), s, NETWORK_MAX_PATH)) < 0) return r;
+        p->primary = 1;
+        return 1;
     }
-    return tomoe_message_exit_container(message);
-}
-
-static int reply_is_error(tomoe_bus_message *message) {
-    return !message || tomoe_message_error(message) != NULL;
-}
-
-static int message_path_is(tomoe_bus_message *message, const char *path) {
-    const char *actual = tomoe_message_path(message);
-    return actual && !strcmp(actual, path);
-}
-
-static int sender_matches(const struct tomoe_network *network,
-                          tomoe_bus_message *message, const char *well_known) {
-    const char *sender = tomoe_message_sender(message);
-    (void)well_known;
-    if (!sender || !valid_unique_name(sender)) return 0;
-    return network->owner[0] &&
-           !strcmp(sender, network->owner);
-}
-
-static int serial_epoch_current(uint64_t epoch, uint64_t current,
-                                uint64_t serial, uint64_t applied) {
-    return epoch == current && serial >= applied;
-}
-
-static int path_is_none(const char *path) {
-    return !path[0] || !strcmp(path, NETWORK_NO_PATH);
-}
-
-static void mark_nm_observed(struct tomoe_network *network) {
-    network->nm_authoritative = 1;
-    network->sysfs_enabled = 0;
-    public_from_source(network);
-}
-
-static void accept_primary(struct tomoe_network *network, const char *path,
-                           int signal) {
-    int changed = !network->raw.primary_known ||
-        strcmp(network->raw.primary, path);
-    if (changed) {
-        clear_conn(network);
-        network->primary_chain_epoch++;
+    if (!strcmp(key, "Type")) {
+        if (vt != 's') return -EBADMSG;
+        if ((r = tomoe_message_read(m, "s", &s)) < 0) return r;
+        if ((r = sup_copy_bounded(p->type_value, sizeof(p->type_value), s, NETWORK_MAX_TEXT)) < 0) return r;
+        p->type = 1;
+        return 1;
     }
-    if (signal) network->primary_signal_epoch++;
-    memcpy(network->raw.primary, path, strlen(path) + 1U);
-    network->raw.primary_known = 1;
-    if (changed) {
-        if (!path_is_none(path)) network->need_conn = 1;
-        else network->need_conn = 0;
-        cancel_stale_calls(network);
-    } else if (!network->raw.type_known || !network->raw.specific_known) {
-        network->need_conn = !path_is_none(path);
+    if (!strcmp(key, "SpecificObject")) {
+        if (vt != 'o') return -EBADMSG;
+        if ((r = tomoe_message_read(m, "o", &s)) < 0) return r;
+        if (!sup_valid_object_path(s, NETWORK_MAX_PATH)) return -EBADMSG;
+        if ((r = sup_copy_bounded(p->specific_value, sizeof(p->specific_value), s, NETWORK_MAX_PATH)) < 0) return r;
+        p->specific = 1;
+        return 1;
     }
-}
-
-static void accept_type(struct tomoe_network *network, const char *type,
-                        int signal) {
-    memcpy(network->raw.type, type, strlen(type) + 1U);
-    network->raw.type_known = 1;
-    if (signal) network->type_epoch++;
-}
-
-static void accept_specific(struct tomoe_network *network, const char *path,
-                            int signal) {
-    int changed = !network->raw.specific_known ||
-        strcmp(network->raw.specific, path);
-    if (changed) {
-        clear_ap(network);
-        network->specific_chain_epoch++;
+    if (!strcmp(key, "Ssid")) {
+        if (vt != 'a' || !vc || strcmp(vc, "y")) return -EBADMSG;
+        const void *data = NULL;
+        size_t len = 0;
+        if ((r = tomoe_message_read_array(m, 'y', &data, &len)) < 0) return r;
+        if (len > NETWORK_MAX_SSID) return -E2BIG;
+        if (len) memcpy(p->ssid_value, data, len);
+        p->ssid_length = len;
+        p->ssid = 1;
+        return 1;
     }
-    if (signal) network->specific_signal_epoch++;
-    memcpy(network->raw.specific, path, strlen(path) + 1U);
-    network->raw.specific_known = 1;
-    if (changed) {
-        if (!path_is_none(path)) network->need_ap = 1;
-        else network->need_ap = 0;
-        cancel_stale_calls(network);
-    } else if (!network->raw.ssid_known || !network->raw.strength_known) {
-        network->need_ap = !path_is_none(path);
+    if (!strcmp(key, "Strength")) {
+        if (vt != 'y') return -EBADMSG;
+        if ((r = tomoe_message_read(m, "y", &p->strength_value)) < 0) return r;
+        p->strength = 1;
+        return 1;
     }
+    return 0;
 }
 
-static void accept_ssid(struct tomoe_network *network,
-                        const unsigned char *ssid, size_t length, int signal) {
-    if (length) memcpy(network->raw.ssid, ssid, length);
-    network->raw.ssid_length = length;
-    network->raw.ssid_known = 1;
-    if (signal) network->ssid_epoch++;
+static int read_property_dict(tomoe_bus_message *m, struct network_props *p) {
+    return sup_bus_walk_dict(m, NETWORK_MAX_DICT, NETWORK_MAX_TEXT, -EBADMSG, 0,
+                             network_dict_cb, p);
 }
 
-static void accept_strength(struct tomoe_network *network, uint8_t strength,
-                            int signal) {
-    network->raw.strength = strength;
-    network->raw.strength_known = 1;
-    if (signal) network->strength_epoch++;
+static int sender_matches(const struct tomoe_network *n, tomoe_bus_message *m) {
+    const char *s = tomoe_message_sender(m);
+    return s && sup_valid_unique_name(s) && n->owner[0] && !strcmp(s, n->owner);
 }
 
-static void apply_values(struct tomoe_network *network,
-                         enum network_scope scope,
-                         const struct network_props *props,
-                         const struct network_invalidated *invalidated,
-                         const struct network_call *call) {
-    int signal = !call;
-    int accepted = 0;
-    uint64_t serial = call ? call->request_serial : UINT64_MAX;
+static void mark_nm_observed(struct tomoe_network *n) {
+    n->nm_authoritative = 1;
+    n->sysfs_enabled = 0;
+    public_from_source(n);
+}
+
+static int ok_apply(const struct network_call *c, uint64_t ce, uint64_t ne, uint64_t applied) {
+    return !c || (ce == ne && c->request_serial >= applied);
+}
+
+static void apply_values(struct tomoe_network *n, enum network_scope scope,
+                         const struct network_props *p, unsigned inv,
+                         const struct network_call *c) {
+    int sig = !c, accepted = 0;
     if (scope == NETWORK_SCOPE_ROOT) {
-        if (props->state &&
-            (signal || serial_epoch_current(call->state_epoch,
-                                            network->state_epoch, serial,
-                                            network->applied_state_serial))) {
-            network->raw.state = props->state_value;
-            network->raw.state_known = 1;
-            if (signal) network->state_epoch++;
-            if (call) network->applied_state_serial = serial;
+        if (p->state && ok_apply(c, c ? c->state_epoch : 0, n->state_epoch, n->applied_state_serial)) {
+            n->raw.state = p->state_value;
+            n->raw.state_known = 1;
+            if (sig) n->state_epoch++; else n->applied_state_serial = c->request_serial;
             accepted = 1;
         }
-        if (props->primary &&
-            (signal || serial_epoch_current(call->primary_signal_epoch,
-                                            network->primary_signal_epoch, serial,
-                                            network->applied_primary_serial))) {
-            accept_primary(network, props->primary_value, signal);
-            if (call) network->applied_primary_serial = serial;
+        if (p->primary && ok_apply(c, c ? c->primary_signal_epoch : 0, n->primary_signal_epoch, n->applied_primary_serial)) {
+            int chg = !n->raw.primary_known || strcmp(n->raw.primary, p->primary_value);
+            if (chg) { clear_conn(n); n->primary_chain_epoch++; }
+            if (sig) n->primary_signal_epoch++; else n->applied_primary_serial = c->request_serial;
+            memcpy(n->raw.primary, p->primary_value, strlen(p->primary_value) + 1U);
+            n->raw.primary_known = 1;
+            if (chg) { n->need_conn = !path_is_none(p->primary_value); cancel_stale_calls(n); }
+            else if (!n->raw.type_known || !n->raw.specific_known) n->need_conn = !path_is_none(p->primary_value);
             accepted = 1;
         }
-        if (invalidated->state) {
-            network->raw.state_known = 0;
-            network->state_epoch++;
-            network->need_root = 1;
-        }
-        if (invalidated->primary) {
-            clear_primary(network);
-            network->need_root = 1;
-            cancel_stale_calls(network);
-        }
+        if (inv & INV_STATE) { n->raw.state_known = 0; n->state_epoch++; n->need_root = 1; }
+        if (inv & INV_PRIMARY) { clear_primary(n); n->need_root = 1; cancel_stale_calls(n); }
     } else if (scope == NETWORK_SCOPE_CONN) {
-        if (props->type &&
-            (signal || serial_epoch_current(call->type_epoch,
-                                            network->type_epoch, serial,
-                                            network->applied_type_serial))) {
-            accept_type(network, props->type_value, signal);
-            if (call) network->applied_type_serial = serial;
+        if (p->type && ok_apply(c, c ? c->type_epoch : 0, n->type_epoch, n->applied_type_serial)) {
+            memcpy(n->raw.type, p->type_value, strlen(p->type_value) + 1U);
+            n->raw.type_known = 1;
+            if (sig) n->type_epoch++; else n->applied_type_serial = c->request_serial;
             accepted = 1;
         }
-        if (props->specific &&
-            (signal || serial_epoch_current(call->specific_signal_epoch,
-                                            network->specific_signal_epoch, serial,
-                                            network->applied_specific_serial))) {
-            accept_specific(network, props->specific_value, signal);
-            if (call) network->applied_specific_serial = serial;
+        if (p->specific && ok_apply(c, c ? c->specific_signal_epoch : 0, n->specific_signal_epoch, n->applied_specific_serial)) {
+            int chg = !n->raw.specific_known || strcmp(n->raw.specific, p->specific_value);
+            if (chg) { clear_ap(n); n->specific_chain_epoch++; }
+            if (sig) n->specific_signal_epoch++; else n->applied_specific_serial = c->request_serial;
+            memcpy(n->raw.specific, p->specific_value, strlen(p->specific_value) + 1U);
+            n->raw.specific_known = 1;
+            if (chg) { n->need_ap = !path_is_none(p->specific_value); cancel_stale_calls(n); }
+            else if (!n->raw.ssid_known || !n->raw.strength_known) n->need_ap = !path_is_none(p->specific_value);
             accepted = 1;
         }
-        if (invalidated->type) {
-            network->raw.type_known = 0;
-            network->type_epoch++;
-            network->need_conn = 1;
-        }
-        if (invalidated->specific) {
-            network->raw.specific_known = 0;
-            network->raw.specific[0] = '\0';
-            network->specific_signal_epoch++;
-            clear_ap(network);
-            network->need_conn = 1;
-            network->need_ap = 0;
-            cancel_stale_calls(network);
+        if (inv & INV_TYPE) { n->raw.type_known = 0; n->type_epoch++; n->need_conn = 1; }
+        if (inv & INV_SPECIFIC) {
+            n->raw.specific_known = 0; n->raw.specific[0] = '\0';
+            n->specific_signal_epoch++; clear_ap(n);
+            n->need_conn = 1; n->need_ap = 0; cancel_stale_calls(n);
         }
     } else {
-        if (props->ssid &&
-            (signal || serial_epoch_current(call->ssid_epoch,
-                                            network->ssid_epoch, serial,
-                                            network->applied_ssid_serial))) {
-            accept_ssid(network, props->ssid_value, props->ssid_length, signal);
-            if (call) network->applied_ssid_serial = serial;
+        if (p->ssid && ok_apply(c, c ? c->ssid_epoch : 0, n->ssid_epoch, n->applied_ssid_serial)) {
+            if (p->ssid_length) memcpy(n->raw.ssid, p->ssid_value, p->ssid_length);
+            n->raw.ssid_length = p->ssid_length;
+            n->raw.ssid_known = 1;
+            if (sig) n->ssid_epoch++; else n->applied_ssid_serial = c->request_serial;
             accepted = 1;
         }
-        if (props->strength &&
-            (signal || serial_epoch_current(call->strength_epoch,
-                                            network->strength_epoch, serial,
-                                            network->applied_strength_serial))) {
-            accept_strength(network, props->strength_value, signal);
-            if (call) network->applied_strength_serial = serial;
+        if (p->strength && ok_apply(c, c ? c->strength_epoch : 0, n->strength_epoch, n->applied_strength_serial)) {
+            n->raw.strength = p->strength_value;
+            n->raw.strength_known = 1;
+            if (sig) n->strength_epoch++; else n->applied_strength_serial = c->request_serial;
             accepted = 1;
         }
-        if (invalidated->ssid) {
-            network->raw.ssid_known = 0;
-            network->raw.ssid_length = 0;
-            network->ssid_epoch++;
-            network->need_ap = 1;
-        }
-        if (invalidated->strength) {
-            network->raw.strength_known = 0;
-            network->raw.strength = 0;
-            network->strength_epoch++;
-            network->need_ap = 1;
-        }
+        if (inv & INV_SSID) { n->raw.ssid_known = 0; n->raw.ssid_length = 0; n->ssid_epoch++; n->need_ap = 1; }
+        if (inv & INV_STRENGTH) { n->raw.strength_known = 0; n->raw.strength = 0; n->strength_epoch++; n->need_ap = 1; }
     }
-    if (accepted)
-        mark_nm_observed(network);
-    else
-        public_from_source(network);
+    if (accepted) mark_nm_observed(n); else public_from_source(n);
 }
 
-static void pending_remove(struct tomoe_network *network,
-                           struct network_call *call) {
-    struct network_call **cursor = &network->calls;
-    while (*cursor && *cursor != call) cursor = &(*cursor)->next;
-    if (*cursor) {
-        *cursor = call->next;
-        if (network->pending_count) network->pending_count--;
-    }
-}
-
-static void clear_pending(struct tomoe_network *network) {
-    struct network_call *call = network->calls;
-    while (call) {
-        struct network_call *next = call->next;
-        if (call->slot) tomoe_bus_slot_unref(call->slot);
-        free(call);
-        call = next;
-    }
-    network->calls = NULL;
-    network->pending_count = 0;
-}
-
-static int call_is_current(const struct tomoe_network *network,
-                           const struct network_call *call) {
-    if (call->owner_epoch != network->owner_epoch) return 0;
-    if (call->scope == NETWORK_SCOPE_CONN)
-        return network->raw.primary_known &&
-            call->primary_chain_epoch == network->primary_chain_epoch &&
-            !strcmp(call->path, network->raw.primary);
-    if (call->scope == NETWORK_SCOPE_AP)
-        return network->raw.specific_known &&
-            call->specific_chain_epoch == network->specific_chain_epoch &&
-            !strcmp(call->path, network->raw.specific);
+static int call_is_current(const struct tomoe_network *n, const struct network_call *c) {
+    if (c->owner_epoch != n->owner_epoch) return 0;
+    if (c->scope == NETWORK_SCOPE_CONN)
+        return n->raw.primary_known && c->primary_chain_epoch == n->primary_chain_epoch && !strcmp(c->path, n->raw.primary);
+    if (c->scope == NETWORK_SCOPE_AP)
+        return n->raw.specific_known && c->specific_chain_epoch == n->specific_chain_epoch && !strcmp(c->path, n->raw.specific);
     return 1;
 }
 
-static void cancel_stale_calls(struct tomoe_network *network) {
-    struct network_call **cursor = &network->calls;
-    while (*cursor) {
-        struct network_call *call = *cursor;
-        if (call_is_current(network, call)) {
-            cursor = &call->next;
-            continue;
-        }
-        *cursor = call->next;
-        if (network->pending_count) network->pending_count--;
-        if (call->slot) tomoe_bus_slot_unref(call->slot);
-        free(call);
+static void cancel_stale_calls(struct tomoe_network *n) {
+    struct sup_call **cur = &n->calls;
+    while (*cur) {
+        struct network_call *c = (struct network_call *)*cur;
+        if (call_is_current(n, c)) { cur = &(*cur)->next; continue; }
+        *cur = c->link.next;
+        if (n->pending_count) n->pending_count--;
+        sup_bus_slot_clear(&c->link.slot);
+        free(c);
     }
 }
 
-static int pending_owner(const struct tomoe_network *network) {
-    for (const struct network_call *call = network->calls; call;
-         call = call->next)
-        if (call->kind == NETWORK_CALL_OWNER) return 1;
-    return 0;
-}
-
-static int pending_scope(const struct tomoe_network *network,
-                         enum network_scope scope, const char *path) {
-    for (const struct network_call *call = network->calls; call;
-         call = call->next)
-        if (call->kind == NETWORK_CALL_GET_ALL && call->scope == scope &&
-            (!path || !strcmp(call->path, path)) && call_is_current(network, call) &&
-            ((scope == NETWORK_SCOPE_ROOT &&
-              call->state_epoch == network->state_epoch &&
-              call->primary_signal_epoch == network->primary_signal_epoch) ||
-             (scope == NETWORK_SCOPE_CONN &&
-              call->type_epoch == network->type_epoch &&
-              call->specific_signal_epoch == network->specific_signal_epoch) ||
-             (scope == NETWORK_SCOPE_AP &&
-              call->ssid_epoch == network->ssid_epoch &&
-              call->strength_epoch == network->strength_epoch)))
+static int pending_scope(const struct tomoe_network *n, enum network_scope scope, const char *path) {
+    for (const struct sup_call *p = n->calls; p; p = p->next) {
+        const struct network_call *c = (const struct network_call *)p;
+        if (c->kind == NETWORK_CALL_GET_ALL && c->scope == scope &&
+            (!path || !strcmp(c->path, path)) && call_is_current(n, c) &&
+            ((scope == NETWORK_SCOPE_ROOT && c->state_epoch == n->state_epoch && c->primary_signal_epoch == n->primary_signal_epoch) ||
+             (scope == NETWORK_SCOPE_CONN && c->type_epoch == n->type_epoch && c->specific_signal_epoch == n->specific_signal_epoch) ||
+             (scope == NETWORK_SCOPE_AP && c->ssid_epoch == n->ssid_epoch && c->strength_epoch == n->strength_epoch)))
             return 1;
-    return 0;
-}
-
-static int async_reply(tomoe_bus_message *message, void *userdata);
-
-static int queue_call(struct tomoe_network *network, struct network_call *call,
-                      const char *destination, const char *path,
-                      const char *interface, const char *member,
-                      const char *types, ...) {
-    if (!network->bus || network->bus_disabled ||
-        network->pending_count >= NETWORK_MAX_PENDING) {
-        free(call);
-        return -ENOSPC;
-    }
-    call->network = network;
-    call->deadline_usec =
-        deadline_after(monotonic_usec(), NETWORK_REQUEST_USEC);
-    call->next = network->calls;
-    network->calls = call;
-    network->pending_count++;
-    va_list ap;
-    va_start(ap, types);
-    int result = tomoe_bus_call_asyncv(
-        network->bus, &call->slot, destination, path, interface, member,
-        async_reply, call, types, ap);
-    va_end(ap);
-    if (result < 0) {
-        pending_remove(network, call);
-        if (call->slot) tomoe_bus_slot_unref(call->slot);
-        free(call);
-        return result;
     }
     return 0;
 }
 
-static void capture_epochs(struct tomoe_network *network,
-                           struct network_call *call) {
-    call->owner_epoch = network->owner_epoch;
-    call->primary_chain_epoch = network->primary_chain_epoch;
-    call->primary_signal_epoch = network->primary_signal_epoch;
-    call->specific_chain_epoch = network->specific_chain_epoch;
-    call->specific_signal_epoch = network->specific_signal_epoch;
-    call->state_epoch = network->state_epoch;
-    call->type_epoch = network->type_epoch;
-    call->ssid_epoch = network->ssid_epoch;
-    call->strength_epoch = network->strength_epoch;
-    memcpy(call->owner, network->owner, sizeof(call->owner));
+static int async_reply(tomoe_bus_message *m, void *userdata);
+
+static struct network_call *new_call(struct tomoe_network *n, int kind, enum network_scope scope) {
+    struct network_call *c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->kind = kind;
+    c->scope = scope;
+    c->network = n;
+    c->owner_epoch = n->owner_epoch;
+    c->primary_chain_epoch = n->primary_chain_epoch;
+    c->primary_signal_epoch = n->primary_signal_epoch;
+    c->specific_chain_epoch = n->specific_chain_epoch;
+    c->specific_signal_epoch = n->specific_signal_epoch;
+    c->state_epoch = n->state_epoch;
+    c->type_epoch = n->type_epoch;
+    c->ssid_epoch = n->ssid_epoch;
+    c->strength_epoch = n->strength_epoch;
+    memcpy(c->owner, n->owner, sizeof(c->owner));
+    return c;
 }
 
-static int queue_owner(struct tomoe_network *network) {
-    if (!network->bus || pending_owner(network)) return 0;
-    struct network_call *call = calloc(1, sizeof(*call));
-    if (!call) return -ENOMEM;
-    call->kind = NETWORK_CALL_OWNER;
-    call->scope = NETWORK_SCOPE_ROOT;
-    capture_epochs(network, call);
-    int result = queue_call(network, call, NETWORK_DBUS, NETWORK_DBUS_PATH,
-                            NETWORK_DBUS, "GetNameOwner", "s", NETWORK_NM);
-    if (result == -EAGAIN || result == -ENOSPC) {
-        network->need_owner = 1;
-        return 0;
-    }
-    if (result >= 0) network->need_owner = 0;
-    return result;
+static int queue_owner(struct tomoe_network *n) {
+    if (!n->bus) return 0;
+    for (const struct sup_call *p = n->calls; p; p = p->next)
+        if (((const struct network_call *)p)->kind == NETWORK_CALL_OWNER) return 0;
+    struct network_call *c = new_call(n, NETWORK_CALL_OWNER, NETWORK_SCOPE_ROOT);
+    if (!c) return -ENOMEM;
+    int r = sup_bus_queue_call(n->bus, n->bus_disabled, &n->calls, &n->pending_count,
+                               NETWORK_MAX_PENDING, &c->link, 1,
+                               SUP_DBUS_NAME, SUP_DBUS_PATH, SUP_DBUS_NAME,
+                               "GetNameOwner", async_reply, "s", NETWORK_NM);
+    if (r == -EAGAIN || r == -ENOSPC) { n->need_owner = 1; return 0; }
+    if (r >= 0) n->need_owner = 0;
+    return r;
 }
 
-static int queue_get_all(struct tomoe_network *network,
-                         enum network_scope scope, const char *path,
-                         const char *interface) {
-    if (!network->bus || network->pending_count >= NETWORK_MAX_PENDING ||
-        pending_scope(network, scope, path))
+static int queue_get_all(struct tomoe_network *n, enum network_scope scope,
+                         const char *path, const char *iface) {
+    if (!n->bus || n->pending_count >= NETWORK_MAX_PENDING || pending_scope(n, scope, path))
         return -ENOSPC;
-    struct network_call *call = calloc(1, sizeof(*call));
-    if (!call) return -ENOMEM;
-    call->kind = NETWORK_CALL_GET_ALL;
-    call->scope = scope;
-    capture_epochs(network, call);
-    if (copy_bounded(call->path, sizeof(call->path), path, NETWORK_MAX_PATH) < 0) {
-        free(call);
+    struct network_call *c = new_call(n, NETWORK_CALL_GET_ALL, scope);
+    if (!c) return -ENOMEM;
+    if (sup_copy_bounded(c->path, sizeof(c->path), path, NETWORK_MAX_PATH) < 0) {
+        free(c);
         return -E2BIG;
     }
-    call->request_serial = ++network->next_request_serial;
-    if (!call->request_serial) call->request_serial = ++network->next_request_serial;
-    int result = queue_call(network, call, NETWORK_NM, path,
-                            NETWORK_PROPERTIES,
-                            "GetAll", "s", interface);
-    if (result >= 0) {
-        if (scope == NETWORK_SCOPE_ROOT) network->need_root = 0;
-        else if (scope == NETWORK_SCOPE_CONN) network->need_conn = 0;
-        else network->need_ap = 0;
+    c->request_serial = sup_bump_u64(&n->next_request_serial);
+    int r = sup_bus_queue_call(n->bus, n->bus_disabled, &n->calls, &n->pending_count,
+                               NETWORK_MAX_PENDING, &c->link, 1,
+                               NETWORK_NM, path, SUP_DBUS_PROPS, "GetAll",
+                               async_reply, "s", iface);
+    if (r >= 0) {
+        if (scope == NETWORK_SCOPE_ROOT) n->need_root = 0;
+        else if (scope == NETWORK_SCOPE_CONN) n->need_conn = 0;
+        else n->need_ap = 0;
     }
-    return result;
+    return r;
 }
 
-static void service_needs(struct tomoe_network *network) {
-    if (network->need_owner && !network->owner[0])
-        (void)queue_owner(network);
-    if (!network->owner[0]) {
-        if (network->need_root &&
-            !pending_scope(network, NETWORK_SCOPE_ROOT, NULL))
-            (void)queue_get_all(network, NETWORK_SCOPE_ROOT,
-                                NETWORK_ROOT_PATH, NETWORK_ROOT_IFACE);
-        return;
-    }
-    if (network->need_root && !pending_scope(network, NETWORK_SCOPE_ROOT, NULL))
-        (void)queue_get_all(network, NETWORK_SCOPE_ROOT, NETWORK_ROOT_PATH,
-                            NETWORK_ROOT_IFACE);
-    if (network->need_conn && network->raw.primary_known &&
-        !path_is_none(network->raw.primary) &&
-        !pending_scope(network, NETWORK_SCOPE_CONN, network->raw.primary))
-        (void)queue_get_all(network, NETWORK_SCOPE_CONN, network->raw.primary,
-                            NETWORK_CONN_IFACE);
-    if (network->need_ap && network->raw.specific_known &&
-        !path_is_none(network->raw.specific) &&
-        !pending_scope(network, NETWORK_SCOPE_AP, network->raw.specific))
-        (void)queue_get_all(network, NETWORK_SCOPE_AP, network->raw.specific,
-                            NETWORK_AP_IFACE);
+static void service_needs_cb(void *ctx) {
+    struct tomoe_network *n = ctx;
+    if (n->need_owner && !n->owner[0]) (void)queue_owner(n);
+    if (n->need_root && !pending_scope(n, NETWORK_SCOPE_ROOT, NULL))
+        (void)queue_get_all(n, NETWORK_SCOPE_ROOT, NETWORK_ROOT_PATH, NETWORK_ROOT_IFACE);
+    if (!n->owner[0]) return;
+    if (n->need_conn && n->raw.primary_known && !path_is_none(n->raw.primary) &&
+        !pending_scope(n, NETWORK_SCOPE_CONN, n->raw.primary))
+        (void)queue_get_all(n, NETWORK_SCOPE_CONN, n->raw.primary, NETWORK_CONN_IFACE);
+    if (n->need_ap && n->raw.specific_known && !path_is_none(n->raw.specific) &&
+        !pending_scope(n, NETWORK_SCOPE_AP, n->raw.specific))
+        (void)queue_get_all(n, NETWORK_SCOPE_AP, n->raw.specific, NETWORK_AP_IFACE);
 }
 
-static void fallback_to_sysfs(struct tomoe_network *network) {
-    clear_nm(network);
-    start_sysfs(network);
-}
-
-static void fallback_to_sysfs_keep_owner(struct tomoe_network *network) {
-    start_sysfs(network);
-}
-
-static void handle_owner_reply(struct network_call *call,
-                               tomoe_bus_message *message) {
-    struct tomoe_network *network = call->network;
-    if (call->owner_epoch != network->owner_epoch) return;
-    if (reply_is_error(message)) {
-        network->need_root = 1;
-        return;
-    }
+static void handle_owner_reply(struct network_call *c, tomoe_bus_message *m) {
+    struct tomoe_network *n = c->network;
+    if (c->owner_epoch != n->owner_epoch) return;
+    if (sup_bus_reply_is_error(m)) { n->need_root = 1; return; }
     const char *owner = NULL;
-    if (tomoe_message_read(message, "s", &owner) < 0 ||
-        !valid_unique_name(owner)) {
-        fallback_to_sysfs(network);
+    if (tomoe_message_read(m, "s", &owner) < 0 || !sup_valid_unique_name(owner)) {
+        fallback_to_sysfs(n);
         return;
     }
-    if (network->owner[0] && strcmp(network->owner, owner)) return;
-    if (!network->owner[0]) reset_nm_values(network);
-    memcpy(network->owner, owner, strlen(owner) + 1U);
-    network->owner_epoch++;
-    if (!network->owner_epoch) network->owner_epoch++;
-    cancel_stale_calls(network);
-    network->need_owner = 0;
-    network->need_root = 1;
+    if (n->owner[0] && strcmp(n->owner, owner)) return;
+    if (!n->owner[0]) reset_nm_values(n);
+    memcpy(n->owner, owner, strlen(owner) + 1U);
+    sup_bump_u64(&n->owner_epoch);
+    cancel_stale_calls(n);
+    n->need_owner = 0;
+    n->need_root = 1;
 }
 
-static void handle_get_all_reply(struct network_call *call,
-                                 tomoe_bus_message *message) {
-    struct tomoe_network *network = call->network;
-    if (!call_is_current(network, call)) return;
-    if (reply_is_error(message)) {
-        if (!network->owner[0] || !call->owner[0])
-            fallback_to_sysfs(network);
-        else if (!network->nm_authoritative)
-            fallback_to_sysfs_keep_owner(network);
+static void handle_get_all_reply(struct network_call *c, tomoe_bus_message *m) {
+    struct tomoe_network *n = c->network;
+    if (!call_is_current(n, c)) return;
+    if (sup_bus_reply_is_error(m)) {
+        if (!n->owner[0] || !c->owner[0]) fallback_to_sysfs(n);
+        else if (!n->nm_authoritative) start_sysfs(n);
         return;
     }
-    const char *sender = tomoe_message_sender(message);
-    if (!sender || !valid_unique_name(sender)) return;
-    if (network->owner[0] && strcmp(network->owner, sender)) return;
-    if (!network->owner[0]) {
-        memcpy(network->owner, sender, strlen(sender) + 1U);
-        network->owner_epoch++;
-        if (!network->owner_epoch) network->owner_epoch++;
-        cancel_stale_calls(network);
+    const char *sender = tomoe_message_sender(m);
+    if (!sender || !sup_valid_unique_name(sender)) return;
+    if (n->owner[0] && strcmp(n->owner, sender)) return;
+    if (!n->owner[0]) {
+        memcpy(n->owner, sender, strlen(sender) + 1U);
+        sup_bump_u64(&n->owner_epoch);
+        cancel_stale_calls(n);
     }
     struct network_props props = {0};
-    if (read_property_dict(message, &props) < 0) {
-        if (!network->nm_authoritative)
-            fallback_to_sysfs_keep_owner(network);
+    if (read_property_dict(m, &props) < 0) {
+        if (!n->nm_authoritative) start_sysfs(n);
         return;
     }
-    struct network_invalidated none = {0};
-    apply_values(network, call->scope, &props, &none, call);
+    apply_values(n, c->scope, &props, 0, c);
 }
 
-static int scope_for(const struct tomoe_network *network, const char *iface,
-                     const char *path, enum network_scope *scope) {
-    if (!strcmp(iface, NETWORK_ROOT_IFACE) &&
-        !strcmp(path, NETWORK_ROOT_PATH)) {
-        *scope = NETWORK_SCOPE_ROOT;
-        return 1;
-    }
-    if (!strcmp(iface, NETWORK_CONN_IFACE) && network->raw.primary_known &&
-        !strcmp(path, network->raw.primary)) {
-        *scope = NETWORK_SCOPE_CONN;
-        return 1;
-    }
-    if (!strcmp(iface, NETWORK_AP_IFACE) && network->raw.specific_known &&
-        !strcmp(path, network->raw.specific)) {
-        *scope = NETWORK_SCOPE_AP;
-        return 1;
-    }
-    return 0;
-}
-
-static int owner_changed_signal(tomoe_bus_message *message, void *userdata) {
-    struct tomoe_network *network = userdata;
-    if (!message_path_is(message, NETWORK_DBUS_PATH)) return 1;
-    const char *sender = tomoe_message_sender(message);
-    if (!sender || strcmp(sender, NETWORK_DBUS)) return 1;
-    const char *name = NULL;
-    const char *old_owner = NULL;
-    const char *new_owner = NULL;
-    int result = tomoe_message_read(message, "sss", &name, &old_owner,
-                                     &new_owner);
-    if (result < 0 || !name || strcmp(name, NETWORK_NM) ||
-        (old_owner && *old_owner && !valid_unique_name(old_owner)) ||
-        (new_owner && *new_owner && !valid_unique_name(new_owner)))
-        return 1;
-    if (network->owner[0] && old_owner && *old_owner &&
-        strcmp(network->owner, old_owner))
-        return 1;
-    if (new_owner && *new_owner) {
-        network->owner_epoch++;
-        if (!network->owner_epoch) network->owner_epoch++;
-        cancel_stale_calls(network);
-        reset_nm_values(network);
-        memcpy(network->owner, new_owner, strlen(new_owner) + 1U);
-        network->need_owner = 0;
-        network->need_root = 1;
-        start_sysfs(network);
+static int owner_changed_signal(tomoe_bus_message *m, void *userdata) {
+    struct tomoe_network *n = userdata;
+    const char *old_o = NULL, *new_o = NULL;
+    if (!sup_bus_parse_owner_change(m, NETWORK_NM, NULL, &old_o, &new_o)) return 1;
+    if (n->owner[0] && old_o && *old_o && strcmp(n->owner, old_o)) return 1;
+    if (new_o && *new_o) {
+        sup_bump_u64(&n->owner_epoch);
+        cancel_stale_calls(n);
+        reset_nm_values(n);
+        memcpy(n->owner, new_o, strlen(new_o) + 1U);
+        n->need_owner = 0;
+        n->need_root = 1;
+        start_sysfs(n);
     } else {
-        fallback_to_sysfs(network);
+        fallback_to_sysfs(n);
     }
     return 1;
 }
 
-static int properties_signal(tomoe_bus_message *message, void *userdata) {
-    struct tomoe_network *network = userdata;
-    if (!sender_matches(network, message, NETWORK_NM)) return 1;
-    const char *path = tomoe_message_path(message);
-    const char *interface = NULL;
-    if (!path || tomoe_message_read(message, "s", &interface) < 0 ||
-        !interface)
-        return 1;
+static int properties_signal(tomoe_bus_message *m, void *userdata) {
+    static const char *const inv_keys[] = {
+        "State", "PrimaryConnection", "Type", "SpecificObject", "Ssid", "Strength"
+    };
+    struct tomoe_network *n = userdata;
+    if (!sender_matches(n, m)) return 1;
+    const char *path = tomoe_message_path(m), *iface = NULL;
+    if (!path || tomoe_message_read(m, "s", &iface) < 0 || !iface) return 1;
     enum network_scope scope;
-    if (!scope_for(network, interface, path, &scope)) return 1;
+    if (!strcmp(iface, NETWORK_ROOT_IFACE) && !strcmp(path, NETWORK_ROOT_PATH))
+        scope = NETWORK_SCOPE_ROOT;
+    else if (!strcmp(iface, NETWORK_CONN_IFACE) && n->raw.primary_known && !strcmp(path, n->raw.primary))
+        scope = NETWORK_SCOPE_CONN;
+    else if (!strcmp(iface, NETWORK_AP_IFACE) && n->raw.specific_known && !strcmp(path, n->raw.specific))
+        scope = NETWORK_SCOPE_AP;
+    else return 1;
     struct network_props props = {0};
-    struct network_invalidated invalidated = {0};
-    if (read_property_dict(message, &props) < 0 ||
-        read_invalidated(message, &invalidated) < 0)
+    unsigned inv = 0;
+    if (read_property_dict(m, &props) < 0 ||
+        sup_bus_read_str_array(m, NETWORK_MAX_DICT, NETWORK_MAX_TEXT, 1, inv_keys, 6, &inv) < 0)
         return 1;
-    apply_values(network, scope, &props, &invalidated, NULL);
+    apply_values(n, scope, &props, inv, NULL);
     return 1;
 }
 
-static int legacy_state_signal(tomoe_bus_message *message, void *userdata) {
-    struct tomoe_network *network = userdata;
-    if (!message_path_is(message, NETWORK_ROOT_PATH) ||
-        !sender_matches(network, message, NETWORK_NM)) return 1;
+static int legacy_state_signal(tomoe_bus_message *m, void *userdata) {
+    struct tomoe_network *n = userdata;
+    if (!sup_bus_path_is(m, NETWORK_ROOT_PATH) || !sender_matches(n, m)) return 1;
     uint32_t state = 0;
-    if (tomoe_message_read(message, "u", &state) < 0) return 1;
-    network->raw.state = state;
-    network->raw.state_known = 1;
-    network->state_epoch++;
-    mark_nm_observed(network);
+    if (tomoe_message_read(m, "u", &state) < 0) return 1;
+    n->raw.state = state;
+    n->raw.state_known = 1;
+    n->state_epoch++;
+    mark_nm_observed(n);
     return 1;
 }
 
-static int async_reply(tomoe_bus_message *message, void *userdata) {
-    struct network_call *call = userdata;
-    if (!call || !call->network) return 1;
-    struct tomoe_network *network = call->network;
-    tomoe_bus_slot *slot = call->slot;
-    call->slot = NULL;
-    pending_remove(network, call);
-    if (call->kind == NETWORK_CALL_OWNER)
-        handle_owner_reply(call, message);
-    else
-        handle_get_all_reply(call, message);
-    if (slot) tomoe_bus_slot_unref(slot);
-    free(call);
+static int async_reply(tomoe_bus_message *m, void *userdata) {
+    struct network_call *c = userdata;
+    if (!c || !c->network) return 1;
+    struct tomoe_network *n = c->network;
+    tomoe_bus_slot *slot = c->link.slot;
+    c->link.slot = NULL;
+    sup_call_remove(&n->calls, &n->pending_count, &c->link);
+    if (c->kind == NETWORK_CALL_OWNER) handle_owner_reply(c, m);
+    else handle_get_all_reply(c, m);
+    sup_bus_slot_clear(&slot);
+    free(c);
     return 1;
 }
 
-static void close_bus(struct tomoe_network *network) {
-    if (!network) return;
-    for (size_t index = 0; index < sizeof(network->matches) /
-                                      sizeof(network->matches[0]); index++) {
-        if (network->matches[index]) {
-            tomoe_bus_slot_unref(network->matches[index]);
-            network->matches[index] = NULL;
-        }
-    }
-    clear_pending(network);
-    if (network->bus) {
-        tomoe_bus_close(network->bus);
-        tomoe_bus_unref(network->bus);
-        network->bus = NULL;
-    }
+static void close_bus(struct tomoe_network *n) {
+    if (!n) return;
+    sup_bus_slots_clear(n->matches, 3);
+    sup_call_clear(&n->calls, &n->pending_count);
+    sup_bus_close(&n->bus);
 }
 
-static void disconnect_bus(struct tomoe_network *network) {
-    network->bus_disabled = 1;
-    close_bus(network);
-    fallback_to_sysfs(network);
+static void disconnect_bus_cb(void *ctx, int err) {
+    (void)err;
+    struct tomoe_network *n = ctx;
+    n->bus_disabled = 1;
+    close_bus(n);
+    fallback_to_sysfs(n);
 }
 
 struct tomoe_network *tomoe_network_open(const char *sysfs_root, int *error) {
     if (!error) return NULL;
     *error = EINVAL;
-    struct tomoe_network *network = calloc(1, sizeof(*network));
-    if (!network) {
-        *error = ENOMEM;
-        return NULL;
-    }
-    const char *root = sysfs_root && *sysfs_root
-        ? sysfs_root : NETWORK_DEFAULT_ROOT;
-    if (!bounded_string(root, NETWORK_MAX_PATH)) {
-        free(network);
+    struct tomoe_network *n = calloc(1, sizeof(*n));
+    if (!n) { *error = ENOMEM; return NULL; }
+    const char *root = sysfs_root && *sysfs_root ? sysfs_root : NETWORK_DEFAULT_ROOT;
+    if (!sup_bounded_string(root, NETWORK_MAX_PATH)) {
+        free(n);
         *error = ENAMETOOLONG;
         return NULL;
     }
-    memcpy(network->sysfs_root, root, strlen(root) + 1U);
-    public_default(network);
-    network->revision = 1;
+    memcpy(n->sysfs_root, root, strlen(root) + 1U);
+    n->revision = 1;
 
     struct tomoe_bus *bus = NULL;
-    int result = tomoe_bus_open_system(&bus, NETWORK_SETUP_USEC);
-    if (result < 0) goto fallback_bus;
-    network->bus = bus;
-    bus = NULL;
-    result = tomoe_bus_add_match(
-        network->bus, &network->matches[0],
-        "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/freedesktop/NetworkManager'",
-        properties_signal, network);
-    if (result < 0) goto fallback_bus_handle;
-    result = tomoe_bus_add_match(
-        network->bus, &network->matches[1],
-        "type='signal',sender='org.freedesktop.NetworkManager',path='/org/freedesktop/NetworkManager',interface='org.freedesktop.NetworkManager',member='StateChanged'",
-        legacy_state_signal, network);
-    if (result < 0) goto fallback_bus_handle;
-    result = tomoe_bus_add_match(
-        network->bus, &network->matches[2],
-        "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'",
-        owner_changed_signal, network);
-    if (result < 0) goto fallback_bus_handle;
-    network->need_owner = 1;
-    result = queue_owner(network);
-    if (result < 0) goto fallback_bus_handle;
-    result = tomoe_bus_set_timeout(network->bus, NETWORK_REQUEST_USEC);
-    if (result < 0) goto fallback_bus_handle;
-    *error = 0;
-    return network;
-
-fallback_bus_handle:
-    close_bus(network);
-    network->bus_disabled = 1;
-    goto fallback;
-fallback_bus:
-    if (bus) {
-        tomoe_bus_close(bus);
-        tomoe_bus_unref(bus);
-        bus = NULL;
+    if (tomoe_bus_open_system(&bus, SUP_SETUP_USEC) < 0) goto fallback;
+    n->bus = bus;
+    if (tomoe_bus_add_match(n->bus, &n->matches[0],
+            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/freedesktop/NetworkManager'",
+            properties_signal, n) < 0 ||
+        tomoe_bus_add_match(n->bus, &n->matches[1],
+            "type='signal',sender='org.freedesktop.NetworkManager',path='/org/freedesktop/NetworkManager',interface='org.freedesktop.NetworkManager',member='StateChanged'",
+            legacy_state_signal, n) < 0 ||
+        tomoe_bus_add_match(n->bus, &n->matches[2],
+            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'",
+            owner_changed_signal, n) < 0) {
+        close_bus(n);
+        goto fallback;
     }
+    n->need_owner = 1;
+    if (queue_owner(n) < 0 || tomoe_bus_set_timeout(n->bus, SUP_REQUEST_USEC) < 0) {
+        close_bus(n);
+        goto fallback;
+    }
+    *error = 0;
+    return n;
+
 fallback:
-    network->bus_disabled = 1;
-    start_sysfs(network);
+    n->bus_disabled = 1;
+    start_sysfs(n);
     *error = 0;
-    return network;
+    return n;
 }
 
-int tomoe_network_poll(struct tomoe_network *network) {
-    if (!network) return -EINVAL;
-    network->changed = 0;
-    service_needs(network);
-    uint64_t start = monotonic_usec();
-    size_t processed = 0;
-    while (network->bus && processed < NETWORK_POLL_MESSAGES) {
-        uint64_t now = monotonic_usec();
-        if (now >= start && now - start >= NETWORK_POLL_BUDGET_USEC) break;
-        int result = tomoe_bus_process(network->bus);
-        if (result < 0) {
-            if (result == -EAGAIN || result == -EINTR) break;
-            disconnect_bus(network);
-            break;
-        }
-        if (!result) break;
-        processed++;
-        service_needs(network);
-    }
-    if (network->sysfs_enabled) {
-        uint64_t now = monotonic_usec();
-        if (now >= network->sysfs_next_usec) {
-            (void)read_sysfs(network);
-            network->sysfs_next_usec =
-                deadline_after(now, NETWORK_SYSFS_INTERVAL_USEC);
+int tomoe_network_poll(struct tomoe_network *n) {
+    if (!n) return -EINVAL;
+    n->changed = 0;
+    service_needs_cb(n);
+    sup_bus_poll_drain(&n->bus, service_needs_cb, disconnect_bus_cb, NULL, n);
+    if (n->sysfs_enabled) {
+        uint64_t now = sup_monotonic_usec();
+        if (now >= n->sysfs_next_usec) {
+            (void)read_sysfs(n);
+            n->sysfs_next_usec = sup_deadline_after(now, SUP_SYSFS_INTERVAL_USEC);
         }
     }
-    service_needs(network);
-    return network->changed ? 1 : 0;
+    service_needs_cb(n);
+    return n->changed ? 1 : 0;
 }
 
-int tomoe_network_fd(const struct tomoe_network *network) {
-    return network && network->bus ? tomoe_bus_fd(network->bus) : -1;
+int tomoe_network_fd(const struct tomoe_network *n) { return n ? sup_bus_fd(n->bus) : -1; }
+unsigned tomoe_network_mask(const struct tomoe_network *n) { return n ? sup_bus_mask(n->bus) : 1U; }
+
+int tomoe_network_timeout(const struct tomoe_network *n, int max_ms) {
+    if (!n) return max_ms;
+    uint64_t best = sup_call_min_deadline(n->calls, UINT64_MAX);
+    if (n->sysfs_enabled && n->sysfs_next_usec < best) best = n->sysfs_next_usec;
+    return sup_timeout_ms(best, max_ms);
 }
 
-unsigned tomoe_network_mask(const struct tomoe_network *network) {
-    if (!network || !network->bus) return 1;
-    int events = tomoe_bus_events(network->bus);
-    return (unsigned)((events & POLLIN ? 1U : 0U) | (events & POLLOUT ? 2U : 0U) | 1U);
-}
-
-int tomoe_network_timeout(const struct tomoe_network *network, int max_ms) {
-    if (!network) return max_ms;
-    uint64_t best = UINT64_MAX;
-    for (const struct network_call *call = network->calls; call;
-         call = call->next)
-        if (call->deadline_usec < best) best = call->deadline_usec;
-    if (network->sysfs_enabled && network->sysfs_next_usec < best)
-        best = network->sysfs_next_usec;
-    if (best == UINT64_MAX) return max_ms;
-    uint64_t now = monotonic_usec();
-    if (best <= now) return 0;
-    int milliseconds = (int)((best - now + 999ULL) / 1000ULL);
-    return max_ms >= 0 && milliseconds > max_ms ? max_ms : milliseconds;
-}
-
-void tomoe_network_close(struct tomoe_network *network) {
-    if (!network) return;
-    close_bus(network);
-    free(network->snapshot);
-    free(network);
+void tomoe_network_close(struct tomoe_network *n) {
+    if (!n) return;
+    close_bus(n);
+    free(n->snapshot);
+    free(n);
 }
