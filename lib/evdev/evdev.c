@@ -59,8 +59,7 @@ static void te_default_log_func(enum libevdev_log_priority priority,
     vfprintf(stderr, format, args);
 }
 
-static inline enum libevdev_log_priority te_log_priority(const struct libevdev *dev)
-{
+static inline enum libevdev_log_priority te_log_priority(const struct libevdev *dev) {
     if (dev && dev->log.device_handler)
         return dev->log.priority;
     return libevdev_get_log_priority();
@@ -97,8 +96,16 @@ static void te_log_msg(const struct libevdev *dev,
 #define te_log_dbg(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_DEBUG) te_log_msg(dev, LIBEVDEV_LOG_DEBUG, __FILE__, __LINE__, __func__, __VA_ARGS__); } while (0)
 #define te_log_bug(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_ERROR) te_log_msg(dev, LIBEVDEV_LOG_ERROR, __FILE__, __LINE__, __func__, "BUG: " __VA_ARGS__); } while (0)
 
-static inline int *te_slot_value(const struct libevdev *dev, int slot, int axis)
-{
+#define TE_REQUIRE_FD(dev) do { \
+        if (!(dev)->initialized) { \
+            te_log_bug(dev, "device not initialized. call libevdev_set_fd() first\n"); \
+            return -EBADF; \
+        } \
+        if ((dev)->fd < 0) \
+            return -EBADF; \
+    } while (0)
+
+static inline int *te_slot_value(const struct libevdev *dev, int slot, int axis) {
     if (TE_UNLIKELY(slot > dev->num_slots)) {
         te_log_bug(dev, "Slot %d exceeds number of slots (%d)\n", slot, dev->num_slots);
         slot = 0;
@@ -114,8 +121,7 @@ static inline int *te_slot_value(const struct libevdev *dev, int slot, int axis)
 static int te_sync_mt_state(struct libevdev *dev, struct te_slot_change_state changes_out[dev->num_slots]);
 static int te_update_key_state(struct libevdev *dev, const struct input_event *e);
 
-static int te_init_event_queue(struct libevdev *dev)
-{
+static int te_init_event_queue(struct libevdev *dev) {
     const int min_queue_size = 256;
     int nevents = 1;
     int nslots;
@@ -144,8 +150,7 @@ static int te_init_event_queue(struct libevdev *dev)
     return te_queue_alloc(dev, TE_MAX(min_queue_size, nevents * 2));
 }
 
-static void te_fix_invalid_absinfo(const struct libevdev *dev, int axis, struct input_absinfo *abs_info)
-{
+static void te_fix_invalid_absinfo(const struct libevdev *dev, int axis, struct input_absinfo *abs_info) {
     if (axis == ABS_MT_TRACKING_ID && abs_info->maximum == abs_info->minimum) {
         abs_info->minimum = -1;
         abs_info->maximum = 0xFFFF;
@@ -153,8 +158,7 @@ static void te_fix_invalid_absinfo(const struct libevdev *dev, int axis, struct 
     }
 }
 
-static void te_reset_device(struct libevdev *dev)
-{
+static void te_reset_device(struct libevdev *dev) {
     enum libevdev_log_priority pri = dev->log.priority;
     libevdev_device_log_func_t handler = dev->log.device_handler;
 
@@ -174,21 +178,18 @@ static void te_reset_device(struct libevdev *dev)
     libevdev_enable_event_type(dev, EV_SYN);
 }
 
-void libevdev_set_log_function(libevdev_log_func_t logfunc, void *data)
-{
+void libevdev_set_log_function(libevdev_log_func_t logfunc, void *data) {
     te_log.global_handler = logfunc;
     te_log.userdata = data;
 }
 
-void libevdev_set_log_priority(enum libevdev_log_priority priority)
-{
+void libevdev_set_log_priority(enum libevdev_log_priority priority) {
     if (priority > LIBEVDEV_LOG_DEBUG)
         priority = LIBEVDEV_LOG_DEBUG;
     te_log.priority = priority;
 }
 
-enum libevdev_log_priority libevdev_get_log_priority(void)
-{
+enum libevdev_log_priority libevdev_get_log_priority(void) {
     return te_log.priority;
 }
 
@@ -207,8 +208,7 @@ void libevdev_set_device_log_function(struct libevdev *dev,
     dev->log.userdata = data;
 }
 
-struct libevdev *libevdev_new(void)
-{
+struct libevdev *libevdev_new(void) {
     struct libevdev *dev;
 
     dev = calloc(1, sizeof(*dev));
@@ -220,8 +220,7 @@ struct libevdev *libevdev_new(void)
     return dev;
 }
 
-void libevdev_free(struct libevdev *dev)
-{
+void libevdev_free(struct libevdev *dev) {
     if (!dev)
         return;
 
@@ -230,8 +229,7 @@ void libevdev_free(struct libevdev *dev)
     free(dev);
 }
 
-static void te_reset_tracking_ids(struct libevdev *dev)
-{
+static void te_reset_tracking_ids(struct libevdev *dev) {
     if (dev->num_slots == -1 || !libevdev_has_event_code(dev, EV_ABS, ABS_MT_TRACKING_ID))
         return;
 
@@ -239,15 +237,13 @@ static void te_reset_tracking_ids(struct libevdev *dev)
         libevdev_set_slot_value(dev, slot, ABS_MT_TRACKING_ID, -1);
 }
 
-static inline void te_free_slots(struct libevdev *dev)
-{
+static inline void te_free_slots(struct libevdev *dev) {
     dev->num_slots = -1;
     free(dev->mt_slot_vals);
     dev->mt_slot_vals = NULL;
 }
 
-static int te_init_slots(struct libevdev *dev)
-{
+static int te_init_slots(struct libevdev *dev) {
     const struct input_absinfo *abs_info;
     int rc = 0;
 
@@ -277,11 +273,23 @@ out:
     return rc;
 }
 
-int libevdev_set_fd(struct libevdev *dev, int fd)
-{
+static int te_read_string(int fd, unsigned long req, char **field) {
+    char buf[256] = {0};
+
+    if (ioctl(fd, req, buf) < 0)
+        return -1;
+    free(*field);
+    *field = strdup(buf);
+    if (!*field) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
+
+int libevdev_set_fd(struct libevdev *dev, int fd) {
     int rc;
     int i;
-    char buf[256];
 
     if (dev->initialized) {
         te_log_bug(dev, "device already initialized.\n");
@@ -297,103 +305,40 @@ int libevdev_set_fd(struct libevdev *dev, int fd)
     if (rc < 0)
         goto out;
 
-    memset(buf, 0, sizeof(buf));
-    rc = ioctl(fd, EVIOCGNAME(sizeof(buf) - 1), buf);
+    rc = te_read_string(fd, EVIOCGNAME(255), &dev->name);
     if (rc < 0)
         goto out;
-
-    free(dev->name);
-    dev->name = strdup(buf);
-    if (!dev->name) {
-        errno = ENOMEM;
-        goto out;
-    }
-
     free(dev->phys);
     dev->phys = NULL;
-    memset(buf, 0, sizeof(buf));
-    rc = ioctl(fd, EVIOCGPHYS(sizeof(buf) - 1), buf);
-    if (rc < 0) {
-        if (errno != ENOENT)
-            goto out;
-    } else {
-        dev->phys = strdup(buf);
-        if (!dev->phys) {
-            errno = ENOMEM;
-            goto out;
-        }
-    }
-
+    rc = te_read_string(fd, EVIOCGPHYS(255), &dev->phys);
+    if (rc < 0 && errno != ENOENT)
+        goto out;
     free(dev->uniq);
     dev->uniq = NULL;
-    memset(buf, 0, sizeof(buf));
-    rc = ioctl(fd, EVIOCGUNIQ(sizeof(buf) - 1), buf);
-    if (rc < 0) {
-        if (errno != ENOENT)
+    rc = te_read_string(fd, EVIOCGUNIQ(255), &dev->uniq);
+    if (rc < 0 && errno != ENOENT)
+        goto out;
+
+    const struct { unsigned long req; void *p; } q[] = {
+        { EVIOCGID, &dev->ids }, { EVIOCGVERSION, &dev->driver_version },
+        { EVIOCGPROP(sizeof(dev->props)), dev->props },
+        { EVIOCGBIT(EV_REL, sizeof(dev->rel_bits)), dev->rel_bits },
+        { EVIOCGBIT(EV_ABS, sizeof(dev->abs_bits)), dev->abs_bits },
+        { EVIOCGBIT(EV_LED, sizeof(dev->led_bits)), dev->led_bits },
+        { EVIOCGBIT(EV_KEY, sizeof(dev->key_bits)), dev->key_bits },
+        { EVIOCGBIT(EV_SW, sizeof(dev->sw_bits)), dev->sw_bits },
+        { EVIOCGBIT(EV_MSC, sizeof(dev->msc_bits)), dev->msc_bits },
+        { EVIOCGBIT(EV_FF, sizeof(dev->ff_bits)), dev->ff_bits },
+        { EVIOCGBIT(EV_SND, sizeof(dev->snd_bits)), dev->snd_bits },
+        { EVIOCGKEY(sizeof(dev->key_values)), dev->key_values },
+        { EVIOCGLED(sizeof(dev->led_values)), dev->led_values },
+        { EVIOCGSW(sizeof(dev->sw_values)), dev->sw_values },
+    };
+    for (size_t k = 0; k < sizeof(q) / sizeof(q[0]); k++) {
+        rc = ioctl(fd, q[k].req, q[k].p);
+        if (rc < 0 && !(k == 2 && errno == EINVAL))
             goto out;
-    } else {
-        dev->uniq = strdup(buf);
-        if (!dev->uniq) {
-            errno = ENOMEM;
-            goto out;
-        }
     }
-
-    rc = ioctl(fd, EVIOCGID, &dev->ids);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGVERSION, &dev->driver_version);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGPROP(sizeof(dev->props)), dev->props);
-    if (rc < 0 && errno != EINVAL)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_REL, sizeof(dev->rel_bits)), dev->rel_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(dev->abs_bits)), dev->abs_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_LED, sizeof(dev->led_bits)), dev->led_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(dev->key_bits)), dev->key_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_SW, sizeof(dev->sw_bits)), dev->sw_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_MSC, sizeof(dev->msc_bits)), dev->msc_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_FF, sizeof(dev->ff_bits)), dev->ff_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGBIT(EV_SND, sizeof(dev->snd_bits)), dev->snd_bits);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGKEY(sizeof(dev->key_values)), dev->key_values);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGLED(sizeof(dev->led_values)), dev->led_values);
-    if (rc < 0)
-        goto out;
-
-    rc = ioctl(fd, EVIOCGSW(sizeof(dev->sw_values)), dev->sw_values);
-    if (rc < 0)
-        goto out;
 
     if (te_bit_is_set(dev->bits, EV_REP)) {
         for (i = 0; i < REP_CNT; i++)
@@ -440,8 +385,7 @@ out:
     return rc ? -errno : 0;
 }
 
-int libevdev_new_from_fd(int fd, struct libevdev **dev)
-{
+int libevdev_new_from_fd(int fd, struct libevdev **dev) {
     struct libevdev *d;
     int rc;
 
@@ -457,8 +401,7 @@ int libevdev_new_from_fd(int fd, struct libevdev **dev)
     return rc;
 }
 
-int libevdev_change_fd(struct libevdev *dev, int fd)
-{
+int libevdev_change_fd(struct libevdev *dev, int fd) {
     if (!dev->initialized) {
         te_log_bug(dev, "device not initialized. call libevdev_set_fd() first\n");
         return -1;
@@ -468,88 +411,28 @@ int libevdev_change_fd(struct libevdev *dev, int fd)
     return 0;
 }
 
-int libevdev_get_fd(const struct libevdev *dev)
-{
+int libevdev_get_fd(const struct libevdev *dev) {
     return dev->fd;
 }
 
-static int te_sync_key_state(struct libevdev *dev)
+static int te_sync_bits(struct libevdev *dev, unsigned long request, unsigned int type,
+                        unsigned long *values, int count)
 {
-    int rc;
-    int i;
-    unsigned long keystate[TE_NLONGS(KEY_CNT)] = {0};
+    unsigned long state[TE_NLONGS(KEY_CNT)] = {0};
+    int rc = ioctl(dev->fd, request, state);
 
-    rc = ioctl(dev->fd, EVIOCGKEY(sizeof(keystate)), keystate);
     if (rc < 0)
-        goto out;
-
-    for (i = 0; i < KEY_CNT; i++) {
-        int old, new;
-        old = te_bit_is_set(dev->key_values, i);
-        new = te_bit_is_set(keystate, i);
-        if (old ^ new)
-            te_queue_push_event(dev, EV_KEY, i, new ? 1 : 0);
+        return -errno;
+    for (int i = 0; i < count; i++) {
+        int new = te_bit_is_set(state, i);
+        if (te_bit_is_set(values, i) ^ new)
+            te_queue_push_event(dev, type, i, new ? 1 : 0);
     }
-
-    memcpy(dev->key_values, keystate, rc);
-
-    rc = 0;
-out:
-    return rc ? -errno : 0;
+    memcpy(values, state, rc);
+    return 0;
 }
 
-static int te_sync_sw_state(struct libevdev *dev)
-{
-    int rc;
-    int i;
-    unsigned long swstate[TE_NLONGS(SW_CNT)] = {0};
-
-    rc = ioctl(dev->fd, EVIOCGSW(sizeof(swstate)), swstate);
-    if (rc < 0)
-        goto out;
-
-    for (i = 0; i < SW_CNT; i++) {
-        int old, new;
-        old = te_bit_is_set(dev->sw_values, i);
-        new = te_bit_is_set(swstate, i);
-        if (old ^ new)
-            te_queue_push_event(dev, EV_SW, i, new ? 1 : 0);
-    }
-
-    memcpy(dev->sw_values, swstate, rc);
-
-    rc = 0;
-out:
-    return rc ? -errno : 0;
-}
-
-static int te_sync_led_state(struct libevdev *dev)
-{
-    int rc;
-    int i;
-    unsigned long ledstate[TE_NLONGS(LED_CNT)] = {0};
-
-    rc = ioctl(dev->fd, EVIOCGLED(sizeof(ledstate)), ledstate);
-    if (rc < 0)
-        goto out;
-
-    for (i = 0; i < LED_CNT; i++) {
-        int old, new;
-        old = te_bit_is_set(dev->led_values, i);
-        new = te_bit_is_set(ledstate, i);
-        if (old ^ new)
-            te_queue_push_event(dev, EV_LED, i, new ? 1 : 0);
-    }
-
-    memcpy(dev->led_values, ledstate, rc);
-
-    rc = 0;
-out:
-    return rc ? -errno : 0;
-}
-
-static int te_sync_abs_state(struct libevdev *dev)
-{
+static int te_sync_abs_state(struct libevdev *dev) {
     int rc;
     int i;
 
@@ -577,8 +460,7 @@ out:
     return rc ? -errno : 0;
 }
 
-static int te_sync_mt_state(struct libevdev *dev, struct te_slot_change_state changes_out[dev->num_slots])
-{
+static int te_sync_mt_state(struct libevdev *dev, struct te_slot_change_state changes_out[dev->num_slots]) {
 #define TE_MAX_SLOTS 256
     int rc = 0;
     struct te_slot_change_state changes[TE_MAX_SLOTS] = {0};
@@ -668,24 +550,13 @@ static void te_terminate_slots(struct libevdev *dev,
     }
 
     if (touches_stopped) {
-        if (ntouches_before > 0 && ntouches_before <= 5) {
-            struct input_event ev = {
-                .type = EV_KEY,
-                .code = map[ntouches_before - 1],
-                .value = 0,
-            };
-            te_queue_push_event(dev, ev.type, ev.code, ev.value);
-            te_update_key_state(dev, &ev);
-        }
-
-        if (ntouches_after > 0 && ntouches_after <= 5) {
-            struct input_event ev = {
-                .type = EV_KEY,
-                .code = map[ntouches_after - 1],
-                .value = 1,
-            };
-            te_queue_push_event(dev, ev.type, ev.code, ev.value);
-            te_update_key_state(dev, &ev);
+        int n[2] = { ntouches_before, ntouches_after };
+        for (int v = 0; v < 2; v++) {
+            if (n[v] > 0 && n[v] <= 5) {
+                struct input_event ev = { .type = EV_KEY, .code = map[n[v] - 1], .value = v };
+                te_queue_push_event(dev, ev.type, ev.code, ev.value);
+                te_update_key_state(dev, &ev);
+            }
         }
 
         te_queue_push_event(dev, EV_SYN, SYN_REPORT, 0);
@@ -738,8 +609,7 @@ out:
     return rc ? -errno : 0;
 }
 
-static int te_read_more_events(struct libevdev *dev)
-{
+static int te_read_more_events(struct libevdev *dev) {
     int free_elem;
     int len;
     struct input_event *next;
@@ -764,8 +634,7 @@ static int te_read_more_events(struct libevdev *dev)
     return 0;
 }
 
-static inline void te_drain_events(struct libevdev *dev)
-{
+static inline void te_drain_events(struct libevdev *dev) {
     int rc;
     size_t nelem;
     int iterations = 0;
@@ -791,8 +660,7 @@ static inline void te_drain_events(struct libevdev *dev)
         te_log_info(dev, "Unable to drain events, buffer size mismatch.\n");
 }
 
-static int te_sync_state(struct libevdev *dev)
-{
+static int te_sync_state(struct libevdev *dev) {
     int rc = 0;
     bool want_mt_sync = false;
     int last_reported_slot = 0;
@@ -812,11 +680,11 @@ static int te_sync_state(struct libevdev *dev)
     }
 
     if (libevdev_has_event_type(dev, EV_KEY))
-        rc = te_sync_key_state(dev);
+        rc = te_sync_bits(dev, EVIOCGKEY(TE_NLONGS(KEY_CNT) * sizeof(long)), EV_KEY, dev->key_values, KEY_CNT);
     if (libevdev_has_event_type(dev, EV_LED))
-        rc = te_sync_led_state(dev);
+        rc = te_sync_bits(dev, EVIOCGLED(TE_NLONGS(LED_CNT) * sizeof(long)), EV_LED, dev->led_values, LED_CNT);
     if (libevdev_has_event_type(dev, EV_SW))
-        rc = te_sync_sw_state(dev);
+        rc = te_sync_bits(dev, EVIOCGSW(TE_NLONGS(SW_CNT) * sizeof(long)), EV_SW, dev->sw_values, SW_CNT);
     if (rc == 0 && libevdev_has_event_type(dev, EV_ABS))
         rc = te_sync_abs_state(dev);
     if (rc == 0 && want_mt_sync)
@@ -832,21 +700,20 @@ static int te_sync_state(struct libevdev *dev)
     return rc;
 }
 
-static int te_update_key_state(struct libevdev *dev, const struct input_event *e)
+static int te_update_bit_state(struct libevdev *dev, const struct input_event *e,
+                               unsigned long *values, unsigned int max)
 {
-    if (!libevdev_has_event_type(dev, EV_KEY))
+    if (!libevdev_has_event_type(dev, e->type) || e->code > max)
         return 1;
-
-    if (e->code > KEY_MAX)
-        return 1;
-
-    te_set_bit_state(dev->key_values, e->code, e->value != 0);
-
+    te_set_bit_state(values, e->code, e->value != 0);
     return 0;
 }
 
-static int te_update_mt_state(struct libevdev *dev, const struct input_event *e)
-{
+static int te_update_key_state(struct libevdev *dev, const struct input_event *e) {
+    return te_update_bit_state(dev, e, dev->key_values, KEY_MAX);
+}
+
+static int te_update_mt_state(struct libevdev *dev, const struct input_event *e) {
     if (e->code == ABS_MT_SLOT && dev->num_slots > -1) {
         int i;
         dev->current_slot = e->value;
@@ -866,8 +733,7 @@ static int te_update_mt_state(struct libevdev *dev, const struct input_event *e)
     return 0;
 }
 
-static int te_update_abs_state(struct libevdev *dev, const struct input_event *e)
-{
+static int te_update_abs_state(struct libevdev *dev, const struct input_event *e) {
     if (!libevdev_has_event_type(dev, EV_ABS))
         return 1;
 
@@ -882,34 +748,7 @@ static int te_update_abs_state(struct libevdev *dev, const struct input_event *e
     return 0;
 }
 
-static int te_update_led_state(struct libevdev *dev, const struct input_event *e)
-{
-    if (!libevdev_has_event_type(dev, EV_LED))
-        return 1;
-
-    if (e->code > LED_MAX)
-        return 1;
-
-    te_set_bit_state(dev->led_values, e->code, e->value != 0);
-
-    return 0;
-}
-
-static int te_update_sw_state(struct libevdev *dev, const struct input_event *e)
-{
-    if (!libevdev_has_event_type(dev, EV_SW))
-        return 1;
-
-    if (e->code > SW_MAX)
-        return 1;
-
-    te_set_bit_state(dev->sw_values, e->code, e->value != 0);
-
-    return 0;
-}
-
-static int te_update_state(struct libevdev *dev, const struct input_event *e)
-{
+static int te_update_state(struct libevdev *dev, const struct input_event *e) {
     int rc = 0;
 
     switch (e->type) {
@@ -923,10 +762,10 @@ static int te_update_state(struct libevdev *dev, const struct input_event *e)
             rc = te_update_abs_state(dev, e);
             break;
         case EV_LED:
-            rc = te_update_led_state(dev, e);
+            rc = te_update_bit_state(dev, e, dev->led_values, LED_MAX);
             break;
         case EV_SW:
-            rc = te_update_sw_state(dev, e);
+            rc = te_update_bit_state(dev, e, dev->sw_values, SW_MAX);
             break;
     }
 
@@ -968,8 +807,7 @@ static inline enum te_event_filter_status te_sanitize_event(const struct libevde
     return TE_FILTER_NONE;
 }
 
-int libevdev_next_event(struct libevdev *dev, unsigned int flags, struct input_event *ev)
-{
+int libevdev_next_event(struct libevdev *dev, unsigned int flags, struct input_event *ev) {
     int rc = LIBEVDEV_READ_STATUS_SUCCESS;
     enum te_event_filter_status filter_status;
     const unsigned int valid_flags = LIBEVDEV_READ_FLAG_NORMAL |
@@ -977,13 +815,7 @@ int libevdev_next_event(struct libevdev *dev, unsigned int flags, struct input_e
                                      LIBEVDEV_READ_FLAG_FORCE_SYNC |
                                      LIBEVDEV_READ_FLAG_BLOCKING;
 
-    if (!dev->initialized) {
-        te_log_bug(dev, "device not initialized. call libevdev_set_fd() first\n");
-        return -EBADF;
-    }
-
-    if (dev->fd < 0)
-        return -EBADF;
+    TE_REQUIRE_FD(dev);
 
     if ((flags & valid_flags) == 0) {
         te_log_bug(dev, "invalid flags %#x.\n", flags);
@@ -1053,18 +885,15 @@ out:
     return rc;
 }
 
-const char *libevdev_get_name(const struct libevdev *dev)
-{
+const char *libevdev_get_name(const struct libevdev *dev) {
     return dev->name ? dev->name : "";
 }
 
-const char *libevdev_get_phys(const struct libevdev *dev)
-{
+const char *libevdev_get_phys(const struct libevdev *dev) {
     return dev->phys;
 }
 
-const char *libevdev_get_uniq(const struct libevdev *dev)
-{
+const char *libevdev_get_uniq(const struct libevdev *dev) {
     return dev->uniq;
 }
 
@@ -1103,18 +932,15 @@ TE_PRODUCT_SETTER(vendor)
 TE_PRODUCT_SETTER(bustype)
 TE_PRODUCT_SETTER(version)
 
-int libevdev_get_driver_version(const struct libevdev *dev)
-{
+int libevdev_get_driver_version(const struct libevdev *dev) {
     return dev->driver_version;
 }
 
-int libevdev_has_property(const struct libevdev *dev, unsigned int prop)
-{
+int libevdev_has_property(const struct libevdev *dev, unsigned int prop) {
     return (prop <= INPUT_PROP_MAX) && te_bit_is_set(dev->props, prop);
 }
 
-int libevdev_enable_property(struct libevdev *dev, unsigned int prop)
-{
+int libevdev_enable_property(struct libevdev *dev, unsigned int prop) {
     if (prop > INPUT_PROP_MAX)
         return -1;
 
@@ -1122,8 +948,7 @@ int libevdev_enable_property(struct libevdev *dev, unsigned int prop)
     return 0;
 }
 
-int libevdev_disable_property(struct libevdev *dev, unsigned int prop)
-{
+int libevdev_disable_property(struct libevdev *dev, unsigned int prop) {
     if (prop > INPUT_PROP_MAX)
         return -1;
 
@@ -1131,13 +956,11 @@ int libevdev_disable_property(struct libevdev *dev, unsigned int prop)
     return 0;
 }
 
-int libevdev_has_event_type(const struct libevdev *dev, unsigned int type)
-{
+int libevdev_has_event_type(const struct libevdev *dev, unsigned int type) {
     return type == EV_SYN || (type <= EV_MAX && te_bit_is_set(dev->bits, type));
 }
 
-int libevdev_has_event_code(const struct libevdev *dev, unsigned int type, unsigned int code)
-{
+int libevdev_has_event_code(const struct libevdev *dev, unsigned int type, unsigned int code) {
     const unsigned long *mask = NULL;
     int max;
 
@@ -1155,50 +978,21 @@ int libevdev_has_event_code(const struct libevdev *dev, unsigned int type, unsig
     return te_bit_is_set(mask, code);
 }
 
-int libevdev_get_event_value(const struct libevdev *dev, unsigned int type, unsigned int code)
-{
-    int value = 0;
-
+int libevdev_get_event_value(const struct libevdev *dev, unsigned int type, unsigned int code) {
     if (!libevdev_has_event_type(dev, type) || !libevdev_has_event_code(dev, type, code))
         return 0;
 
     switch (type) {
-        case EV_ABS:
-            value = dev->abs_info[code].value;
-            break;
-        case EV_KEY:
-            value = te_bit_is_set(dev->key_values, code);
-            break;
-        case EV_LED:
-            value = te_bit_is_set(dev->led_values, code);
-            break;
-        case EV_SW:
-            value = te_bit_is_set(dev->sw_values, code);
-            break;
-        case EV_REP:
-            switch (code) {
-                case REP_DELAY:
-                    libevdev_get_repeat(dev, &value, NULL);
-                    break;
-                case REP_PERIOD:
-                    libevdev_get_repeat(dev, NULL, &value);
-                    break;
-                default:
-                    value = 0;
-                    break;
-            }
-            break;
-        default:
-            value = 0;
-            break;
+        case EV_ABS: return dev->abs_info[code].value;
+        case EV_KEY: return te_bit_is_set(dev->key_values, code);
+        case EV_LED: return te_bit_is_set(dev->led_values, code);
+        case EV_SW: return te_bit_is_set(dev->sw_values, code);
+        case EV_REP: return dev->rep_values[code];
+        default: return 0;
     }
-
-    return value;
 }
 
-int libevdev_set_event_value(struct libevdev *dev, unsigned int type, unsigned int code, int value)
-{
-    int rc = 0;
+int libevdev_set_event_value(struct libevdev *dev, unsigned int type, unsigned int code, int value) {
     struct input_event e;
 
     if (!libevdev_has_event_type(dev, type) || !libevdev_has_event_code(dev, type, code))
@@ -1212,28 +1006,15 @@ int libevdev_set_event_value(struct libevdev *dev, unsigned int type, unsigned i
         return -1;
 
     switch (type) {
-        case EV_ABS:
-            rc = te_update_abs_state(dev, &e);
-            break;
-        case EV_KEY:
-            rc = te_update_key_state(dev, &e);
-            break;
-        case EV_LED:
-            rc = te_update_led_state(dev, &e);
-            break;
-        case EV_SW:
-            rc = te_update_sw_state(dev, &e);
-            break;
-        default:
-            rc = -1;
-            break;
+        case EV_ABS: return te_update_abs_state(dev, &e);
+        case EV_KEY: return te_update_key_state(dev, &e);
+        case EV_LED: return te_update_bit_state(dev, &e, dev->led_values, LED_MAX);
+        case EV_SW: return te_update_bit_state(dev, &e, dev->sw_values, SW_MAX);
+        default: return -1;
     }
-
-    return rc;
 }
 
-int libevdev_fetch_event_value(const struct libevdev *dev, unsigned int type, unsigned int code, int *value)
-{
+int libevdev_fetch_event_value(const struct libevdev *dev, unsigned int type, unsigned int code, int *value) {
     if (libevdev_has_event_type(dev, type) && libevdev_has_event_code(dev, type, code)) {
         *value = libevdev_get_event_value(dev, type, code);
         return 1;
@@ -1242,8 +1023,7 @@ int libevdev_fetch_event_value(const struct libevdev *dev, unsigned int type, un
     return 0;
 }
 
-int libevdev_get_slot_value(const struct libevdev *dev, unsigned int slot, unsigned int code)
-{
+int libevdev_get_slot_value(const struct libevdev *dev, unsigned int slot, unsigned int code) {
     if (!libevdev_has_event_type(dev, EV_ABS) || !libevdev_has_event_code(dev, EV_ABS, code))
         return 0;
 
@@ -1256,8 +1036,7 @@ int libevdev_get_slot_value(const struct libevdev *dev, unsigned int slot, unsig
     return *te_slot_value(dev, slot, code);
 }
 
-int libevdev_set_slot_value(struct libevdev *dev, unsigned int slot, unsigned int code, int value)
-{
+int libevdev_set_slot_value(struct libevdev *dev, unsigned int slot, unsigned int code, int value) {
     if (!libevdev_has_event_type(dev, EV_ABS) || !libevdev_has_event_code(dev, EV_ABS, code))
         return -1;
 
@@ -1278,8 +1057,7 @@ int libevdev_set_slot_value(struct libevdev *dev, unsigned int slot, unsigned in
     return 0;
 }
 
-int libevdev_fetch_slot_value(const struct libevdev *dev, unsigned int slot, unsigned int code, int *value)
-{
+int libevdev_fetch_slot_value(const struct libevdev *dev, unsigned int slot, unsigned int code, int *value) {
     if (libevdev_has_event_type(dev, EV_ABS) &&
         libevdev_has_event_code(dev, EV_ABS, code) &&
         dev->num_slots >= 0 &&
@@ -1291,18 +1069,15 @@ int libevdev_fetch_slot_value(const struct libevdev *dev, unsigned int slot, uns
     return 0;
 }
 
-int libevdev_get_num_slots(const struct libevdev *dev)
-{
+int libevdev_get_num_slots(const struct libevdev *dev) {
     return dev->num_slots;
 }
 
-int libevdev_get_current_slot(const struct libevdev *dev)
-{
+int libevdev_get_current_slot(const struct libevdev *dev) {
     return dev->current_slot;
 }
 
-const struct input_absinfo *libevdev_get_abs_info(const struct libevdev *dev, unsigned int code)
-{
+const struct input_absinfo *libevdev_get_abs_info(const struct libevdev *dev, unsigned int code) {
     if (!libevdev_has_event_type(dev, EV_ABS) || !libevdev_has_event_code(dev, EV_ABS, code))
         return NULL;
 
@@ -1336,16 +1111,14 @@ TE_ABS_SETTER(fuzz)
 TE_ABS_SETTER(flat)
 TE_ABS_SETTER(resolution)
 
-void libevdev_set_abs_info(struct libevdev *dev, unsigned int code, const struct input_absinfo *abs)
-{
+void libevdev_set_abs_info(struct libevdev *dev, unsigned int code, const struct input_absinfo *abs) {
     if (!libevdev_has_event_code(dev, EV_ABS, code))
         return;
 
     dev->abs_info[code] = *abs;
 }
 
-int libevdev_enable_event_type(struct libevdev *dev, unsigned int type)
-{
+int libevdev_enable_event_type(struct libevdev *dev, unsigned int type) {
     int max;
 
     if (type > EV_MAX)
@@ -1368,8 +1141,7 @@ int libevdev_enable_event_type(struct libevdev *dev, unsigned int type)
     return 0;
 }
 
-int libevdev_disable_event_type(struct libevdev *dev, unsigned int type)
-{
+int libevdev_disable_event_type(struct libevdev *dev, unsigned int type) {
     int max;
 
     if (type > EV_MAX || type == EV_SYN)
@@ -1431,8 +1203,7 @@ int libevdev_enable_event_code(struct libevdev *dev, unsigned int type,
     return 0;
 }
 
-int libevdev_disable_event_code(struct libevdev *dev, unsigned int type, unsigned int code)
-{
+int libevdev_disable_event_code(struct libevdev *dev, unsigned int type, unsigned int code) {
     unsigned int max;
     unsigned long *mask = NULL;
 
@@ -1458,17 +1229,10 @@ int libevdev_disable_event_code(struct libevdev *dev, unsigned int type, unsigne
     return 0;
 }
 
-int libevdev_grab(struct libevdev *dev, enum libevdev_grab_mode grab)
-{
+int libevdev_grab(struct libevdev *dev, enum libevdev_grab_mode grab) {
     int rc = 0;
 
-    if (!dev->initialized) {
-        te_log_bug(dev, "device not initialized. call libevdev_set_fd() first\n");
-        return -EBADF;
-    }
-
-    if (dev->fd < 0)
-        return -EBADF;
+    TE_REQUIRE_FD(dev);
 
     if (grab != LIBEVDEV_GRAB && grab != LIBEVDEV_UNGRAB) {
         te_log_bug(dev, "invalid grab parameter %#x\n", grab);
@@ -1478,10 +1242,7 @@ int libevdev_grab(struct libevdev *dev, enum libevdev_grab_mode grab)
     if (grab == dev->grabbed)
         return 0;
 
-    if (grab == LIBEVDEV_GRAB)
-        rc = ioctl(dev->fd, EVIOCGRAB, (void *)1);
-    else if (grab == LIBEVDEV_UNGRAB)
-        rc = ioctl(dev->fd, EVIOCGRAB, (void *)0);
+    rc = ioctl(dev->fd, EVIOCGRAB, (void *)(long)(grab == LIBEVDEV_GRAB));
 
     if (rc == 0)
         dev->grabbed = grab;
@@ -1489,21 +1250,13 @@ int libevdev_grab(struct libevdev *dev, enum libevdev_grab_mode grab)
     return rc < 0 ? -errno : 0;
 }
 
-int libevdev_set_clock_id(struct libevdev *dev, int clockid)
-{
-    if (!dev->initialized) {
-        te_log_bug(dev, "device not initialized. call libevdev_set_fd() first\n");
-        return -EBADF;
-    }
-
-    if (dev->fd < 0)
-        return -EBADF;
+int libevdev_set_clock_id(struct libevdev *dev, int clockid) {
+    TE_REQUIRE_FD(dev);
 
     return ioctl(dev->fd, EVIOCSCLOCKID, &clockid) ? -errno : 0;
 }
 
-int libevdev_get_repeat(const struct libevdev *dev, int *delay, int *period)
-{
+int libevdev_get_repeat(const struct libevdev *dev, int *delay, int *period) {
     if (!libevdev_has_event_type(dev, EV_REP))
         return -1;
 
@@ -1515,13 +1268,11 @@ int libevdev_get_repeat(const struct libevdev *dev, int *delay, int *period)
     return 0;
 }
 
-int libevdev_event_is_type(const struct input_event *ev, unsigned int type)
-{
+int libevdev_event_is_type(const struct input_event *ev, unsigned int type) {
     return type < EV_CNT && ev->type == type;
 }
 
-int libevdev_event_is_code(const struct input_event *ev, unsigned int type, unsigned int code)
-{
+int libevdev_event_is_code(const struct input_event *ev, unsigned int type, unsigned int code) {
     int max;
 
     if (!libevdev_event_is_type(ev, type))

@@ -380,24 +380,20 @@ static int64_t parse_mod_primary(struct lexer *lx, struct txkb_keymap *km) {
     return 0;
 }
 
-static int64_t parse_mod_expr(struct lexer *lx, struct txkb_keymap *km) {
-    int64_t v = parse_mod_primary(lx, km);
+static int64_t parse_mask_ops(struct lexer *lx, struct txkb_keymap *km,
+        int64_t (*prim)(struct lexer *, struct txkb_keymap *)) {
+    int64_t v = prim(lx, km);
     for (;;) {
-        struct token *t = peek(lx);
-        if (t->kind == TOK_PLUS || t->kind == TOK_PIPE) {
-            consume(lx);
-            v |= parse_mod_primary(lx, km);
-        } else if (t->kind == TOK_MINUS) {
-            consume(lx);
-            v &= ~parse_mod_primary(lx, km);
-        } else if (t->kind == TOK_AMP) {
-            consume(lx);
-            v &= parse_mod_primary(lx, km);
-        } else {
-            break;
-        }
+        enum tok_kind k = peek(lx)->kind;
+        if (k != TOK_PLUS && k != TOK_PIPE && k != TOK_MINUS && k != TOK_AMP) return v;
+        consume(lx);
+        int64_t r = prim(lx, km);
+        v = k == TOK_MINUS ? (v & ~r) : k == TOK_AMP ? (v & r) : (v | r);
     }
-    return v;
+}
+
+static int64_t parse_mod_expr(struct lexer *lx, struct txkb_keymap *km) {
+    return parse_mask_ops(lx, km, parse_mod_primary);
 }
 
 static bool parse_bool_expr(struct lexer *lx) {
@@ -414,59 +410,31 @@ static bool parse_bool_expr(struct lexer *lx) {
     return neg ? !val : val;
 }
 
-static uint32_t parse_group_num(struct lexer *lx) {
+static uint32_t parse_index(struct lexer *lx, const char *prefix) {
     struct token *t = peek(lx);
-    if (t->kind == TOK_INT) {
-        int64_t v = t->ival;
-        consume(lx);
-        return v >= 1 ? (uint32_t)(v - 1) : 0U;
-    }
-    if (t->kind == TOK_IDENT) {
-        const char *s = t->str;
-        uint32_t g = 0;
-        if (ci_prefix(s, "Group") && isdigit((unsigned char)s[5])) {
-            long v = strtol(s + 5, NULL, 10);
-            g = v >= 1 ? (uint32_t)(v - 1) : 0U;
-        }
-        consume(lx);
-        return g;
-    }
-    return 0U;
+    int64_t v = 0;
+    if (t->kind == TOK_INT) v = t->ival;
+    else if (t->kind == TOK_IDENT && ci_prefix(t->str, prefix) && isdigit((unsigned char)t->str[5]))
+        v = strtol(t->str + 5, NULL, 10);
+    else if (t->kind != TOK_IDENT) return 0U;
+    consume(lx);
+    return v >= 1 ? (uint32_t)(v - 1) : 0U;
 }
 
-static uint32_t parse_level_num(struct lexer *lx) {
-    struct token *t = peek(lx);
-    if (t->kind == TOK_INT) {
-        int64_t v = t->ival;
-        consume(lx);
-        return v >= 1 ? (uint32_t)(v - 1) : 0U;
-    }
-    if (t->kind == TOK_IDENT) {
-        const char *s = t->str;
-        uint32_t lv = 0;
-        if (ci_prefix(s, "Level") && isdigit((unsigned char)s[5])) {
-            long v = strtol(s + 5, NULL, 10);
-            lv = v >= 1 ? (uint32_t)(v - 1) : 0U;
-        }
-        consume(lx);
-        return lv;
-    }
-    return 0U;
-}
+#define parse_group_num(lx) parse_index(lx, "Group")
+#define parse_level_num(lx) parse_index(lx, "Level")
 
-static uint32_t parse_group_mask_expr(struct lexer *lx);
-
-static uint32_t parse_group_mask_prim(struct lexer *lx) {
+static int64_t parse_group_mask_prim(struct lexer *lx, struct txkb_keymap *km) {
     struct token *t = peek(lx);
     if (t->kind == TOK_LPAREN) {
         consume(lx);
-        uint32_t v = parse_group_mask_expr(lx);
+        uint32_t v = (uint32_t)parse_mask_ops(lx, km, parse_group_mask_prim);
         accept_kind(lx, TOK_RPAREN);
         return v;
     }
     if (t->kind == TOK_BANG || t->kind == TOK_TILDE) {
         consume(lx);
-        return ~parse_group_mask_prim(lx);
+        return (uint32_t)~parse_group_mask_prim(lx, km);
     }
     if (t->kind == TOK_INT) {
         uint32_t v = (uint32_t)t->ival;
@@ -488,41 +456,19 @@ static uint32_t parse_group_mask_prim(struct lexer *lx) {
 }
 
 static uint32_t parse_group_mask_expr(struct lexer *lx) {
-    uint32_t v = parse_group_mask_prim(lx);
-    for (;;) {
-        struct token *t = peek(lx);
-        if (t->kind == TOK_PLUS || t->kind == TOK_PIPE) {
-            consume(lx);
-            v |= parse_group_mask_prim(lx);
-        } else if (t->kind == TOK_MINUS) {
-            consume(lx);
-            v &= ~parse_group_mask_prim(lx);
-        } else if (t->kind == TOK_AMP) {
-            consume(lx);
-            v &= parse_group_mask_prim(lx);
-        } else {
-            break;
-        }
-    }
-    return v;
+    return (uint32_t)parse_mask_ops(lx, NULL, parse_group_mask_prim);
 }
 
+static const char ctrl_names[][16] = {
+    "RepeatKeys", "SlowKeys", "BounceKeys", "StickyKeys", "MouseKeys", "MouseKeysAccel", "AccessXKeys",
+    "AccessXTimeout", "AccessXFeedback", "AudibleBell", "Overlay1", "Overlay2", "IgnoreGroupLock",
+};
+
 static uint32_t ctrl_name_to_mask(const char *s) {
-    if (ci_eq(s, "RepeatKeys") || ci_eq(s, "Repeat")) return (1U << 0);
-    if (ci_eq(s, "SlowKeys")) return (1U << 1);
-    if (ci_eq(s, "BounceKeys")) return (1U << 2);
-    if (ci_eq(s, "StickyKeys")) return (1U << 3);
-    if (ci_eq(s, "MouseKeys")) return TXKB_CTRL_MOUSE_KEYS;
-    if (ci_eq(s, "MouseKeysAccel")) return (1U << 5);
-    if (ci_eq(s, "AccessXKeys")) return (1U << 6);
-    if (ci_eq(s, "AccessXTimeout")) return (1U << 7);
-    if (ci_eq(s, "AccessXFeedback")) return (1U << 8);
-    if (ci_eq(s, "AudibleBell")) return (1U << 9);
-    if (ci_eq(s, "Overlay1")) return TXKB_CTRL_OVERLAY1;
-    if (ci_eq(s, "Overlay2")) return TXKB_CTRL_OVERLAY2;
-    if (ci_eq(s, "IgnoreGroupLock")) return (1U << 12);
+    if (ci_eq(s, "Repeat")) return 1U;
     if (ci_eq(s, "All")) return 0x1fffU;
-    if (ci_eq(s, "None")) return 0U;
+    for (uint32_t i = 0; i < 13; i++)
+        if (ci_eq(s, ctrl_names[i])) return 1U << i;
     return 0U;
 }
 
@@ -667,36 +613,19 @@ static void key_type_free_fields(struct txkb_key_type *t) {
     memset(t, 0, sizeof(*t));
 }
 
-static void type_set_map(struct txkb_key_type *t, uint32_t mods, uint32_t level) {
-    if (level + 1 > t->num_levels) t->num_levels = level + 1;
-    for (size_t i = 0; i < t->num_entries; i++) {
-        if (t->entries[i].mods == mods) {
-            t->entries[i].level = level;
-            t->entries[i].active = true;
-            return;
-        }
-    }
+static struct txkb_key_type_entry *type_entry(struct txkb_key_type *t, uint32_t mods) {
+    for (size_t i = 0; i < t->num_entries; i++)
+        if (t->entries[i].mods == mods) return &t->entries[i];
     t->entries = realloc(t->entries, (t->num_entries + 1) * sizeof(*t->entries));
-    t->entries[t->num_entries].mods = mods;
-    t->entries[t->num_entries].preserve = 0;
-    t->entries[t->num_entries].level = level;
-    t->entries[t->num_entries].active = true;
-    t->num_entries++;
+    t->entries[t->num_entries] = (struct txkb_key_type_entry){ .mods = mods, .active = true };
+    return &t->entries[t->num_entries++];
 }
 
-static void type_set_preserve(struct txkb_key_type *t, uint32_t mods, uint32_t preserve) {
-    for (size_t i = 0; i < t->num_entries; i++) {
-        if (t->entries[i].mods == mods) {
-            t->entries[i].preserve = preserve;
-            return;
-        }
-    }
-    t->entries = realloc(t->entries, (t->num_entries + 1) * sizeof(*t->entries));
-    t->entries[t->num_entries].mods = mods;
-    t->entries[t->num_entries].preserve = preserve;
-    t->entries[t->num_entries].level = 0;
-    t->entries[t->num_entries].active = true;
-    t->num_entries++;
+static void type_set_map(struct txkb_key_type *t, uint32_t mods, uint32_t level) {
+    if (level + 1 > t->num_levels) t->num_levels = level + 1;
+    struct txkb_key_type_entry *e = type_entry(t, mods);
+    e->level = level;
+    e->active = true;
 }
 
 static void type_set_level_name(struct txkb_key_type *t, uint32_t level, const char *name) {
@@ -722,6 +651,31 @@ struct compat_defaults {
     bool allow_explicit;
 };
 
+static bool parse_action_defaults(struct lexer *lx, struct compat_defaults *d) {
+    bool *dst = NULL;
+    if (accept_ident(lx, "setMods")) {
+        if (accept_kind(lx, TOK_DOT) && accept_ident(lx, "clearLocks") && accept_kind(lx, TOK_EQUALS))
+            dst = &d->set_clear_locks;
+    } else if (accept_ident(lx, "latchMods")) {
+        if (accept_kind(lx, TOK_DOT)) {
+            if (accept_ident(lx, "clearLocks")) {
+                if (accept_kind(lx, TOK_EQUALS)) dst = &d->latch_clear_locks;
+            } else if (accept_ident(lx, "latchToLock") && accept_kind(lx, TOK_EQUALS)) {
+                dst = &d->latch_to_lock;
+            }
+        }
+    } else {
+        return false;
+    }
+    if (dst) {
+        *dst = parse_bool_expr(lx);
+        accept_kind(lx, TOK_SEMI);
+    } else {
+        skip_stmt(lx);
+    }
+    return true;
+}
+
 static int64_t parse_signed_int(struct lexer *lx) {
     int sign = 1;
     if (accept_kind(lx, TOK_PLUS)) sign = 1;
@@ -735,6 +689,11 @@ static int64_t parse_signed_int(struct lexer *lx) {
     return 0;
 }
 
+static void set_flag(uint32_t *flags, uint32_t bit, bool on) {
+    if (on) *flags |= bit;
+    else *flags &= ~bit;
+}
+
 static void parse_action(struct lexer *lx, struct txkb_keymap *km,
         const struct compat_defaults *dflt, union txkb_action *act) {
     memset(act, 0, sizeof(*act));
@@ -744,45 +703,36 @@ static void parse_action(struct lexer *lx, struct txkb_keymap *km,
     snprintf(name, sizeof(name), "%s", t->str);
     consume(lx);
 
-    if (ci_eq(name, "NoAction")) act->type = TXKB_ACTION_NONE;
-    else if (ci_eq(name, "VoidAction")) act->type = TXKB_ACTION_VOID;
-    else if (ci_eq(name, "SetMods")) {
-        act->type = TXKB_ACTION_SET_MODS;
-        if (dflt->set_clear_locks) act->mods.flags |= TXKB_ACT_CLEAR_LOCKS;
-    } else if (ci_eq(name, "LatchMods")) {
-        act->type = TXKB_ACTION_LATCH_MODS;
-        if (dflt->latch_clear_locks) act->mods.flags |= TXKB_ACT_CLEAR_LOCKS;
-        if (dflt->latch_to_lock) act->mods.flags |= TXKB_ACT_LATCH_TO_LOCK;
-    } else if (ci_eq(name, "LockMods")) {
-        act->type = TXKB_ACTION_LOCK_MODS;
-        if (dflt->lock_no_lock) act->mods.flags |= TXKB_ACT_LOCK_NO_LOCK;
-        if (dflt->lock_no_unlock) act->mods.flags |= TXKB_ACT_LOCK_NO_UNLOCK;
-    } else if (ci_eq(name, "SetGroup")) {
-        act->type = TXKB_ACTION_SET_GROUP;
-    } else if (ci_eq(name, "LatchGroup")) {
-        act->type = TXKB_ACTION_LATCH_GROUP;
-    } else if (ci_eq(name, "LockGroup")) {
-        act->type = TXKB_ACTION_LOCK_GROUP;
-    } else if (ci_eq(name, "MovePtr") || ci_eq(name, "MovePointer")) {
-        act->type = TXKB_ACTION_MOVE_PTR;
-    } else if (ci_eq(name, "PtrBtn") || ci_eq(name, "PointerButton")) {
-        act->type = TXKB_ACTION_PTR_BTN;
-    } else if (ci_eq(name, "LockPtrBtn") || ci_eq(name, "LockPointerButton") ||
-               ci_eq(name, "LockPtrButton") || ci_eq(name, "LockPointerBtn")) {
-        act->type = TXKB_ACTION_LOCK_PTR_BTN;
-    } else if (ci_eq(name, "SetPtrDflt")) {
-        act->type = TXKB_ACTION_SET_PTR_DFLT;
-    } else if (ci_eq(name, "SwitchScreen")) {
-        act->type = TXKB_ACTION_SWITCH_SCREEN;
+    static const struct { char name[18]; uint8_t type; } names[] = {
+        { "NoAction", TXKB_ACTION_NONE }, { "VoidAction", TXKB_ACTION_VOID },
+        { "SetMods", TXKB_ACTION_SET_MODS }, { "LatchMods", TXKB_ACTION_LATCH_MODS },
+        { "LockMods", TXKB_ACTION_LOCK_MODS }, { "SetGroup", TXKB_ACTION_SET_GROUP },
+        { "LatchGroup", TXKB_ACTION_LATCH_GROUP }, { "LockGroup", TXKB_ACTION_LOCK_GROUP },
+        { "MovePtr", TXKB_ACTION_MOVE_PTR }, { "MovePointer", TXKB_ACTION_MOVE_PTR },
+        { "PtrBtn", TXKB_ACTION_PTR_BTN }, { "PointerButton", TXKB_ACTION_PTR_BTN },
+        { "LockPtrBtn", TXKB_ACTION_LOCK_PTR_BTN }, { "LockPointerButton", TXKB_ACTION_LOCK_PTR_BTN },
+        { "LockPtrButton", TXKB_ACTION_LOCK_PTR_BTN }, { "LockPointerBtn", TXKB_ACTION_LOCK_PTR_BTN },
+        { "SetPtrDflt", TXKB_ACTION_SET_PTR_DFLT }, { "SwitchScreen", TXKB_ACTION_SWITCH_SCREEN },
+        { "Terminate", TXKB_ACTION_TERMINATE }, { "TerminateServer", TXKB_ACTION_TERMINATE },
+        { "SetControls", TXKB_ACTION_SET_CONTROLS }, { "LockControls", TXKB_ACTION_LOCK_CONTROLS },
+        { "Private", TXKB_ACTION_PRIVATE },
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (ci_eq(name, names[i].name)) {
+            act->type = names[i].type;
+            break;
+        }
+    }
+    if (act->type == TXKB_ACTION_SET_MODS) {
+        set_flag(&act->mods.flags, TXKB_ACT_CLEAR_LOCKS, dflt->set_clear_locks);
+    } else if (act->type == TXKB_ACTION_LATCH_MODS) {
+        set_flag(&act->mods.flags, TXKB_ACT_CLEAR_LOCKS, dflt->latch_clear_locks);
+        set_flag(&act->mods.flags, TXKB_ACT_LATCH_TO_LOCK, dflt->latch_to_lock);
+    } else if (act->type == TXKB_ACTION_LOCK_MODS) {
+        set_flag(&act->mods.flags, TXKB_ACT_LOCK_NO_LOCK, dflt->lock_no_lock);
+        set_flag(&act->mods.flags, TXKB_ACT_LOCK_NO_UNLOCK, dflt->lock_no_unlock);
+    } else if (act->type == TXKB_ACTION_SWITCH_SCREEN) {
         act->screen.flags = TXKB_ACT_SWITCH_SAME;
-    } else if (ci_eq(name, "Terminate") || ci_eq(name, "TerminateServer")) {
-        act->type = TXKB_ACTION_TERMINATE;
-    } else if (ci_eq(name, "SetControls")) {
-        act->type = TXKB_ACTION_SET_CONTROLS;
-    } else if (ci_eq(name, "LockControls")) {
-        act->type = TXKB_ACTION_LOCK_CONTROLS;
-    } else if (ci_eq(name, "Private")) {
-        act->type = TXKB_ACTION_PRIVATE;
     }
 
     if (!accept_kind(lx, TOK_LPAREN)) return;
@@ -810,19 +760,12 @@ static void parse_action(struct lexer *lx, struct txkb_keymap *km,
 
         if (!accept_kind(lx, TOK_EQUALS)) {
             bool bval = !neg;
-            if (ci_eq(field, "clearLocks")) {
-                if (bval) act->mods.flags |= TXKB_ACT_CLEAR_LOCKS;
-                else act->mods.flags &= ~TXKB_ACT_CLEAR_LOCKS;
-            } else if (ci_eq(field, "latchToLock")) {
-                if (bval) act->mods.flags |= TXKB_ACT_LATCH_TO_LOCK;
-                else act->mods.flags &= ~TXKB_ACT_LATCH_TO_LOCK;
-            } else if (ci_eq(field, "same") || ci_eq(field, "sameServer")) {
-                if (bval) act->screen.flags |= TXKB_ACT_SWITCH_SAME;
-                else act->screen.flags &= ~TXKB_ACT_SWITCH_SAME;
-            } else if (ci_eq(field, "accel") || ci_eq(field, "accelerate")) {
-                if (!bval) act->ptr.flags |= TXKB_ACT_PTR_NO_ACCEL;
-                else act->ptr.flags &= ~TXKB_ACT_PTR_NO_ACCEL;
-            }
+            if (ci_eq(field, "clearLocks")) set_flag(&act->mods.flags, TXKB_ACT_CLEAR_LOCKS, bval);
+            else if (ci_eq(field, "latchToLock")) set_flag(&act->mods.flags, TXKB_ACT_LATCH_TO_LOCK, bval);
+            else if (ci_eq(field, "same") || ci_eq(field, "sameServer"))
+                set_flag(&act->screen.flags, TXKB_ACT_SWITCH_SAME, bval);
+            else if (ci_eq(field, "accel") || ci_eq(field, "accelerate"))
+                set_flag(&act->ptr.flags, TXKB_ACT_PTR_NO_ACCEL, !bval);
             continue;
         }
 
@@ -834,11 +777,9 @@ static void parse_action(struct lexer *lx, struct txkb_keymap *km,
                 act->mods.mods = (uint32_t)parse_mod_expr(lx, km);
             }
         } else if (ci_eq(field, "clearLocks")) {
-            if (parse_bool_expr(lx)) act->mods.flags |= TXKB_ACT_CLEAR_LOCKS;
-            else act->mods.flags &= ~TXKB_ACT_CLEAR_LOCKS;
+            set_flag(&act->mods.flags, TXKB_ACT_CLEAR_LOCKS, parse_bool_expr(lx));
         } else if (ci_eq(field, "latchToLock")) {
-            if (parse_bool_expr(lx)) act->mods.flags |= TXKB_ACT_LATCH_TO_LOCK;
-            else act->mods.flags &= ~TXKB_ACT_LATCH_TO_LOCK;
+            set_flag(&act->mods.flags, TXKB_ACT_LATCH_TO_LOCK, parse_bool_expr(lx));
         } else if (ci_eq(field, "affect")) {
             struct token *vt = peek(lx);
             if (vt->kind == TOK_IDENT) {
@@ -888,8 +829,7 @@ static void parse_action(struct lexer *lx, struct txkb_keymap *km,
         } else if (ci_eq(field, "screen")) {
             act->screen.screen = (int8_t)parse_signed_int(lx);
         } else if (ci_eq(field, "same") || ci_eq(field, "sameServer")) {
-            if (parse_bool_expr(lx)) act->screen.flags |= TXKB_ACT_SWITCH_SAME;
-            else act->screen.flags &= ~TXKB_ACT_SWITCH_SAME;
+            set_flag(&act->screen.flags, TXKB_ACT_SWITCH_SAME, parse_bool_expr(lx));
         } else if (ci_eq(field, "type")) {
             if (act->type == TXKB_ACTION_PRIVATE) {
                 act->priv.priv_type = (uint8_t)parse_signed_int(lx);
@@ -1055,6 +995,29 @@ static bool compile_include_list(struct compile_ctx *cc, const char *subdir,
         const char *expected_kind, const char *expr, enum txkb_merge_mode base_merge,
         char **sec_name_out);
 
+struct sym_scope;
+static bool compile_symbols_include_list(struct compile_ctx *cc, struct sym_scope *parent,
+        const char *expr, enum txkb_merge_mode include_merge, char **sec_name_out);
+
+static bool parse_merge_prefix(struct compile_ctx *cc, struct lexer *lx, const char *subdir,
+        void *symbols, enum txkb_merge_mode *merge) {
+    enum txkb_merge_mode inc = TXKB_MERGE_OVERRIDE;
+    if (accept_ident(lx, "augment")) *merge = inc = TXKB_MERGE_AUGMENT;
+    else if (accept_ident(lx, "override")) *merge = TXKB_MERGE_OVERRIDE;
+    else if (accept_ident(lx, "replace")) {
+        *merge = inc = TXKB_MERGE_REPLACE;
+        if (!symbols) return false;
+    } else if (!accept_ident(lx, "include")) return false;
+    if (peek(lx)->kind != TOK_STRING) return false;
+    char *spec = cstrdup(peek(lx)->str);
+    consume(lx);
+    accept_kind(lx, TOK_SEMI);
+    if (symbols) compile_symbols_include_list(cc, symbols, spec, inc, NULL);
+    else compile_include_list(cc, subdir, strcmp(subdir, "types") ? "xkb_compatibility" : "xkb_types", spec, inc, NULL);
+    free(spec);
+    return true;
+}
+
 static void compile_keycodes_body(struct compile_ctx *cc, struct lexer *lx,
         enum txkb_merge_mode sec_merge) {
     struct txkb_keymap *km = cc->km;
@@ -1064,9 +1027,8 @@ static void compile_keycodes_body(struct compile_ctx *cc, struct lexer *lx,
         else if (accept_ident(lx, "override")) merge = TXKB_MERGE_OVERRIDE;
         else if (accept_ident(lx, "replace")) merge = TXKB_MERGE_REPLACE;
 
-        if (accept_ident(lx, "include") || accept_ident(lx, "augment") ||
-            accept_ident(lx, "override") || accept_ident(lx, "replace")) {
-        }
+        (void)(accept_ident(lx, "include") || accept_ident(lx, "augment") ||
+            accept_ident(lx, "override") || accept_ident(lx, "replace"));
         struct token *t = peek(lx);
         if (t->kind == TOK_STRING) {
             char *spec = cstrdup(t->str);
@@ -1089,19 +1051,11 @@ static void compile_keycodes_body(struct compile_ctx *cc, struct lexer *lx,
             accept_kind(lx, TOK_SEMI);
             continue;
         }
-        if (t->kind == TOK_IDENT && ci_eq(t->str, "minimum")) {
+        if (t->kind == TOK_IDENT && (ci_eq(t->str, "minimum") || ci_eq(t->str, "maximum"))) {
+            txkb_keycode_t *dst = ci_eq(t->str, "minimum") ? &km->min_keycode : &km->max_keycode;
             consume(lx);
             if (accept_kind(lx, TOK_EQUALS) && peek(lx)->kind == TOK_INT) {
-                km->min_keycode = (txkb_keycode_t)peek(lx)->ival;
-                consume(lx);
-            }
-            accept_kind(lx, TOK_SEMI);
-            continue;
-        }
-        if (t->kind == TOK_IDENT && ci_eq(t->str, "maximum")) {
-            consume(lx);
-            if (accept_kind(lx, TOK_EQUALS) && peek(lx)->kind == TOK_INT) {
-                km->max_keycode = (txkb_keycode_t)peek(lx)->ival;
+                *dst = (txkb_keycode_t)peek(lx)->ival;
                 consume(lx);
             }
             accept_kind(lx, TOK_SEMI);
@@ -1165,38 +1119,7 @@ static void compile_types_body(struct compile_ctx *cc, struct lexer *lx,
     struct txkb_keymap *km = cc->km;
     while (peek(lx)->kind != TOK_EOF && peek(lx)->kind != TOK_RBRACE) {
         enum txkb_merge_mode merge = sec_merge;
-        if (accept_ident(lx, "include")) {
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "types", "xkb_types", spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "augment")) {
-            merge = TXKB_MERGE_AUGMENT;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "types", "xkb_types", spec, TXKB_MERGE_AUGMENT, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "override")) {
-            merge = TXKB_MERGE_OVERRIDE;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "types", "xkb_types", spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "replace")) {
-            merge = TXKB_MERGE_REPLACE;
-        }
+        if (parse_merge_prefix(cc, lx, "types", NULL, &merge)) continue;
 
         if (accept_ident(lx, "virtual_modifiers")) {
             parse_virtual_modifiers(cc, lx);
@@ -1253,7 +1176,7 @@ static void compile_types_body(struct compile_ctx *cc, struct lexer *lx,
                         accept_kind(lx, TOK_RBRACKET);
                         if (accept_kind(lx, TOK_EQUALS)) {
                             uint32_t pm = (uint32_t)parse_mod_expr(lx, km);
-                            type_set_preserve(kt, m, pm);
+                            type_entry(kt, m)->preserve = pm;
                         }
                     }
                     accept_kind(lx, TOK_SEMI);
@@ -1294,6 +1217,19 @@ static void add_sym_interpret(struct txkb_keymap *km, const struct txkb_sym_inte
     km->sym_interprets[km->num_sym_interprets++] = *si;
 }
 
+static uint32_t parse_which(struct lexer *lx, bool compat) {
+    static const char names[][10] = { "Base", "Latched", "Locked", "Effective", "Compat" };
+    uint32_t w = 0;
+    for (struct token *wt; (wt = peek(lx))->kind == TOK_IDENT;) {
+        for (int i = 0; i < (compat ? 5 : 4); i++)
+            if (ci_eq(wt->str, names[i])) w |= 1U << i;
+        if (ci_eq(wt->str, "Any") || ci_eq(wt->str, "All")) w |= 0xfU;
+        consume(lx);
+        if (!accept_kind(lx, TOK_PLUS) && !accept_kind(lx, TOK_PIPE)) break;
+    }
+    return w;
+}
+
 static void compile_compat_body(struct compile_ctx *cc, struct lexer *lx,
         enum txkb_merge_mode sec_merge) {
     struct txkb_keymap *km = cc->km;
@@ -1310,38 +1246,7 @@ static void compile_compat_body(struct compile_ctx *cc, struct lexer *lx,
 
     while (peek(lx)->kind != TOK_EOF && peek(lx)->kind != TOK_RBRACE) {
         enum txkb_merge_mode merge = sec_merge;
-        if (accept_ident(lx, "include")) {
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "compat", "xkb_compatibility", spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "augment")) {
-            merge = TXKB_MERGE_AUGMENT;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "compat", "xkb_compatibility", spec, TXKB_MERGE_AUGMENT, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "override")) {
-            merge = TXKB_MERGE_OVERRIDE;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_include_list(cc, "compat", "xkb_compatibility", spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "replace")) {
-            merge = TXKB_MERGE_REPLACE;
-        }
+        if (parse_merge_prefix(cc, lx, "compat", NULL, &merge)) continue;
 
         if (accept_ident(lx, "virtual_modifiers")) {
             parse_virtual_modifiers(cc, lx);
@@ -1447,31 +1352,7 @@ static void compile_compat_body(struct compile_ctx *cc, struct lexer *lx,
             continue;
         }
 
-        if (accept_ident(lx, "setMods")) {
-            if (accept_kind(lx, TOK_DOT) && accept_ident(lx, "clearLocks") && accept_kind(lx, TOK_EQUALS)) {
-                dflt.set_clear_locks = parse_bool_expr(lx);
-                accept_kind(lx, TOK_SEMI);
-                continue;
-            }
-            skip_stmt(lx);
-            continue;
-        }
-        if (accept_ident(lx, "latchMods")) {
-            if (accept_kind(lx, TOK_DOT)) {
-                if (accept_ident(lx, "clearLocks") && accept_kind(lx, TOK_EQUALS)) {
-                    dflt.latch_clear_locks = parse_bool_expr(lx);
-                    accept_kind(lx, TOK_SEMI);
-                    continue;
-                }
-                if (accept_ident(lx, "latchToLock") && accept_kind(lx, TOK_EQUALS)) {
-                    dflt.latch_to_lock = parse_bool_expr(lx);
-                    accept_kind(lx, TOK_SEMI);
-                    continue;
-                }
-            }
-            skip_stmt(lx);
-            continue;
-        }
+        if (parse_action_defaults(lx, &dflt)) continue;
         if (accept_ident(lx, "indicator")) {
             if (accept_kind(lx, TOK_DOT)) {
                 if (accept_ident(lx, "allowExplicit") && accept_kind(lx, TOK_EQUALS)) {
@@ -1501,44 +1382,13 @@ static void compile_compat_body(struct compile_ctx *cc, struct lexer *lx,
                     led->drives_kbd = accept_kind(lx, TOK_EQUALS) ? parse_bool_expr(lx) : !bang;
                     accept_kind(lx, TOK_SEMI);
                 } else if (accept_ident(lx, "whichModState") || accept_ident(lx, "whichModifierState")) {
-                    if (accept_kind(lx, TOK_EQUALS)) {
-                        uint32_t w = 0;
-                        for (;;) {
-                            struct token *wt = peek(lx);
-                            if (wt->kind != TOK_IDENT) break;
-                            if (ci_eq(wt->str, "Base")) w |= TXKB_LED_MOD_BASE;
-                            else if (ci_eq(wt->str, "Latched")) w |= TXKB_LED_MOD_LATCHED;
-                            else if (ci_eq(wt->str, "Locked")) w |= TXKB_LED_MOD_LOCKED;
-                            else if (ci_eq(wt->str, "Effective")) w |= TXKB_LED_MOD_EFFECTIVE;
-                            else if (ci_eq(wt->str, "Compat")) w |= TXKB_LED_MOD_COMPAT;
-                            else if (ci_eq(wt->str, "Any") || ci_eq(wt->str, "All"))
-                                w |= TXKB_LED_MOD_BASE | TXKB_LED_MOD_LATCHED | TXKB_LED_MOD_LOCKED | TXKB_LED_MOD_EFFECTIVE;
-                            consume(lx);
-                            if (!accept_kind(lx, TOK_PLUS) && !accept_kind(lx, TOK_PIPE)) break;
-                        }
-                        led->which_mods = w;
-                    }
+                    if (accept_kind(lx, TOK_EQUALS)) led->which_mods = parse_which(lx, true);
                     accept_kind(lx, TOK_SEMI);
                 } else if (accept_ident(lx, "modifiers")) {
                     if (accept_kind(lx, TOK_EQUALS)) led->mods = (uint32_t)parse_mod_expr(lx, km);
                     accept_kind(lx, TOK_SEMI);
                 } else if (accept_ident(lx, "whichGroupState")) {
-                    if (accept_kind(lx, TOK_EQUALS)) {
-                        uint32_t w = 0;
-                        for (;;) {
-                            struct token *wt = peek(lx);
-                            if (wt->kind != TOK_IDENT) break;
-                            if (ci_eq(wt->str, "Base")) w |= TXKB_LED_GROUP_BASE;
-                            else if (ci_eq(wt->str, "Latched")) w |= TXKB_LED_GROUP_LATCHED;
-                            else if (ci_eq(wt->str, "Locked")) w |= TXKB_LED_GROUP_LOCKED;
-                            else if (ci_eq(wt->str, "Effective")) w |= TXKB_LED_GROUP_EFFECTIVE;
-                            else if (ci_eq(wt->str, "Any") || ci_eq(wt->str, "All"))
-                                w |= TXKB_LED_GROUP_BASE | TXKB_LED_GROUP_LATCHED | TXKB_LED_GROUP_LOCKED | TXKB_LED_GROUP_EFFECTIVE;
-                            consume(lx);
-                            if (!accept_kind(lx, TOK_PLUS) && !accept_kind(lx, TOK_PIPE)) break;
-                        }
-                        led->which_groups = w;
-                    }
+                    if (accept_kind(lx, TOK_EQUALS)) led->which_groups = parse_which(lx, false);
                     accept_kind(lx, TOK_SEMI);
                 } else if (accept_ident(lx, "groups")) {
                     if (accept_kind(lx, TOK_EQUALS)) led->groups = parse_group_mask_expr(lx);
@@ -2170,53 +2020,11 @@ static bool parse_sym_key_field(struct lexer *lx, struct txkb_keymap *km,
     return false;
 }
 
-static bool compile_symbols_include_list(struct compile_ctx *cc, struct sym_scope *parent,
-        const char *expr, enum txkb_merge_mode include_merge, char **sec_name_out);
-
 static void compile_symbols_body(struct compile_ctx *cc, struct sym_scope *sc, struct lexer *lx) {
     struct txkb_keymap *km = cc->km;
     while (peek(lx)->kind != TOK_EOF && peek(lx)->kind != TOK_RBRACE) {
         enum txkb_merge_mode merge = TXKB_MERGE_DEFAULT;
-        if (accept_ident(lx, "include")) {
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_symbols_include_list(cc, sc, spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "augment")) {
-            merge = TXKB_MERGE_AUGMENT;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_symbols_include_list(cc, sc, spec, TXKB_MERGE_AUGMENT, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "override")) {
-            merge = TXKB_MERGE_OVERRIDE;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_symbols_include_list(cc, sc, spec, TXKB_MERGE_OVERRIDE, NULL);
-                free(spec);
-                continue;
-            }
-        } else if (accept_ident(lx, "replace")) {
-            merge = TXKB_MERGE_REPLACE;
-            if (peek(lx)->kind == TOK_STRING) {
-                char *spec = cstrdup(peek(lx)->str);
-                consume(lx);
-                accept_kind(lx, TOK_SEMI);
-                compile_symbols_include_list(cc, sc, spec, TXKB_MERGE_REPLACE, NULL);
-                free(spec);
-                continue;
-            }
-        }
+        if (parse_merge_prefix(cc, lx, NULL, sc, &merge)) continue;
 
         if (accept_ident(lx, "virtual_modifiers")) {
             parse_virtual_modifiers(cc, lx);
@@ -2245,31 +2053,7 @@ static void compile_symbols_body(struct compile_ctx *cc, struct sym_scope *sc, s
             continue;
         }
 
-        if (accept_ident(lx, "setMods")) {
-            if (accept_kind(lx, TOK_DOT) && accept_ident(lx, "clearLocks") && accept_kind(lx, TOK_EQUALS)) {
-                sc->default_actions.set_clear_locks = parse_bool_expr(lx);
-                accept_kind(lx, TOK_SEMI);
-                continue;
-            }
-            skip_stmt(lx);
-            continue;
-        }
-        if (accept_ident(lx, "latchMods")) {
-            if (accept_kind(lx, TOK_DOT)) {
-                if (accept_ident(lx, "clearLocks") && accept_kind(lx, TOK_EQUALS)) {
-                    sc->default_actions.latch_clear_locks = parse_bool_expr(lx);
-                    accept_kind(lx, TOK_SEMI);
-                    continue;
-                }
-                if (accept_ident(lx, "latchToLock") && accept_kind(lx, TOK_EQUALS)) {
-                    sc->default_actions.latch_to_lock = parse_bool_expr(lx);
-                    accept_kind(lx, TOK_SEMI);
-                    continue;
-                }
-            }
-            skip_stmt(lx);
-            continue;
-        }
+        if (parse_action_defaults(lx, &sc->default_actions)) continue;
 
         if (accept_ident(lx, "modifier_map")) {
             uint32_t mod = 0;
@@ -2370,6 +2154,15 @@ static void compile_symbols_body(struct compile_ctx *cc, struct sym_scope *sc, s
     }
 }
 
+static char *next_include_part(const char **pp) {
+    const char *p = *pp;
+    if (!*p) return NULL;
+    const char *next = p + 1;
+    while (*next && *next != '+' && *next != '|' && *next != '^') next++;
+    *pp = next;
+    return cstrdup_n(p, (size_t)(next - p));
+}
+
 static bool compile_symbols_single_include(struct compile_ctx *cc, struct sym_scope *included,
         int parent_explicit_group, const char *spec, enum txkb_merge_mode base_merge,
         char **sec_name_out) {
@@ -2411,25 +2204,18 @@ static bool compile_symbols_include_list(struct compile_ctx *cc, struct sym_scop
     if (!expr || !expr[0]) return false;
     struct sym_scope included;
     sym_scope_init(&included, parent->explicit_group);
-    const char *p = expr;
-    bool any = false;
-    while (*p) {
-        const char *next = p + 1;
-        while (*next && *next != '+' && *next != '|' && *next != '^') next++;
-        char *part = cstrdup_n(p, (size_t)(next - p));
-        if (!compile_symbols_single_include(cc, &included, parent->explicit_group,
-                part, include_merge, sec_name_out)) {
-            free(part);
+    for (char *part; (part = next_include_part(&expr));) {
+        bool ok = compile_symbols_single_include(cc, &included, parent->explicit_group,
+            part, include_merge, sec_name_out);
+        free(part);
+        if (!ok) {
             sym_scope_clear(&included);
             return false;
         }
-        any = true;
-        free(part);
-        p = next;
     }
-    if (any) sym_merge_included(parent, &included, include_merge);
+    sym_merge_included(parent, &included, include_merge);
     sym_scope_clear(&included);
-    return any;
+    return true;
 }
 
 static bool compile_single_include(struct compile_ctx *cc, const char *subdir,
@@ -2463,30 +2249,16 @@ static bool compile_include_list(struct compile_ctx *cc, const char *subdir,
         const char *expected_kind, const char *expr, enum txkb_merge_mode base_merge,
         char **sec_name_out) {
     if (!expr || !expr[0]) return false;
-    const char *p = expr;
-    bool any = false;
-    while (*p) {
-        const char *next = p + 1;
-        while (*next && *next != '+' && *next != '|' && *next != '^') next++;
-        char *part = cstrdup_n(p, (size_t)(next - p));
-        if (!compile_single_include(cc, subdir, expected_kind, part, base_merge, sec_name_out)) {
-            free(part);
-            return false;
-        }
-        any = true;
+    for (char *part; (part = next_include_part(&expr));) {
+        bool ok = compile_single_include(cc, subdir, expected_kind, part, base_merge, sec_name_out);
         free(part);
-        p = next;
+        if (!ok) return false;
     }
-    return any;
+    return true;
 }
 
-static bool ks_is_lower(txkb_keysym_t ks) {
-    return txkb_keysym_is_lower(ks);
-}
-
-static bool ks_is_upper(txkb_keysym_t ks) {
-    return txkb_keysym_is_upper(ks);
-}
+#define ks_is_lower txkb_keysym_is_lower
+#define ks_is_upper txkb_keysym_is_upper
 
 static bool ks_is_keypad(txkb_keysym_t ks) {
     return (ks >= 0xff80U && ks <= 0xffbdU) || (ks >= 0x11000000U && ks <= 0x1100ffffU);
@@ -3137,39 +2909,10 @@ static void sb_printf(struct sb *sb, const char *fmt, ...) {
     va_end(ap2);
 }
 
-static void sb_mods(struct sb *sb, const struct txkb_keymap *km, uint32_t mask) {
-    if (mask == 0) { sb_printf(sb, "none"); return; }
-    bool first = true;
-    for (size_t i = 0; i < km->num_mods; i++) {
-        uint32_t bit = (i < TXKB_NUM_REAL_MODS) ? (1U << i) : km->mods[i].mapping;
-        if (i >= TXKB_NUM_REAL_MODS) {
-            if (bit == 0) continue;
-            if ((bit & 0xffU) != 0) continue;
-        }
-        if ((mask & (1U << i)) || (i >= TXKB_NUM_REAL_MODS && (mask & (1U << i)))) {
-            if (!first) sb_printf(sb, "+");
-            sb_printf(sb, "%s", km->mods[i].name);
-            first = false;
-        }
-    }
-    for (size_t i = 0; i < TXKB_NUM_REAL_MODS; i++) {
-        (void)i;
-    }
-    if (first) sb_printf(sb, "0x%x", mask);
-}
-
 static void sb_mod_mask_canon(struct sb *sb, const struct txkb_keymap *km, uint32_t mask) {
     if (mask == 0) { sb_printf(sb, "none"); return; }
     bool first = true;
-    for (size_t i = 0; i < TXKB_NUM_REAL_MODS; i++) {
-        if (mask & (1U << i)) {
-            if (!first) sb_printf(sb, "+");
-            sb_printf(sb, "%s", km->mods[i].name);
-            first = false;
-            mask &= ~(1U << i);
-        }
-    }
-    for (size_t i = TXKB_NUM_REAL_MODS; i < km->num_mods; i++) {
+    for (size_t i = 0; i < (km->num_mods > TXKB_NUM_REAL_MODS ? km->num_mods : TXKB_NUM_REAL_MODS); i++) {
         if (mask & (1U << i)) {
             if (!first) sb_printf(sb, "+");
             sb_printf(sb, "%s", km->mods[i].name);
@@ -3184,28 +2927,13 @@ static void sb_mod_mask_canon(struct sb *sb, const struct txkb_keymap *km, uint3
 }
 
 static void sb_ctrls(struct sb *sb, uint32_t ctrls) {
-    static const struct { uint32_t bit; const char *name; } tbl[] = {
-        { (1U << 0), "RepeatKeys" },
-        { (1U << 1), "SlowKeys" },
-        { (1U << 2), "BounceKeys" },
-        { (1U << 3), "StickyKeys" },
-        { (1U << 4), "MouseKeys" },
-        { (1U << 5), "MouseKeysAccel" },
-        { (1U << 6), "AccessXKeys" },
-        { (1U << 7), "AccessXTimeout" },
-        { (1U << 8), "AccessXFeedback" },
-        { (1U << 9), "AudibleBell" },
-        { (1U << 10), "Overlay1" },
-        { (1U << 11), "Overlay2" },
-        { (1U << 12), "IgnoreGroupLock" },
-    };
     if (ctrls == 0) { sb_printf(sb, "none"); return; }
     bool first = true;
-    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-        if (ctrls & tbl[i].bit) {
-            sb_printf(sb, "%s%s", first ? "" : "+", tbl[i].name);
+    for (uint32_t i = 0; i < 13; i++) {
+        if (ctrls & (1U << i)) {
+            sb_printf(sb, "%s%s", first ? "" : "+", ctrl_names[i]);
             first = false;
-            ctrls &= ~tbl[i].bit;
+            ctrls &= ~(1U << i);
         }
     }
     if (ctrls) sb_printf(sb, "%s0x%x", first ? "" : "+", ctrls);
@@ -3224,7 +2952,16 @@ static void sb_groups(struct sb *sb, uint32_t groups) {
     }
 }
 
+static void sb_flag(struct sb *sb, uint32_t flags, uint32_t bit, const char *s) {
+    if (flags & bit) sb_printf(sb, "%s", s);
+}
+
 static void sb_action(struct sb *sb, const struct txkb_keymap *km, const union txkb_action *a, bool allow_modmap) {
+    static const char names[][13] = {
+        [TXKB_ACTION_SET_MODS] = "SetMods", [TXKB_ACTION_LATCH_MODS] = "LatchMods", [TXKB_ACTION_LOCK_MODS] = "LockMods",
+        [TXKB_ACTION_SET_GROUP] = "SetGroup", [TXKB_ACTION_LATCH_GROUP] = "LatchGroup", [TXKB_ACTION_LOCK_GROUP] = "LockGroup",
+        [TXKB_ACTION_SET_CONTROLS] = "SetControls", [TXKB_ACTION_LOCK_CONTROLS] = "LockControls",
+    };
     switch (a->type) {
     case TXKB_ACTION_NONE:
         sb_printf(sb, "NoAction()");
@@ -3233,66 +2970,46 @@ static void sb_action(struct sb *sb, const struct txkb_keymap *km, const union t
         sb_printf(sb, "LockControls(controls=none,affect=neither)");
         break;
     case TXKB_ACTION_SET_MODS:
-        sb_printf(sb, "SetMods(modifiers=");
-        if (allow_modmap && a->mods.modmap_mods) sb_printf(sb, "modMapMods");
-        else sb_mod_mask_canon(sb, km, a->mods.mods);
-        if (a->mods.flags & TXKB_ACT_CLEAR_LOCKS) sb_printf(sb, ",clearLocks");
-        sb_printf(sb, ")");
-        break;
     case TXKB_ACTION_LATCH_MODS:
-        sb_printf(sb, "LatchMods(modifiers=");
-        if (allow_modmap && a->mods.modmap_mods) sb_printf(sb, "modMapMods");
-        else sb_mod_mask_canon(sb, km, a->mods.mods);
-        if (a->mods.flags & TXKB_ACT_CLEAR_LOCKS) sb_printf(sb, ",clearLocks");
-        if (a->mods.flags & TXKB_ACT_LATCH_TO_LOCK) sb_printf(sb, ",latchToLock");
-        sb_printf(sb, ")");
-        break;
     case TXKB_ACTION_LOCK_MODS:
-        sb_printf(sb, "LockMods(modifiers=");
+        sb_printf(sb, "%s(modifiers=", names[a->type]);
         if (allow_modmap && a->mods.modmap_mods) sb_printf(sb, "modMapMods");
         else sb_mod_mask_canon(sb, km, a->mods.mods);
-        if ((a->mods.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) ==
-            (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) sb_printf(sb, ",affect=neither");
-        else if (a->mods.flags & TXKB_ACT_LOCK_NO_UNLOCK) sb_printf(sb, ",affect=lock");
-        else if (a->mods.flags & TXKB_ACT_LOCK_NO_LOCK) sb_printf(sb, ",affect=unlock");
+        if (a->type == TXKB_ACTION_LOCK_MODS) {
+            uint32_t aff = a->mods.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK);
+            if (aff == (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) sb_printf(sb, ",affect=neither");
+            else if (aff == TXKB_ACT_LOCK_NO_UNLOCK) sb_printf(sb, ",affect=lock");
+            else if (aff == TXKB_ACT_LOCK_NO_LOCK) sb_printf(sb, ",affect=unlock");
+        } else {
+            sb_flag(sb, a->mods.flags, TXKB_ACT_CLEAR_LOCKS, ",clearLocks");
+            if (a->type == TXKB_ACTION_LATCH_MODS) sb_flag(sb, a->mods.flags, TXKB_ACT_LATCH_TO_LOCK, ",latchToLock");
+        }
         sb_printf(sb, ")");
         break;
     case TXKB_ACTION_SET_GROUP:
-        sb_printf(sb, "SetGroup(group=%s%d",
-            (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? "" : (a->group.group >= 0 ? "+" : ""),
-            (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? (a->group.group + 1) : a->group.group);
-        if (a->group.flags & TXKB_ACT_CLEAR_LOCKS) sb_printf(sb, ",clearLocks");
-        sb_printf(sb, ")");
-        break;
     case TXKB_ACTION_LATCH_GROUP:
-        sb_printf(sb, "LatchGroup(group=%s%d",
-            (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? "" : (a->group.group >= 0 ? "+" : ""),
-            (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? (a->group.group + 1) : a->group.group);
-        if (a->group.flags & TXKB_ACT_CLEAR_LOCKS) sb_printf(sb, ",clearLocks");
-        if (a->group.flags & TXKB_ACT_LATCH_TO_LOCK) sb_printf(sb, ",latchToLock");
-        sb_printf(sb, ")");
-        break;
     case TXKB_ACTION_LOCK_GROUP:
-        sb_printf(sb, "LockGroup(group=%s%d)",
+        sb_printf(sb, "%s(group=%s%d", names[a->type],
             (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? "" : (a->group.group >= 0 ? "+" : ""),
             (a->group.flags & TXKB_ACT_GROUP_ABSOLUTE) ? (a->group.group + 1) : a->group.group);
+        if (a->type != TXKB_ACTION_LOCK_GROUP) sb_flag(sb, a->group.flags, TXKB_ACT_CLEAR_LOCKS, ",clearLocks");
+        if (a->type == TXKB_ACTION_LATCH_GROUP) sb_flag(sb, a->group.flags, TXKB_ACT_LATCH_TO_LOCK, ",latchToLock");
+        sb_printf(sb, ")");
         break;
     case TXKB_ACTION_MOVE_PTR:
         sb_printf(sb, "MovePtr(x=%+d,y=%+d)", (int)a->ptr.x, (int)a->ptr.y);
         break;
     case TXKB_ACTION_PTR_BTN:
-        sb_printf(sb, "PtrBtn(button=");
-        if (a->btn.button == 0) sb_printf(sb, "default"); else sb_printf(sb, "%u", a->btn.button);
-        if (a->btn.count > 0) sb_printf(sb, ",count=%u", a->btn.count);
-        sb_printf(sb, ")");
-        break;
     case TXKB_ACTION_LOCK_PTR_BTN:
-        sb_printf(sb, "LockPtrBtn(button=");
+        sb_printf(sb, a->type == TXKB_ACTION_PTR_BTN ? "PtrBtn(button=" : "LockPtrBtn(button=");
         if (a->btn.button == 0) sb_printf(sb, "default"); else sb_printf(sb, "%u", a->btn.button);
-        if ((a->btn.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) ==
-            TXKB_ACT_LOCK_NO_UNLOCK) sb_printf(sb, ",affect=lock");
-        else if ((a->btn.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) ==
-            TXKB_ACT_LOCK_NO_LOCK) sb_printf(sb, ",affect=unlock");
+        if (a->type == TXKB_ACTION_PTR_BTN) {
+            if (a->btn.count > 0) sb_printf(sb, ",count=%u", a->btn.count);
+        } else if ((a->btn.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) == TXKB_ACT_LOCK_NO_UNLOCK) {
+            sb_printf(sb, ",affect=lock");
+        } else if ((a->btn.flags & (TXKB_ACT_LOCK_NO_LOCK | TXKB_ACT_LOCK_NO_UNLOCK)) == TXKB_ACT_LOCK_NO_LOCK) {
+            sb_printf(sb, ",affect=unlock");
+        }
         sb_printf(sb, ")");
         break;
     case TXKB_ACTION_SET_PTR_DFLT:
@@ -3309,18 +3026,28 @@ static void sb_action(struct sb *sb, const struct txkb_keymap *km, const union t
         break;
     case TXKB_ACTION_SET_CONTROLS:
     case TXKB_ACTION_LOCK_CONTROLS:
-        sb_printf(sb, "%s(controls=",
-            a->type == TXKB_ACTION_SET_CONTROLS ? "SetControls" : "LockControls");
+        sb_printf(sb, "%s(controls=", names[a->type]);
         sb_ctrls(sb, a->ctrls.ctrls);
         sb_printf(sb, ")");
         break;
     case TXKB_ACTION_PRIVATE:
-        sb_printf(sb, "Private(type=0x%02x,data[0]=0x%02x,data[1]=0x%02x,data[2]=0x%02x,"
-            "data[3]=0x%02x,data[4]=0x%02x,data[5]=0x%02x,data[6]=0x%02x)",
-            a->priv.priv_type, a->priv.data[0], a->priv.data[1], a->priv.data[2],
-            a->priv.data[3], a->priv.data[4], a->priv.data[5], a->priv.data[6]);
+        sb_printf(sb, "Private(type=0x%02x", a->priv.priv_type);
+        for (int i = 0; i < 7; i++) sb_printf(sb, ",data[%d]=0x%02x", i, a->priv.data[i]);
+        sb_printf(sb, ")");
         break;
     }
+}
+
+static void sb_which(struct sb *sb, uint32_t which) {
+    static const char names[][10] = { "base", "latched", "locked", "effective", "compat" };
+    bool f = true;
+    for (int i = 0; i < 5; i++) {
+        if (which & (1U << i)) {
+            sb_printf(sb, "%s%s", f ? "" : "+", names[i]);
+            f = false;
+        }
+    }
+    sb_printf(sb, ";\n");
 }
 
 static void sb_vmods_decl(struct sb *sb, const struct txkb_keymap *km) {
@@ -3349,7 +3076,6 @@ static void sb_escaped(struct sb *sb, const char *s) {
 char *txkb_keymap_get_as_string(struct txkb_keymap *km, enum txkb_keymap_format format) {
     if (!km || format != TXKB_KEYMAP_FORMAT_TEXT_V1) return NULL;
     struct sb sb = { 0 };
-    (void)sb_mods;
 
     sb_printf(&sb, "xkb_keymap {\n");
 
@@ -3453,13 +3179,7 @@ char *txkb_keymap_get_as_string(struct txkb_keymap *km, enum txkb_keymap_format 
         if (led->drives_kbd) sb_printf(&sb, "\t\tindicatorDrivesKeyboard;\n");
         if (led->which_mods) {
             sb_printf(&sb, "\t\twhichModState= ");
-            bool f = true;
-            if (led->which_mods & TXKB_LED_MOD_BASE) { sb_printf(&sb, "base"); f = false; }
-            if (led->which_mods & TXKB_LED_MOD_LATCHED) { sb_printf(&sb, "%slatched", f?"":"+"); f = false; }
-            if (led->which_mods & TXKB_LED_MOD_LOCKED) { sb_printf(&sb, "%slocked", f?"":"+"); f = false; }
-            if (led->which_mods & TXKB_LED_MOD_EFFECTIVE) { sb_printf(&sb, "%seffective", f?"":"+"); f = false; }
-            if (led->which_mods & TXKB_LED_MOD_COMPAT) { sb_printf(&sb, "%scompat", f?"":"+"); }
-            sb_printf(&sb, ";\n");
+            sb_which(&sb, led->which_mods);
         }
         if (led->mods) {
             sb_printf(&sb, "\t\tmodifiers= ");
@@ -3468,12 +3188,7 @@ char *txkb_keymap_get_as_string(struct txkb_keymap *km, enum txkb_keymap_format 
         }
         if (led->which_groups) {
             sb_printf(&sb, "\t\twhichGroupState= ");
-            bool f = true;
-            if (led->which_groups & TXKB_LED_GROUP_BASE) { sb_printf(&sb, "base"); f = false; }
-            if (led->which_groups & TXKB_LED_GROUP_LATCHED) { sb_printf(&sb, "%slatched", f?"":"+"); f = false; }
-            if (led->which_groups & TXKB_LED_GROUP_LOCKED) { sb_printf(&sb, "%slocked", f?"":"+"); f = false; }
-            if (led->which_groups & TXKB_LED_GROUP_EFFECTIVE) { sb_printf(&sb, "%seffective", f?"":"+"); }
-            sb_printf(&sb, ";\n");
+            sb_which(&sb, led->which_groups & 0xfU);
         }
         if (led->groups) { sb_printf(&sb, "\t\tgroups= "); sb_groups(&sb, led->groups); sb_printf(&sb, ";\n"); }
         if (led->ctrls) { sb_printf(&sb, "\t\tcontrols= "); sb_ctrls(&sb, led->ctrls); sb_printf(&sb, ";\n"); }

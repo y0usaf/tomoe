@@ -27,10 +27,6 @@
 #define TXKB_MOD_MOD4 (1U << 6)
 #define TXKB_MOD_MOD5 (1U << 7)
 
-#define TXKB_CTRL_OVERLAY1 (1U << 10)
-#define TXKB_CTRL_OVERLAY2 (1U << 11)
-#define TXKB_CTRL_MOUSE_KEYS (1U << 4)
-
 enum txkb_merge_mode {
     TXKB_MERGE_DEFAULT = 0,
     TXKB_MERGE_AUGMENT,

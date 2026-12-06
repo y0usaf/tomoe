@@ -9,7 +9,6 @@
 
 struct udev {
     unsigned n_ref;
-    void *userdata;
 };
 
 struct udev_prop {
@@ -49,7 +48,6 @@ struct udev_device {
     struct udev_prop *props;
     size_t nprops;
     size_t cprops;
-    unsigned long long generation;
     char **devlinks;
     size_t ndevlinks;
     size_t cdevlinks;
@@ -64,7 +62,6 @@ struct udev_device {
     int subsystem_set;
     int devtype_set;
     int driver_set;
-    int ifindex_set;
     int uevent_loaded;
     int db_loaded;
     int is_initialized;
@@ -115,7 +112,6 @@ void *tudev_new0(size_t size);
 char *tudev_strdup(const char *s);
 char *tudev_strndup(const char *s, size_t n);
 int tudev_streq(const char *a, const char *b);
-int tudev_streq_ptr(const char *a, const char *b);
 char *tudev_read_file(const char *path, size_t *ret_len);
 char *tudev_readlink_base(const char *path);
 int tudev_utf8_valid(const char *s);
@@ -139,12 +135,8 @@ int tudev_add_prop(struct udev_device *device, const char *key, const char *valu
 const char *tudev_prop(struct udev_device *device, const char *key);
 int tudev_prepare(struct udev_device *device);
 int tudev_read_db(struct udev_device *device);
-int tudev_add_tag(struct udev_device *device, const char *tag, int current);
-int tudev_add_devlink(struct udev_device *device, const char *devlink);
 const char *tudev_device_subsystem(struct udev_device *device);
-dev_t tudev_device_devnum(struct udev_device *device);
 int tudev_device_from_nulstr(struct udev_device *device, char *nulstr, size_t len);
-void tudev_device_seal(struct udev_device *device);
 int tudev_device_has_ifindex(struct udev_device *device, int *ret);
 
 #endif

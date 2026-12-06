@@ -30,11 +30,6 @@ int tudev_streq(const char *a, const char *b) {
     return a && b && strcmp(a, b) == 0;
 }
 
-int tudev_streq_ptr(const char *a, const char *b) {
-    if (!a || !b) return a == b;
-    return strcmp(a, b) == 0;
-}
-
 char *tudev_read_file(const char *path, size_t *ret_len) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
@@ -490,18 +485,15 @@ int tudev_add_prop(struct udev_device *device, const char *key, const char *valu
                 memmove(&device->props[i], &device->props[i + 1],
                         (device->nprops - i - 1) * sizeof(device->props[0]));
                 device->nprops--;
-                device->generation++;
                 return 0;
             }
             char *copy = strdup(value);
             if (!copy) return -ENOMEM;
             free(device->props[i].value);
             device->props[i].value = copy;
-            device->generation++;
             return 0;
         }
     if (!value || !*value) {
-        device->generation++;
         return 0;
     }
     if (device->nprops == device->cprops) {
@@ -519,7 +511,6 @@ int tudev_add_prop(struct udev_device *device, const char *key, const char *valu
         return -ENOMEM;
     }
     device->nprops++;
-    device->generation++;
     return 0;
 }
 
@@ -529,48 +520,29 @@ const char *tudev_prop(struct udev_device *device, const char *key) {
     return NULL;
 }
 
-static int set_subsystem(struct udev_device *device, const char *subsystem) {
-    char *copy = tudev_strdup(subsystem);
-    if (subsystem && !copy) return -ENOMEM;
-    int r = tudev_add_prop(device, "SUBSYSTEM", copy);
+static int set_owned(struct udev_device *device, const char *key, char *copy, char **field) {
+    int r = tudev_add_prop(device, key, copy);
     if (r < 0) {
         free(copy);
         return r;
     }
-    device->subsystem_set = 1;
-    free(device->subsystem);
-    device->subsystem = copy;
+    free(*field);
+    *field = copy;
     return 0;
 }
 
-static int set_devtype(struct udev_device *device, const char *devtype) {
-    if (!devtype) return -EINVAL;
-    char *copy = strdup(devtype);
-    if (!copy) return -ENOMEM;
-    int r = tudev_add_prop(device, "DEVTYPE", copy);
-    if (r < 0) {
-        free(copy);
-        return r;
-    }
-    device->devtype_set = 1;
-    free(device->devtype);
-    device->devtype = copy;
-    return 0;
+static int set_field(struct udev_device *device, const char *key, const char *value,
+                     char **field, int *flag) {
+    char *copy = tudev_strdup(value);
+    if (value && !copy) return -ENOMEM;
+    int r = set_owned(device, key, copy, field);
+    if (r == 0) *flag = 1;
+    return r;
 }
 
-static int set_driver(struct udev_device *device, const char *driver) {
-    char *copy = tudev_strdup(driver);
-    if (driver && !copy) return -ENOMEM;
-    int r = tudev_add_prop(device, "DRIVER", copy);
-    if (r < 0) {
-        free(copy);
-        return r;
-    }
-    device->driver_set = 1;
-    free(device->driver);
-    device->driver = copy;
-    return 0;
-}
+#define set_subsystem(d, v) set_field(d, "SUBSYSTEM", v, &(d)->subsystem, &(d)->subsystem_set)
+#define set_driver(d, v) set_field(d, "DRIVER", v, &(d)->driver, &(d)->driver_set)
+#define set_devtype(d, v) ((v) ? set_field(d, "DEVTYPE", v, &(d)->devtype, &(d)->devtype_set) : -EINVAL)
 
 static int mangle_devname(const char *p, char **ret) {
     if (!p || !*p) return -EINVAL;
@@ -590,28 +562,7 @@ static int mangle_devname(const char *p, char **ret) {
 static int set_devname(struct udev_device *device, const char *devname) {
     char *mangled = NULL;
     int r = mangle_devname(devname, &mangled);
-    if (r < 0) return r;
-    r = tudev_add_prop(device, "DEVNAME", mangled);
-    if (r < 0) {
-        free(mangled);
-        return r;
-    }
-    free(device->devname);
-    device->devname = mangled;
-    return 0;
-}
-
-static int parse_uint(const char *s, unsigned *ret) {
-    if (!s || !*s) return -EINVAL;
-    if (*s == '+' || *s == '-') return -EINVAL;
-    unsigned long long v = 0;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9') return -EINVAL;
-        v = v * 10 + (unsigned)(*s - '0');
-        if (v > UINT_MAX) return -ERANGE;
-    }
-    *ret = (unsigned)v;
-    return 0;
+    return r < 0 ? r : set_owned(device, "DEVNAME", mangled, &device->devname);
 }
 
 static int parse_u64(const char *s, unsigned long long *ret) {
@@ -625,6 +576,15 @@ static int parse_u64(const char *s, unsigned long long *ret) {
         v = v * 10 + digit;
     }
     *ret = v;
+    return 0;
+}
+
+static int parse_uint(const char *s, unsigned *ret) {
+    unsigned long long v;
+    int r = parse_u64(s, &v);
+    if (r < 0) return r;
+    if (v > UINT_MAX) return -ERANGE;
+    *ret = (unsigned)v;
     return 0;
 }
 
@@ -649,7 +609,6 @@ static int set_ifindex(struct udev_device *device, const char *value) {
     int r = tudev_add_prop(device, "IFINDEX", value);
     if (r < 0) return r;
     device->ifindex = (int)index;
-    device->ifindex_set = 1;
     return 0;
 }
 
@@ -719,20 +678,10 @@ static int uevent_line(udev_device *device, const char *key, const char *value,
     if (strcmp(key, "DEVTYPE") == 0) return set_devtype(device, value);
     if (strcmp(key, "IFINDEX") == 0) return set_ifindex(device, value);
     if (strcmp(key, "DEVNAME") == 0) return set_devname(device, value);
-    if (strcmp(key, "DEVUID") == 0) {
-        unsigned ignored;
-        if (parse_uint(value, &ignored) < 0) return -EINVAL;
-        return tudev_add_prop(device, "DEVUID", value);
-    }
-    if (strcmp(key, "DEVGID") == 0) {
-        unsigned ignored;
-        if (parse_uint(value, &ignored) < 0) return -EINVAL;
-        return tudev_add_prop(device, "DEVGID", value);
-    }
-    if (strcmp(key, "DEVMODE") == 0) {
-        unsigned mode;
-        if (parse_uint(value, &mode) < 0 || mode > 07777) return -EINVAL;
-        return tudev_add_prop(device, "DEVMODE", value);
+    if (strcmp(key, "DEVUID") == 0 || strcmp(key, "DEVGID") == 0 || strcmp(key, "DEVMODE") == 0) {
+        unsigned v;
+        if (parse_uint(value, &v) < 0 || (key[3] == 'M' && v > 07777)) return -EINVAL;
+        return tudev_add_prop(device, key, value);
     }
     if (strcmp(key, "DISKSEQ") == 0) {
         unsigned long long seq;
@@ -809,14 +758,6 @@ static int add_devlink(udev_device *device, const char *devlink) {
     return 0;
 }
 
-int tudev_add_tag(struct udev_device *device, const char *tag, int current) {
-    return add_tag(device, tag, current);
-}
-
-int tudev_add_devlink(struct udev_device *device, const char *devlink) {
-    return add_devlink(device, devlink);
-}
-
 static char *devpath_filename(const char *devpath) {
     const char *slash = strrchr(devpath, '/');
     if (!slash || slash[1] == 0) return NULL;
@@ -890,12 +831,6 @@ static int db_line(udev_device *device, char key, const char *value) {
         if (parse_u64(value, &when) < 0) return -EINVAL;
         return set_usec_initialized(device, when);
     }
-    case 'L':
-        return 0;
-    case 'W':
-        return 0;
-    case 'V':
-        return 0;
     default:
         return 0;
     }
@@ -984,39 +919,31 @@ static int join_strv(char **v, size_t n, const char *separator, int wrap, char *
     return 0;
 }
 
+static int join_prop(udev_device *device, const char *key, char **v, size_t n, const char *sep, int wrap) {
+    if (n == 0) return 0;
+    char *joined = NULL;
+    int r = join_strv(v, n, sep, wrap, &joined);
+    if (r < 0) return r;
+    r = tudev_add_prop(device, key, joined);
+    free(joined);
+    return r;
+}
+
 int tudev_prepare(udev_device *device) {
     int r = read_uevent(device);
     if (r < 0) return r;
     r = tudev_read_db(device);
     if (r < 0) return r;
     if (device->devlinks_dirty) {
-        if (device->ndevlinks > 0) {
-            char *joined = NULL;
-            r = join_strv(device->devlinks, device->ndevlinks, " ", 0, &joined);
-            if (r < 0) return r;
-            r = tudev_add_prop(device, "DEVLINKS", joined);
-            free(joined);
-            if (r < 0) return r;
-        }
+        r = join_prop(device, "DEVLINKS", device->devlinks, device->ndevlinks, " ", 0);
+        if (r < 0) return r;
         device->devlinks_dirty = 0;
     }
     if (device->tags_dirty) {
-        if (device->ntags > 0) {
-            char *joined = NULL;
-            r = join_strv(device->tags, device->ntags, ":", 1, &joined);
-            if (r < 0) return r;
-            r = tudev_add_prop(device, "TAGS", joined);
-            free(joined);
-            if (r < 0) return r;
-        }
-        if (device->ncurrent > 0) {
-            char *joined = NULL;
-            r = join_strv(device->current_tags, device->ncurrent, ":", 1, &joined);
-            if (r < 0) return r;
-            r = tudev_add_prop(device, "CURRENT_TAGS", joined);
-            free(joined);
-            if (r < 0) return r;
-        }
+        r = join_prop(device, "TAGS", device->tags, device->ntags, ":", 1);
+        if (r < 0) return r;
+        r = join_prop(device, "CURRENT_TAGS", device->current_tags, device->ncurrent, ":", 1);
+        if (r < 0) return r;
         device->tags_dirty = 0;
     }
     return 0;
@@ -1044,20 +971,11 @@ const char *tudev_device_subsystem(udev_device *device) {
     return device->subsystem;
 }
 
-dev_t tudev_device_devnum(udev_device *device) {
-    read_uevent(device);
-    return device->devnum;
-}
-
 int tudev_device_has_ifindex(udev_device *device, int *ret) {
     read_uevent(device);
     if (device->ifindex <= 0) return -ENOENT;
     if (ret) *ret = device->ifindex;
     return 0;
-}
-
-void tudev_device_seal(udev_device *device) {
-    device->sealed = 1;
 }
 
 static int set_action(udev_device *device, const char *action) {
@@ -1090,38 +1008,10 @@ static int nulstr_append(udev_device *device, char *entry, const char **major,
         free(path);
         return r;
     }
-    if (strcmp(entry, "MAJOR") == 0) {
-        *major = value;
-        return 0;
-    }
-    if (strcmp(entry, "MINOR") == 0) {
-        *minor = value;
-        return 0;
-    }
-    if (strcmp(entry, "SUBSYSTEM") == 0) return set_subsystem(device, value);
-    if (strcmp(entry, "DEVTYPE") == 0) return set_devtype(device, value);
-    if (strcmp(entry, "DEVNAME") == 0) return set_devname(device, value);
     if (strcmp(entry, "USEC_INITIALIZED") == 0) {
         unsigned long long when;
         if (parse_u64(value, &when) < 0) return -EINVAL;
         return set_usec_initialized(device, when);
-    }
-    if (strcmp(entry, "DRIVER") == 0) return set_driver(device, value);
-    if (strcmp(entry, "IFINDEX") == 0) return set_ifindex(device, value);
-    if (strcmp(entry, "DEVMODE") == 0) {
-        unsigned mode;
-        if (parse_uint(value, &mode) < 0 || mode > 07777) return -EINVAL;
-        return tudev_add_prop(device, "DEVMODE", value);
-    }
-    if (strcmp(entry, "DEVUID") == 0) {
-        unsigned uid;
-        if (parse_uint(value, &uid) < 0) return -EINVAL;
-        return tudev_add_prop(device, "DEVUID", value);
-    }
-    if (strcmp(entry, "DEVGID") == 0) {
-        unsigned gid;
-        if (parse_uint(value, &gid) < 0) return -EINVAL;
-        return tudev_add_prop(device, "DEVGID", value);
     }
     if (strcmp(entry, "ACTION") == 0) return set_action(device, value);
     if (strcmp(entry, "SEQNUM") == 0) {
@@ -1131,11 +1021,6 @@ static int nulstr_append(udev_device *device, char *entry, const char **major,
         if (r < 0) return r;
         device->seqnum = seq;
         return 0;
-    }
-    if (strcmp(entry, "DISKSEQ") == 0) {
-        unsigned long long seq;
-        if (parse_u64(value, &seq) < 0 || seq == 0) return -EINVAL;
-        return tudev_add_prop(device, "DISKSEQ", value);
     }
     if (strcmp(entry, "DEVLINKS") == 0) {
         const char *p = value;
@@ -1168,7 +1053,7 @@ static int nulstr_append(udev_device *device, char *entry, const char **major,
         return 0;
     }
     if (strcmp(entry, "UDEV_DATABASE_VERSION") == 0) return 0;
-    return tudev_add_prop(device, entry, value);
+    return uevent_line(device, entry, value, major, minor);
 }
 
 int tudev_device_from_nulstr(udev_device *device, char *nulstr, size_t len) {
