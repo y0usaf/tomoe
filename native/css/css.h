@@ -42,6 +42,14 @@ struct css_media {
 typedef void (*css_measure_text_fn)(void *ctx, const char *text, const char *font,
     double size, double line_height, double *width_out, double *height_out);
 
+struct css_font_metrics {
+    double ascent, descent, cap_height, x_height;
+    double text_ascent, text_descent;
+};
+
+typedef void (*css_font_metrics_fn)(void *ctx, const char *text, const char *font,
+    double size, double line_height, struct css_font_metrics *out);
+
 enum css_paint_fill {
     CSS_FILL_SOLID = 0,
     CSS_FILL_LINEAR = 1,
@@ -143,6 +151,7 @@ struct css_sheet *css_sheet_parse(const char *css, size_t len, enum css_origin o
 void css_sheet_destroy(struct css_sheet *sheet);
 
 struct css_doc *css_doc_create(css_measure_text_fn measure_text, void *measure_ctx);
+void css_doc_set_font_metrics(struct css_doc *doc, css_font_metrics_fn font_metrics);
 void css_doc_destroy(struct css_doc *doc);
 
 void css_doc_set_media(struct css_doc *doc, const struct css_media *media);
@@ -168,6 +177,7 @@ double css_doc_backdrop_radius(const struct css_doc *doc);
 bool css_doc_node_box(const struct css_doc *doc, const char *key_or_id, struct css_box *out);
 bool css_doc_root_box(const struct css_doc *doc, struct css_box *out);
 bool css_doc_root_outer_box(const struct css_doc *doc, struct css_box *out);
+bool css_doc_ink_box(const struct css_doc *doc, struct css_box *out);
 bool css_doc_node_style(const struct css_doc *doc, const char *key_or_id,
     uint32_t *color_out, uint32_t *bg_out, double *opacity_out, double *font_size_out);
 bool css_doc_node_state(const struct css_doc *doc, const char *key_or_id, uint32_t *state_out);

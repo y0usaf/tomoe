@@ -209,6 +209,9 @@ enum css_prop_id {
     CSS_PROP_WHITE_SPACE,
     CSS_PROP_TEXT_OVERFLOW,
     CSS_PROP_TEXT_TRANSFORM,
+    CSS_PROP_TEXT_BOX,
+    CSS_PROP_TEXT_BOX_TRIM,
+    CSS_PROP_TEXT_BOX_EDGE,
 
     CSS_PROP_TRANSFORM,
     CSS_PROP_TRANSFORM_ORIGIN,
@@ -480,6 +483,18 @@ enum css_text_transform {
     CSS_TTRANS_CAP
 };
 
+enum css_text_box_trim {
+    CSS_TBOX_TRIM_START = 1u << 0,
+    CSS_TBOX_TRIM_END = 1u << 1
+};
+
+enum css_text_box_edge {
+    CSS_TBOX_EDGE_TEXT = 0,
+    CSS_TBOX_EDGE_CAP,
+    CSS_TBOX_EDGE_EX,
+    CSS_TBOX_EDGE_ALPHABETIC
+};
+
 enum css_timing_kind {
     CSS_TIMING_EASE = 0,
     CSS_TIMING_LINEAR,
@@ -605,6 +620,9 @@ struct css_style {
     uint8_t white_space;
     uint8_t text_overflow;
     uint8_t text_transform;
+    uint8_t text_box_trim;
+    uint8_t text_box_over;
+    uint8_t text_box_under;
     uint8_t font_style;
     bool z_index_auto;
     int32_t z_index;
@@ -803,6 +821,7 @@ struct css_sc_entry {
 
 struct css_doc {
     css_measure_text_fn measure_text;
+    css_font_metrics_fn font_metrics;
     void *measure_ctx;
 
     struct css_media media;
@@ -893,6 +912,10 @@ void css_layout_tree(struct css_doc *doc, double avail_w, double avail_h,
 void css_transform_text(const char *in, uint8_t text_transform, char *out, size_t cap);
 void css_format_font(const struct css_style *st, char *out, size_t cap);
 struct css_text_line { size_t start, len; double width; };
+void css_text_metrics(struct css_doc *doc, const struct css_style *st,
+    const char *font_desc, const char *text, struct css_font_metrics *out);
+void css_text_trim(const struct css_style *st, const struct css_font_metrics *m,
+    double line_h, double *top_out, double *bottom_out);
 size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
     const char *font_desc, const char *txt, double max_w,
     struct css_text_line *lines, size_t max_lines,

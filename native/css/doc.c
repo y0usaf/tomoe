@@ -15,6 +15,10 @@ void css_mark_dirty(struct css_doc *doc, int32_t idx, uint32_t flags) {
     }
 }
 
+void css_doc_set_font_metrics(struct css_doc *doc, css_font_metrics_fn font_metrics) {
+    if (doc) doc->font_metrics = font_metrics;
+}
+
 struct css_doc *css_doc_create(css_measure_text_fn measure_text, void *measure_ctx) {
     struct css_doc *doc = calloc(1, sizeof(*doc));
     if (!doc) return NULL;
@@ -752,15 +756,29 @@ static void transform_box(const struct css_node *n,
     if (rot_out) *rot_out = (int)lround(atan2(n->mat[1], n->mat[0]) * (180.0 / M_PI));
 }
 
+static void emit_node_hit(const struct css_node *n, double bx, double by, double bw,
+    double bh, const struct css_painter *painter, void *pctx) {
+    if ((n->on_click || n->on_hover) && n->effective.pointer_events == 0 &&
+        bw > 0.0 && bh > 0.0 && painter->hit) {
+        painter->hit(pctx, n->key ? n->key : (n->id ? n->id : ""),
+            n->on_click, n->on_hover,
+            (int)floor(bx), (int)floor(by), (int)ceil(bw), (int)ceil(bh));
+    }
+}
+
 static void paint_node_self(struct css_doc *doc, int32_t idx, double alpha,
     const struct css_painter *painter, void *pctx) {
     const struct css_node *n = &doc->nodes[idx];
     const struct css_style *st = &n->effective;
-    if (st->visibility != 0 || alpha <= 0.0) return;
+    if (st->visibility != 0) return;
 
     double bx, by, bw, bh;
     int rot = 0;
     transform_box(n, n->x, n->y, n->w, n->h, &bx, &by, &bw, &bh, &rot);
+    if (alpha <= 0.0) {
+        emit_node_hit(n, bx, by, bw, bh, painter, pctx);
+        return;
+    }
 
     bool has_bg = (st->bg_fill != CSS_FILL_SOLID && st->bg_stop_count >= 2) ||
                   ((st->bg_color & 0xffu) != 0);
@@ -899,14 +917,20 @@ static void paint_node_self(struct css_doc *doc, int32_t idx, double alpha,
             }
         }
 
-        struct css_text_line lines[64];
+struct css_text_line lines[64];
         double max_lw = 0.0, line_h = (double)st->line_height, total_h = 0.0;
         size_t nlines = css_wrap_text(doc, st, font_desc, txt,
             (st->white_space == CSS_WS_NORMAL && n->cw > 0.0) ? n->cw : INFINITY,
             lines, 64, &max_lw, &line_h, &total_h);
+        struct css_font_metrics strut;
+        css_text_metrics(doc, st, font_desc, NULL, &strut);
+        double trim_top = 0.0, trim_bottom = 0.0;
+        css_text_trim(st, &strut, line_h, &trim_top, &trim_bottom);
+        double box_h = fmax(0.0, total_h - trim_top - trim_bottom);
         double base_y = n->cy;
-        if (v_align == CSS_ALIGN_CENTER && n->ch > total_h) base_y += (n->ch - total_h) * 0.5;
-        else if (v_align == CSS_ALIGN_END && n->ch > total_h) base_y += (n->ch - total_h);
+        if (v_align == CSS_ALIGN_CENTER) base_y += (n->ch - box_h) * 0.5;
+        else if (v_align == CSS_ALIGN_END) base_y += (n->ch - box_h);
+        double snap = doc->media.scale > 0.0 ? doc->media.scale : 1.0;
         uint32_t col = mul_alpha(st->color, alpha);
         char lbuf[CSS_MAX_TEXT_SCRATCH];
         for (size_t li = 0; li < nlines; li++) {
@@ -916,28 +940,23 @@ static void paint_node_self(struct css_doc *doc, int32_t idx, double alpha,
             memcpy(lbuf, txt + lines[li].start, clen);
             lbuf[clen] = '\0';
             double tw = lines[li].width;
-            double mh = line_h;
-            if (doc->measure_text) {
-                double dummy_w = 0;
-                doc->measure_text(doc->measure_ctx, lbuf, font_desc, st->font_size, st->line_height, &dummy_w, &mh);
-            }
+            struct css_font_metrics m;
+            css_text_metrics(doc, st, font_desc, lbuf, &m);
+            double mh = m.text_ascent + m.text_descent;
             double tx = n->cx;
             if (h_align == CSS_TALIGN_CENTER && tw < n->cw) tx += (n->cw - tw) * 0.5;
             else if (h_align == CSS_TALIGN_RIGHT && tw < n->cw) tx += (n->cw - tw);
-            double ty = base_y + (double)li * line_h + (line_h > mh ? (line_h - mh) * 0.5 : 0.0);
+            double line_top = base_y - trim_top + (double)li * line_h;
+            double baseline = line_top + (line_h - (strut.ascent + strut.descent)) * 0.5 + strut.ascent;
+            baseline = round(baseline * snap) / snap;
+            double ty = baseline - m.text_ascent;
             double ptx, pty, ptw, pth;
-            transform_box(n, tx, ty, tw, mh, &ptx, &pty, &ptw, &pth, &rot);
-            painter->text(pctx, ptx, pty, lbuf, font_desc,
+            transform_box(n, tx, ty, tw, mh, &ptx, &pty, &ptw, &pth, &rot);            painter->text(pctx, ptx, pty, lbuf, font_desc,
                 st->font_size, st->line_height, col, rot);
         }
     }
 
-    if ((n->on_click || n->on_hover) && st->pointer_events == 0 &&
-        bw > 0.0 && bh > 0.0 && painter->hit) {
-        painter->hit(pctx, n->key ? n->key : (n->id ? n->id : ""),
-            n->on_click, n->on_hover,
-            (int)floor(bx), (int)floor(by), (int)ceil(bw), (int)ceil(bh));
-    }
+    emit_node_hit(n, bx, by, bw, bh, painter, pctx);
 }
 
 static void paint_sc(struct css_doc *doc, int32_t sc_root, double parent_alpha,
@@ -968,7 +987,7 @@ static void paint_sc(struct css_doc *doc, int32_t sc_root, double parent_alpha,
     const struct css_node *n = &doc->nodes[sc_root];
     if (!n->in_use || n->effective.display == CSS_DISP_NONE) return;
     double alpha = parent_alpha * (double)n->effective.opacity;
-    if (alpha <= 0.0) return;
+    if (!(alpha > 0.0)) alpha = 0.0;
 
     paint_node_self(doc, sc_root, alpha, painter, pctx);
 
@@ -1055,6 +1074,38 @@ bool css_doc_root_box(const struct css_doc *doc, struct css_box *out) {
     if (!doc || doc->root < 0 || !out) return false;
     const struct css_node *n = &doc->nodes[doc->root];
     *out = (struct css_box){ n->x, n->y, n->w, n->h, n->cx, n->cy, n->cw, n->ch };
+    return true;
+}
+
+bool css_doc_ink_box(const struct css_doc *doc, struct css_box *out) {
+    if (!doc || doc->root < 0 || !out) return false;
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+        const struct css_node *n = &doc->nodes[i];
+        if (!n->in_use || !(n->w > 0.0) || !(n->h > 0.0)) continue;
+        const struct css_style *st = &n->effective;
+        if (st->display == CSS_DISP_NONE) continue;
+        double bx0 = n->x, by0 = n->y, bx1 = n->x + n->w, by1 = n->y + n->h;
+        double ix0 = bx0, iy0 = by0, ix1 = bx1, iy1 = by1;
+        for (uint8_t k = 0; k < st->shadow_count && k < CSS_PAINT_SHADOWS; k++) {
+            const struct css_shadow *sh = &st->shadows[k];
+            if (sh->inset || !(sh->rgba & 0xffu)) continue;
+            double grow = (double)sh->spread + (double)sh->blur;
+            ix0 = fmin(ix0, bx0 + sh->x - grow);
+            iy0 = fmin(iy0, by0 + sh->y - grow);
+            ix1 = fmax(ix1, bx1 + sh->x + grow);
+            iy1 = fmax(iy1, by1 + sh->y + grow);
+        }
+        if (st->outline_style != CSS_BSTYLE_NONE && st->outline_width > 0.0f) {
+            double grow = (double)st->outline_offset + (double)st->outline_width;
+            ix0 = fmin(ix0, bx0 - grow); iy0 = fmin(iy0, by0 - grow);
+            ix1 = fmax(ix1, bx1 + grow); iy1 = fmax(iy1, by1 + grow);
+        }
+        x0 = fmin(x0, ix0); y0 = fmin(y0, iy0);
+        x1 = fmax(x1, ix1); y1 = fmax(y1, iy1);
+    }
+    if (!(x1 > x0) || !(y1 > y0)) return false;
+    *out = (struct css_box){ x0, y0, x1 - x0, y1 - y0, x0, y0, x1 - x0, y1 - y0 };
     return true;
 }
 

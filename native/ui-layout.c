@@ -612,6 +612,12 @@ static void sync_stylesheets(pv sheets_pv, bool dark, bool reduced_motion) {
     recompute_sheet_hash();
     sheet_watches_sync();
 }
+static void sub_font_metrics_cb(void *ctx, const char *text, const char *font,
+        double size, double line_height, struct css_font_metrics *out) {
+    const double *sp = ctx;
+    tomoe_ui_font_metrics(text, font, size, line_height, (sp && *sp > 0.0) ? *sp : 1.0, out);
+}
+
 static void measure_node(struct ui_lnode *node, const struct ui_source *source,
         double scale, uint32_t color, double size) {
     pv tree = node->tree;
@@ -620,6 +626,7 @@ static void measure_node(struct ui_lnode *node, const struct ui_source *source,
         node->sub_scale = scale;
         struct css_doc *doc = css_doc_create(sub_measure_text_cb, &node->sub_scale);
         if (!doc) pv_error("Cannot allocate nested CSS document.");
+        css_doc_set_font_metrics(doc, sub_font_metrics_cb);
         struct css_media media = {
             .width = cur_resolve_ow / scale, .height = cur_resolve_oh / scale,
             .scale = scale, .dark = active_theme_dark, .reduced_motion = active_reduced_motion
@@ -1755,6 +1762,22 @@ static pv ui_resolve(int argc, pv *argv) {
             if (width < 1) width = 1;
             int64_t height = def_h ? fixed_h : (int64_t)ceil(measured.height);
             if (height < 1) height = 1;
+            int64_t pad[4] = { 0, 0, 0, 0 };
+            if (dom) {
+                struct css_box ink;
+                if (css_doc_ink_box(dom->doc, &ink)) {
+                    double edges[4] = {
+                        -ink.y, ink.x + ink.width - (double)width / scale,
+                        ink.y + ink.height - (double)height / scale, -ink.x
+                    };
+                    for (int e = 0; e < 4; e++) {
+                        double px = ceil(edges[e] * scale);
+                        pad[e] = px > 0.0 ? (int64_t)fmin(px, 256.0 * scale) : 0;
+                    }
+                }
+                dom->pad_top = (int)pad[0]; dom->pad_right = (int)pad[1];
+                dom->pad_bottom = (int)pad[2]; dom->pad_left = (int)pad[3];
+            }
             int64_t x = pv_get_int(plist_get(base, "X")) +
                 (a_left ? margin_px[3] : a_right ? (ow - width - margin_px[1]) : (ow - width) / 2);
             int64_t stacked = 0;
@@ -1771,6 +1794,8 @@ static pv ui_resolve(int argc, pv *argv) {
                 x = follow_position(x, width, pv_get_int(plist_get(view, "X")), pv_get_int(plist_get(view, "WIDTH")));
                 y = follow_position(y, height, pv_get_int(plist_get(view, "Y")), pv_get_int(plist_get(view, "HEIGHT")));
             }
+            x -= pad[3]; y -= pad[0];
+            width += pad[1] + pad[3]; height += pad[0] + pad[2];
             struct ui_area *area = NULL;
             for (size_t i = 0; i < area_count; i++)
                 if (areas[i].name && !strcmp(areas[i].name, output_text)) { area = &areas[i]; break; }
@@ -1779,7 +1804,8 @@ static pv ui_resolve(int argc, pv *argv) {
                 pv_error("Shell surface exceeds its physical canvas budget.");
             if (!pv_nilp(stack_value) && stack_count < UI_MAX_PLANS) {
                 stacks[stack_count++] = (struct ui_stack){
-                    stack_value, arena_duplicate(output_text), stacked + height + (int64_t)round_value(8 * scale)
+                    stack_value, arena_duplicate(output_text),
+                    stacked + height - pad[0] - pad[2] + (int64_t)round_value(8 * scale)
                 };
             }
 
@@ -1869,9 +1895,11 @@ static pv ui_resolve(int argc, pv *argv) {
             if (!reuse || (!entry->draw && !dom_root)) {
                 struct ui_builder builder = { .scale = scale, .size = base_fsize, .color = base_color };
                 struct ui_irect canvas = { 0, 0, (int)width, (int)height };
-                fill_rect(&builder, canvas, draw_bg, pv_nil(), 0, 0, &canvas);
+                struct ui_irect content = { (int)pad[3], (int)pad[0],
+                    (int)(width - pad[1] - pad[3]), (int)(height - pad[0] - pad[2]) };
+                fill_rect(&builder, content, draw_bg, pv_nil(), 0, 0, &canvas);
                 if (dom_root) {
-                    paint_css_doc_to_builder(dom->doc, &builder, 0.0, 0.0, canvas);
+                    paint_css_doc_to_builder(dom->doc, &builder, (double)pad[3], (double)pad[0], canvas);
                 } else {
                     int serial = 0;
                     index_tree(&measured, &serial);
@@ -1897,19 +1925,26 @@ static pv ui_resolve(int argc, pv *argv) {
             pv blur_val = pv_nilp(blur) ? pv_nil() : pv_int((int64_t)round_value(scale * pv_get_double(blur)));
             if (dom_root) {
                 dom->has_blur_box = false;
+                bool padded = pad[0] || pad[1] || pad[2] || pad[3];
                 if (pv_nilp(blur) && css_doc_backdrop_blur(dom->doc) > 0.0) {
                     double brad = css_doc_backdrop_radius(dom->doc);
                     blur_val = pv_int((int64_t)round_value(brad * scale));
                     if (brad >= 0.0 && dom_outer.content_width > 0.0 && dom_outer.content_height > 0.0 &&
-                            (dom_outer.content_x > 0.5 || dom_outer.content_y > 0.5 ||
+                            (padded || dom_outer.content_x > 0.5 || dom_outer.content_y > 0.5 ||
                              dom_outer.content_width < dom_outer.width - 0.5 ||
                              dom_outer.content_height < dom_outer.height - 0.5)) {
                         dom->has_blur_box = true;
-                        dom->blur_x = dom_outer.content_x * scale;
-                        dom->blur_y = dom_outer.content_y * scale;
+                        dom->blur_x = (double)pad[3] + dom_outer.content_x * scale;
+                        dom->blur_y = (double)pad[0] + dom_outer.content_y * scale;
                         dom->blur_w = dom_outer.content_width * scale;
                         dom->blur_h = dom_outer.content_height * scale;
                     }
+                } else if (!pv_nilp(blur) && padded) {
+                    dom->has_blur_box = true;
+                    dom->blur_x = (double)pad[3];
+                    dom->blur_y = (double)pad[0];
+                    dom->blur_w = (double)(width - pad[1] - pad[3]);
+                    dom->blur_h = (double)(height - pad[0] - pad[2]);
                 }
             }
 

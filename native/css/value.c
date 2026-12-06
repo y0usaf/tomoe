@@ -1346,6 +1346,8 @@ void css_style_init_defaults(struct css_style *st, const struct css_style *paren
         st->text_align = parent->text_align;
         st->white_space = parent->white_space;
         st->text_transform = parent->text_transform;
+        st->text_box_over = parent->text_box_over;
+        st->text_box_under = parent->text_box_under;
         st->visibility = parent->visibility;
         st->pointer_events = parent->pointer_events;
         st->cursor = parent->cursor;
@@ -1977,6 +1979,37 @@ bool css_apply_decl(struct css_doc *doc, int32_t node_idx, struct css_style *st,
     case CSS_PROP_TEXT_OVERFLOW:
         st->text_overflow = css_strcaseeq_n(v, vlen, "ellipsis") ? 1 : 0;
         break;
+    case CSS_PROP_TEXT_BOX:
+    case CSS_PROP_TEXT_BOX_TRIM:
+    case CSS_PROP_TEXT_BOX_EDGE: {
+        const char *t[3]; size_t tl[3];
+        size_t n = split_ws_tokens(v, vlen, t, tl, 3);
+        int trim = -1, over = -1, under = -1;
+        bool ok = n > 0;
+        for (size_t i = 0; i < n && ok; i++) {
+            if (css_strcaseeq_n(t[i], tl[i], "none") || css_strcaseeq_n(t[i], tl[i], "normal")) trim = 0;
+            else if (css_strcaseeq_n(t[i], tl[i], "trim-start")) trim = CSS_TBOX_TRIM_START;
+            else if (css_strcaseeq_n(t[i], tl[i], "trim-end")) trim = CSS_TBOX_TRIM_END;
+            else if (css_strcaseeq_n(t[i], tl[i], "trim-both")) trim = CSS_TBOX_TRIM_START | CSS_TBOX_TRIM_END;
+            else if (css_strcaseeq_n(t[i], tl[i], "auto") && over < 0) over = under = CSS_TBOX_EDGE_TEXT;
+            else if (css_strcaseeq_n(t[i], tl[i], "text")) {
+                if (over < 0) over = CSS_TBOX_EDGE_TEXT; else under = CSS_TBOX_EDGE_TEXT;
+            } else if (css_strcaseeq_n(t[i], tl[i], "cap") && over < 0) over = CSS_TBOX_EDGE_CAP;
+            else if (css_strcaseeq_n(t[i], tl[i], "ex") && over < 0) over = CSS_TBOX_EDGE_EX;
+            else if (css_strcaseeq_n(t[i], tl[i], "alphabetic") && over >= 0) under = CSS_TBOX_EDGE_ALPHABETIC;
+            else ok = false;
+        }
+        if (!ok) break;
+        if (d->prop != CSS_PROP_TEXT_BOX_EDGE && trim >= 0) st->text_box_trim = (uint8_t)trim;
+        else if (d->prop == CSS_PROP_TEXT_BOX && over >= 0) st->text_box_trim = CSS_TBOX_TRIM_START | CSS_TBOX_TRIM_END;
+        if (d->prop == CSS_PROP_TEXT_BOX && trim == 0 && over < 0) over = under = CSS_TBOX_EDGE_TEXT;
+        if (d->prop != CSS_PROP_TEXT_BOX_TRIM && over >= 0) {
+            st->text_box_over = (uint8_t)over;
+            st->text_box_under = (uint8_t)(under >= 0 ? under :
+                over == CSS_TBOX_EDGE_TEXT ? CSS_TBOX_EDGE_TEXT : CSS_TBOX_EDGE_ALPHABETIC);
+        }
+        break;
+    }
     case CSS_PROP_TEXT_TRANSFORM:
         if (css_strcaseeq_n(v, vlen, "uppercase")) st->text_transform = CSS_TTRANS_UPPER;
         else if (css_strcaseeq_n(v, vlen, "lowercase")) st->text_transform = CSS_TTRANS_LOWER;
