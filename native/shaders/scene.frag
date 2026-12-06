@@ -1,8 +1,6 @@
 #version 450
-
 layout(set = 0, binding = 0) uniform texture2D tex_image;
 layout(set = 1, binding = 0) uniform sampler tex_sampler;
-
 layout(location = 0) flat in vec4 v_color;
 layout(location = 1) flat in vec4 v_tint;
 layout(location = 2) flat in vec4 v_params;
@@ -11,9 +9,7 @@ layout(location = 4) flat in vec2 v_size;
 layout(location = 5) in vec2 v_local;
 layout(location = 6) in vec2 v_tex;
 layout(location = 7) flat in float v_program;
-
 layout(location = 0) out vec4 fragment;
-
 float rounding_alpha(vec2 c, vec2 size, float r) {
     vec2 center;
     if (c.x < r && c.y < r) center = vec2(r, r);
@@ -24,12 +20,10 @@ float rounding_alpha(vec2 c, vec2 size, float r) {
     float t = clamp(distance(c, center) - r + 0.5, 0.0, 1.0);
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
-
 float box_distance(vec2 p, vec2 half_size, float r) {
     vec2 q = abs(p) - (half_size - vec2(r));
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
-
 void scene() {
     float alpha = v_params.x;
     float kind = v_extra.w;
@@ -53,7 +47,6 @@ void scene() {
     if (v_tint.a > 0.0) c = mix(c, vec4(v_tint.rgb * c.a, c.a), v_tint.a);
     fragment = c * alpha;
 }
-
 void sdf() {
     vec4 color = v_color;
     float alpha = v_params.x;
@@ -80,7 +73,6 @@ void sdf() {
     float falloff = pow(clamp(1.0 - max(d, 0.0) / range, 0.0, 1.0), power);
     fragment = premultiplied * falloff * smoothstep(-0.5, 0.5, d) * alpha;
 }
-
 void main() {
     if (v_program < 0.5) scene();
     else sdf();

@@ -1,0 +1,11 @@
+#version 450
+layout(location = 0) in vec4 pos01;
+layout(location = 1) in vec4 pos23;
+layout(location = 2) in vec4 color;
+layout(location = 0) flat out vec4 v_color;
+void main() {
+    const int k[6] = int[6](0, 1, 2, 2, 1, 3);
+    int c = k[gl_VertexIndex];
+    v_color = color;
+    gl_Position = vec4(vec2[4](pos01.xy, pos01.zw, pos23.xy, pos23.zw)[c], 0.0, 1.0);
+}

@@ -1,5 +1,4 @@
 #version 450
-
 layout(set = 0, binding = 0) uniform sampler2D tex;
 layout(push_constant) uniform External {
     vec4 tint;
@@ -9,7 +8,6 @@ layout(push_constant) uniform External {
     float clip;
     float radius;
 };
-
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec4 v_tint;
 layout(location = 2) in vec4 v_params;
@@ -18,9 +16,7 @@ layout(location = 4) in vec2 v_size;
 layout(location = 5) in vec2 v_local;
 layout(location = 6) in vec2 v_tex;
 layout(location = 7) in float v_program;
-
 layout(location = 0) out vec4 fragment;
-
 float rounding_alpha(vec2 c, vec2 size, float r) {
     vec2 center;
     if (c.x < r && c.y < r) center = vec2(r, r);
@@ -31,7 +27,6 @@ float rounding_alpha(vec2 c, vec2 size, float r) {
     float t = clamp(distance(c, center) - r + 0.5, 0.0, 1.0);
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
-
 void main() {
     vec4 c = texture(tex, v_tex);
     if (opaque > 0.5) c.a = 1.0;
