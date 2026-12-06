@@ -1,7 +1,5 @@
 #version 450
-
 layout(location = 0) out vec2 v_tex;
-
 void main() {
     vec2 corner = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1));
     v_tex = corner;

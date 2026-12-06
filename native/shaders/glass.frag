@@ -1,5 +1,4 @@
 #version 450
-
 layout(set = 0, binding = 0) uniform texture2D glass_image;
 layout(set = 1, binding = 0) uniform sampler glass_sampler;
 layout(set = 2, binding = 0) uniform texture2D beneath_image;
@@ -9,15 +8,11 @@ layout(push_constant) uniform Glass {
     vec2 resolution;
     float bend_scale;
 };
-
 layout(location = 5) in vec2 v_local;
-
 layout(location = 0) out vec4 fragment;
-
 vec4 beneath(vec2 at) {
     return texture(sampler2D(beneath_image, beneath_sampler), (at - beneath_box.xy) * beneath_box.zw);
 }
-
 void main() {
     vec4 lens = texture(sampler2D(glass_image, glass_sampler), v_local / resolution);
     vec2 normal = lens.rg * 2.0 - 1.0;
