@@ -3,6 +3,12 @@
 #include "policy.h"
 #include "ui.h"
 #include "ui-assets.h"
+#include "css/css.h"
+
+#include <errno.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -27,6 +33,250 @@ struct ui_arena_block {
 static struct ui_arena_block *ui_arena;
 static struct tomoe *ui_server;
 static const long double ui_pi = 3.14159265358979323846264338327950288L;
+
+#define UI_MAX_SHEETS 64
+#define UI_MAX_SHEET_BYTES 65536
+#define UI_MAX_SHEET_WATCHES 32
+
+struct ui_sheet_item {
+    char *owner, *name, *layer;
+    enum css_origin origin;
+    char *path, *dir, *base;
+    char *css;
+    size_t len;
+};
+
+struct ui_sheet_watch {
+    int wd;
+    char *dir;
+};
+
+static struct ui_sheet_item active_sheets[UI_MAX_SHEETS];
+static size_t active_sheet_count;
+static bool active_theme_dark = true;
+static bool active_reduced_motion = false;
+static uint64_t active_sheet_hash = 1;
+static uint64_t sheet_reload_version = 0;
+static int sheet_inotify_fd = -1;
+static struct wl_event_source *sheet_inotify_source = NULL;
+static struct ui_sheet_watch sheet_watches[UI_MAX_SHEET_WATCHES];
+static size_t sheet_watch_count = 0;
+
+static double layout_monotonic_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static uint64_t hash_bytes64(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len; i++)
+        h = (h ^ p[i]) * UINT64_C(1099511628211);
+    return h;
+}
+
+static uint64_t hash_cstr64(uint64_t h, const char *s) {
+    if (!s) return h ^ 0xffu;
+    return hash_bytes64(h, s, strlen(s) + 1);
+}
+
+static char *read_sheet_file(const char *path, size_t *len_out) {
+    *len_out = 0;
+    if (!path || !*path) return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    if (st.st_size < 0 || (uint64_t)st.st_size > UI_MAX_SHEET_BYTES) return NULL;
+    size_t sz = (size_t)st.st_size;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = malloc(sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = sz ? fread(buf, 1, sz, f) : 0;
+    fclose(f);
+    if (got != sz || memchr(buf, 0, sz) != NULL) { free(buf); return NULL; }
+    buf[sz] = '\0';
+    *len_out = sz;
+    return buf;
+}
+
+static size_t assemble_sheet_descs(struct css_sheet_desc *out, size_t cap, bool dark) {
+    size_t n = 0;
+    size_t len = 0;
+    const char *ua = css_builtin_sheet(CSS_BUILTIN_UA, &len);
+    if (ua && n < cap)
+        out[n++] = (struct css_sheet_desc){ "tomoe", "ua", NULL, CSS_ORIGIN_UA, ua, len };
+    const char *kit = css_builtin_sheet(CSS_BUILTIN_KIT, &len);
+    if (kit && n < cap)
+        out[n++] = (struct css_sheet_desc){ "tomoe", "kit", NULL, CSS_ORIGIN_KIT, kit, len };
+    const char *thm = css_builtin_sheet(dark ? CSS_BUILTIN_THEME_DARK : CSS_BUILTIN_THEME_LIGHT, &len);
+    if (thm && n < cap)
+        out[n++] = (struct css_sheet_desc){ "tomoe", dark ? "theme-dark" : "theme-light",
+            NULL, CSS_ORIGIN_THEME, thm, len };
+    for (size_t i = 0; i < active_sheet_count && n < cap; i++) {
+        const struct ui_sheet_item *it = &active_sheets[i];
+        if (it->origin != CSS_ORIGIN_THEME || !it->css) continue;
+        out[n++] = (struct css_sheet_desc){ it->owner, it->name, NULL, CSS_ORIGIN_THEME, it->css, it->len };
+    }
+    for (size_t i = 0; i < active_sheet_count && n < cap; i++) {
+        const struct ui_sheet_item *it = &active_sheets[i];
+        if (it->origin == CSS_ORIGIN_THEME || !it->css) continue;
+        out[n++] = (struct css_sheet_desc){ it->owner, it->name, it->layer, CSS_ORIGIN_AUTHOR, it->css, it->len };
+    }
+    return n;
+}
+
+static uint64_t recompute_sheet_hash(void) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    uint8_t flags = (active_theme_dark ? 1u : 0u) | (active_reduced_motion ? 2u : 0u);
+    h = hash_bytes64(h, &flags, 1);
+    h = hash_bytes64(h, &sheet_reload_version, sizeof(sheet_reload_version));
+    for (size_t i = 0; i < active_sheet_count; i++) {
+        const struct ui_sheet_item *it = &active_sheets[i];
+        uint8_t org = (uint8_t)it->origin;
+        h = hash_bytes64(h, &org, 1);
+        h = hash_cstr64(h, it->owner);
+        h = hash_cstr64(h, it->name);
+        h = hash_cstr64(h, it->layer);
+        if (it->css) h = hash_bytes64(h, it->css, it->len);
+    }
+    active_sheet_hash = h ? h : 1;
+    return active_sheet_hash;
+}
+
+static void sheet_watches_close(void) {
+    if (sheet_inotify_source) {
+        wl_event_source_remove(sheet_inotify_source);
+        sheet_inotify_source = NULL;
+    }
+    if (sheet_inotify_fd >= 0) {
+        close(sheet_inotify_fd);
+        sheet_inotify_fd = -1;
+    }
+    for (size_t i = 0; i < sheet_watch_count; i++) {
+        free(sheet_watches[i].dir);
+        sheet_watches[i].dir = NULL;
+        sheet_watches[i].wd = -1;
+    }
+    sheet_watch_count = 0;
+}
+
+static void invalidate_dom_plan_cache(void);
+
+static int sheet_inotify_callback(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    (void)data;
+    _Alignas(struct inotify_event) char buf[4096];
+    bool any_changed = false;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (char *p = buf; p < buf + n; ) {
+            const struct inotify_event *ev = (const struct inotify_event *)p;
+            bool overflow = (ev->mask & IN_Q_OVERFLOW) != 0;
+            for (size_t i = 0; i < active_sheet_count; i++) {
+                struct ui_sheet_item *it = &active_sheets[i];
+                if (!it->path || !it->base) continue;
+                bool match = overflow;
+                if (!match && ev->len && strcmp(ev->name, it->base) == 0) {
+                    for (size_t w = 0; w < sheet_watch_count; w++) {
+                        if (sheet_watches[w].wd == ev->wd &&
+                                sheet_watches[w].dir && it->dir &&
+                                strcmp(sheet_watches[w].dir, it->dir) == 0) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match) continue;
+                size_t new_len = 0;
+                char *new_css = read_sheet_file(it->path, &new_len);
+                if (!new_css) continue;
+                if (!it->css || it->len != new_len || memcmp(it->css, new_css, new_len) != 0) {
+                    free(it->css);
+                    it->css = new_css;
+                    it->len = new_len;
+                    any_changed = true;
+                } else {
+                    free(new_css);
+                }
+            }
+            p += sizeof(*ev) + ev->len;
+        }
+    }
+    if (any_changed && ui_server) {
+        sheet_reload_version++;
+        recompute_sheet_hash();
+        invalidate_dom_plan_cache();
+        struct css_sheet_desc descs[UI_MAX_SHEETS + 4];
+        size_t dcount = assemble_sheet_descs(descs, UI_MAX_SHEETS + 4, active_theme_dark);
+        ui_dom_reload_sheets(ui_server, descs, dcount, active_sheet_hash,
+            active_theme_dark, active_reduced_motion);
+    }
+    return 0;
+}
+
+static void sheet_watches_sync(void) {
+    bool need = false;
+    for (size_t i = 0; i < active_sheet_count; i++) {
+        if (active_sheets[i].dir) { need = true; break; }
+    }
+    if (!need || !ui_server || !ui_server->display) {
+        sheet_watches_close();
+        return;
+    }
+    if (sheet_inotify_fd < 0) {
+        sheet_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (sheet_inotify_fd < 0) return;
+        sheet_inotify_source = wl_event_loop_add_fd(
+            wl_display_get_event_loop(ui_server->display), sheet_inotify_fd,
+            WL_EVENT_READABLE, sheet_inotify_callback, NULL);
+        if (!sheet_inotify_source) {
+            close(sheet_inotify_fd);
+            sheet_inotify_fd = -1;
+            return;
+        }
+    }
+    for (size_t i = 0; i < sheet_watch_count; i++) {
+        if (sheet_watches[i].wd >= 0) inotify_rm_watch(sheet_inotify_fd, sheet_watches[i].wd);
+        free(sheet_watches[i].dir);
+        sheet_watches[i].dir = NULL;
+        sheet_watches[i].wd = -1;
+    }
+    sheet_watch_count = 0;
+    for (size_t i = 0; i < active_sheet_count && sheet_watch_count < UI_MAX_SHEET_WATCHES; i++) {
+        const char *dir = active_sheets[i].dir;
+        if (!dir) continue;
+        bool seen = false;
+        for (size_t j = 0; j < sheet_watch_count; j++)
+            if (strcmp(sheet_watches[j].dir, dir) == 0) { seen = true; break; }
+        if (seen) continue;
+        int wd = inotify_add_watch(sheet_inotify_fd, dir,
+            IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+        if (wd >= 0) {
+            sheet_watches[sheet_watch_count].wd = wd;
+            sheet_watches[sheet_watch_count].dir = strdup(dir);
+            sheet_watch_count++;
+        }
+    }
+}
+
+static void active_sheets_clear(void) {
+    for (size_t i = 0; i < active_sheet_count; i++) {
+        free(active_sheets[i].owner);
+        free(active_sheets[i].name);
+        free(active_sheets[i].layer);
+        free(active_sheets[i].path);
+        free(active_sheets[i].dir);
+        free(active_sheets[i].base);
+        free(active_sheets[i].css);
+    }
+    memset(active_sheets, 0, sizeof(active_sheets));
+    active_sheet_count = 0;
+}
+
+void ui_layout_finish(void) {
+    sheet_watches_close();
+    active_sheets_clear();
+}
 
 static void *arena_alloc(size_t size) {
     size = (size + 15u) & ~(size_t)15u;
@@ -161,6 +411,10 @@ struct ui_lnode {
     int index;
     size_t child_count;
     struct ui_lnode **children;
+    struct css_doc *sub_doc;
+    struct ui_dom_embed *sub_embeds;
+    size_t sub_embed_count;
+    double sub_scale;
 };
 
 static const char *asset_path(const struct ui_source *source, pv tree, bool icon) {
@@ -209,9 +463,193 @@ static void asset_measure(const struct ui_source *source, pv tree, int kind,
         print_error_value("UI asset loader returned invalid packed dimensions: %s.", match);
 }
 
+
+static bool is_el_tree(pv tree) {
+    return pv_consp(tree) && pv_eq_keyword(pv_car(tree), "EL") && pv_consp(pv_cdr(tree));
+}
+
+struct ui_sub_cleanup {
+    struct css_doc *doc;
+    struct ui_dom_embed *embeds;
+    size_t embed_count;
+};
+
+static struct ui_sub_cleanup sub_cleanups[128];
+static size_t sub_cleanup_count;
+static double cur_resolve_ow = 1920.0, cur_resolve_oh = 1080.0;
+
+static void sub_cleanups_reset(void) {
+    for (size_t i = 0; i < sub_cleanup_count; i++) {
+        css_doc_destroy(sub_cleanups[i].doc);
+        struct ui_dom_embed *em = sub_cleanups[i].embeds;
+        for (size_t j = 0; j < sub_cleanups[i].embed_count; j++) {
+            for (size_t k = 0; k < em[j].op_count; k++) {
+                free(em[j].ops[k].points);
+                free(em[j].ops[k].text);
+                free(em[j].ops[k].font);
+            }
+            free(em[j].ops);
+            for (size_t k = 0; k < em[j].hit_count; k++) {
+                free(em[j].hits[k].key);
+                free(em[j].hits[k].command);
+                free(em[j].hits[k].hover);
+            }
+            free(em[j].hits);
+        }
+        free(em);
+    }
+    sub_cleanup_count = 0;
+}
+
+static void sub_measure_text_cb(void *ctx, const char *text, const char *font,
+        double size, double line_height, double *width_out, double *height_out) {
+    const double *sp = ctx;
+    double scale = (sp && *sp > 0.0) ? *sp : 1.0;
+    double psize = size * scale;
+    double plh = ceil(line_height * scale);
+    if (!(psize > 0.0)) psize = 1.0;
+    if (!(plh >= 1.0)) plh = 1.0;
+    uint64_t packed = tomoe_ui_text_size(text ? text : "", font && *font ? font : "sans",
+        psize, plh, 0);
+    if (packed == UINT64_MAX) {
+        *width_out = text ? (double)strlen(text) * size * 0.6 : 0.0;
+        *height_out = line_height > 0.0 ? line_height : size * 1.2;
+        return;
+    }
+    *width_out = (double)(packed >> 32) / scale;
+    *height_out = (double)(packed & UINT32_MAX) / scale;
+}
+
+struct ui_embed_vec {
+    struct ui_dom_embed *items;
+    size_t count, cap;
+};
+
+static size_t embed_vec_push(struct ui_embed_vec *v, struct ui_dom_embed item) {
+    if (v->count == v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 8;
+        struct ui_dom_embed *ni = realloc(v->items, ncap * sizeof(*ni));
+        if (!ni) pv_error("Cannot allocate embedded DOM items.");
+        v->items = ni;
+        v->cap = ncap;
+    }
+    v->items[v->count] = item;
+    return v->count++;
+}
+
+static void build_el_tree(pv tree, const struct ui_source *source, double scale,
+        uint32_t color, double fsize, struct ui_embed_vec *embeds,
+        uint64_t *asset_ids, size_t *asset_count, size_t asset_limit,
+        struct css_input_node *out, int depth);
+
+static void fixup_embed_ptrs(struct css_input_node *node, struct ui_dom_embed *base) {
+    if (node->userdata) {
+        size_t idx = (size_t)(uintptr_t)node->userdata - 1;
+        node->userdata = &base[idx];
+    }
+    struct css_input_node *kids = (struct css_input_node *)node->children;
+    for (size_t i = 0; i < node->child_count; i++)
+        fixup_embed_ptrs(&kids[i], base);
+}
+
+static void sync_stylesheets(pv sheets_pv, bool dark, bool reduced_motion) {
+    bool same_env = (active_theme_dark == dark && active_reduced_motion == reduced_motion);
+    if (pv_nilp(sheets_pv) && active_sheet_count == 0 && same_env) return;
+    active_sheets_clear();
+    active_theme_dark = dark;
+    active_reduced_motion = reduced_motion;
+    for (pv t = sheets_pv; pv_consp(t) && active_sheet_count < UI_MAX_SHEETS; t = pv_cdr(t)) {
+        pv entry = pv_car(t);
+        const char *owner = text_value(plist_get(entry, "OWNER"));
+        const char *dir = text_value(plist_get(entry, "DIRECTORY"));
+        pv name_v = plist_get(entry, "NAME");
+        const char *name = pv_keywordp(name_v) ? pv_symbol_name(name_v) : text_value(name_v);
+        pv layer_v = plist_get(entry, "LAYER");
+        enum css_origin origin = keyword_is(layer_v, "THEME") ? CSS_ORIGIN_THEME : CSS_ORIGIN_AUTHOR;
+        const char *layer_str = (origin == CSS_ORIGIN_AUTHOR && !pv_nilp(layer_v)) ? text_value(layer_v) : NULL;
+        pv css_v = plist_get(entry, "CSS");
+        pv path_v = plist_get(entry, "PATH");
+        struct ui_sheet_item *it = &active_sheets[active_sheet_count];
+        it->owner = strdup(owner ? owner : "");
+        it->name = strdup(name ? name : "");
+        it->layer = layer_str ? strdup(layer_str) : NULL;
+        it->origin = origin;
+        if (!pv_nilp(css_v)) {
+            size_t len = 0;
+            const char *txt = pv_get_string(css_v, &len);
+            it->css = malloc(len + 1);
+            if (it->css) { memcpy(it->css, txt, len); it->css[len] = '\0'; it->len = len; }
+        } else if (!pv_nilp(path_v)) {
+            const char *raw = text_value(path_v);
+            char *resolved = NULL;
+            if (raw && raw[0] == '/') {
+                resolved = strdup(raw);
+            } else if (raw && dir && dir[0] == '/') {
+                size_t dlen = strlen(dir), rlen = strlen(raw);
+                size_t sep = (dlen > 0 && dir[dlen - 1] == '/') ? 0 : 1;
+                resolved = malloc(dlen + sep + rlen + 1);
+                if (resolved) {
+                    memcpy(resolved, dir, dlen);
+                    if (sep) resolved[dlen] = '/';
+                    memcpy(resolved + dlen + sep, raw, rlen + 1);
+                }
+            }
+            if (resolved) {
+                it->path = resolved;
+                const char *slash = strrchr(resolved, '/');
+                if (slash && slash > resolved) {
+                    it->dir = strndup(resolved, (size_t)(slash - resolved));
+                    it->base = strdup(slash + 1);
+                } else if (slash == resolved) {
+                    it->dir = strdup("/");
+                    it->base = strdup(slash + 1);
+                }
+                it->css = read_sheet_file(resolved, &it->len);
+            }
+        }
+        active_sheet_count++;
+    }
+    recompute_sheet_hash();
+    sheet_watches_sync();
+}
 static void measure_node(struct ui_lnode *node, const struct ui_source *source,
         double scale, uint32_t color, double size) {
     pv tree = node->tree;
+    if (is_el_tree(tree)) {
+        node->kind = pv_keyword("EL");
+        node->sub_scale = scale;
+        struct css_doc *doc = css_doc_create(sub_measure_text_cb, &node->sub_scale);
+        if (!doc) pv_error("Cannot allocate nested CSS document.");
+        struct css_media media = {
+            .width = cur_resolve_ow / scale, .height = cur_resolve_oh / scale,
+            .scale = scale, .dark = active_theme_dark, .reduced_motion = active_reduced_motion
+        };
+        css_doc_set_media(doc, &media);
+        struct css_sheet_desc descs[UI_MAX_SHEETS + 4];
+        size_t dcount = assemble_sheet_descs(descs, UI_MAX_SHEETS + 4, active_theme_dark);
+        css_doc_set_sheets(doc, descs, dcount);
+        struct ui_embed_vec embeds = { 0 };
+        uint64_t dummy_assets[64];
+        size_t dummy_count = 0;
+        struct css_input_node root_in;
+        build_el_tree(tree, source, scale, color, size, &embeds, dummy_assets, &dummy_count, 64, &root_in, 0);
+        if (embeds.count > 0) fixup_embed_ptrs(&root_in, embeds.items);
+        css_doc_reconcile(doc, &root_in, layout_monotonic_seconds());
+        css_doc_layout_ex(doc, cur_resolve_ow / scale, cur_resolve_oh / scale, false, false);
+        struct css_box outer;
+        css_doc_root_outer_box(doc, &outer);
+        node->width = ceil(outer.width * scale);
+        node->height = ceil(outer.height * scale);
+        node->sub_doc = doc;
+        node->sub_embeds = embeds.items;
+        node->sub_embed_count = embeds.count;
+        if (sub_cleanup_count < sizeof(sub_cleanups) / sizeof(sub_cleanups[0])) {
+            sub_cleanups[sub_cleanup_count++] = (struct ui_sub_cleanup){
+                doc, embeds.items, embeds.count
+            };
+        }
+        return;
+    }
     pv kind = node->kind = plist_get(tree, "KIND");
     pv children = plist_get(tree, "CHILDREN");
     size_t count = list_length(children);
@@ -541,6 +979,14 @@ static void place_node(struct ui_builder *builder, struct ui_lnode *node,
     pv tree = node->tree, kind = node->kind;
     struct ui_irect box = rounded_rect(rect);
     struct ui_irect clip = intersect(box, inherited);
+    if (keyword_is(kind, "EL") && node->sub_doc) {
+        double sc = builder->scale;
+        css_doc_layout_ex(node->sub_doc, rect.width / sc, rect.height / sc, true, true);
+        extern void paint_css_doc_to_builder(struct css_doc *doc, struct ui_builder *builder,
+            double ox, double oy, struct ui_irect base_clip);
+        paint_css_doc_to_builder(node->sub_doc, builder, rect.x, rect.y, inherited);
+        return;
+    }
     if (keyword_is(kind, "SHAPE")) {
         if (inherited.width > 0 && inherited.height > 0) {
             add_hit(builder, node, clip);
@@ -664,6 +1110,7 @@ struct ui_cached_plan {
     size_t measure_count, draw_count, hit_count;
     struct ui_draw *draw;
     struct ui_plan_hit *hits;
+    struct ui_dom *dom;
 };
 
 static struct ui_cached_plan plan_cache[UI_PLAN_CACHE];
@@ -695,8 +1142,340 @@ static void forget_plan(struct ui_cached_plan *entry) {
     free(entry->identity); free(entry->arguments); free(entry->measure);
     free_draw(entry->draw, entry->draw_count);
     free_hits(entry->hits, entry->hit_count);
+    ui_dom_unref(entry->dom);
     memset(entry, 0, sizeof(*entry));
     plan_cache_count--;
+}
+
+static void invalidate_dom_plan_cache(void) {
+    for (size_t i = 0; i < UI_PLAN_CACHE; i++) {
+        if (plan_cache[i].used && plan_cache[i].dom) {
+            free(plan_cache[i].arguments);
+            plan_cache[i].arguments = strdup("");
+        }
+    }
+}
+
+struct builder_paint_ctx {
+    struct ui_builder *builder;
+    double ox, oy;
+    struct ui_irect clips[32];
+    int clip_depth;
+    int hit_serial;
+};
+
+static struct ui_irect bp_cur_clip(const struct builder_paint_ctx *ctx) {
+    return ctx->clip_depth > 0 ? ctx->clips[ctx->clip_depth - 1] : (struct ui_irect){ 0, 0, 0, 0 };
+}
+
+static void bp_shape(void *vctx, const struct css_paint_shape *src) {
+    struct builder_paint_ctx *ctx = vctx;
+    struct ui_irect clip = bp_cur_clip(ctx);
+    if (clip.width <= 0 || clip.height <= 0) return;
+    double sc = ctx->builder->scale;
+    struct ui_draw *op = push_draw(ctx->builder);
+    op->kind = UI_DRAW_SHAPE;
+    struct ui_shape *sh = &op->shape;
+    sh->x = ctx->ox + src->x * sc;
+    sh->y = ctx->oy + src->y * sc;
+    sh->width = src->width * sc;
+    sh->height = src->height * sc;
+    sh->radius = fmax(0.0, src->radius * sc);
+    sh->stroke = fmax(0.0, src->stroke * sc);
+    sh->rgba = src->rgba;
+    sh->fill = src->fill;
+    memcpy(sh->geometry, src->geometry, sizeof(sh->geometry));
+    sh->stop_count = src->stop_count;
+    memcpy(sh->stop_at, src->stop_at, sizeof(sh->stop_at));
+    memcpy(sh->stop_rgba, src->stop_rgba, sizeof(sh->stop_rgba));
+    sh->shadow_count = src->shadow_count;
+    for (int i = 0; i < src->shadow_count && i < UI_SHAPE_SHADOWS; i++) {
+        sh->shadow[i][0] = src->shadow[i][0] * sc;
+        sh->shadow[i][1] = src->shadow[i][1] * sc;
+        sh->shadow[i][2] = fmax(0.0, src->shadow[i][2] * sc);
+        sh->shadow[i][3] = src->shadow[i][3] * sc;
+        sh->shadow_rgba[i] = src->shadow_rgba[i];
+        sh->shadow_inset[i] = src->shadow_inset[i];
+    }
+    set_clip(op, &clip);
+}
+
+static void bp_text(void *vctx, double x, double y, const char *text,
+        const char *font, double size, double line_height, uint32_t rgba, int rotate) {
+    struct builder_paint_ctx *ctx = vctx;
+    struct ui_irect clip = bp_cur_clip(ctx);
+    if (!text || !text[0] || clip.width <= 0 || clip.height <= 0) return;
+    double sc = ctx->builder->scale;
+    double psize = size * sc;
+    if (!(psize > 0.0)) return;
+    double plh = ceil(line_height * sc);
+    if (!(plh >= 1.0)) plh = 1.0;
+    int r = ((rotate % 360) + 360) % 360;
+    r = (r == 90 || r == 180 || r == 270) ? r : 0;
+    push_text(ctx->builder, (int)llround(ctx->ox + x * sc), (int)llround(ctx->oy + y * sc),
+        text, font && *font ? font : "sans", psize, plh, rgba, r, 0, &clip);
+}
+
+static void bp_clip_push(void *vctx, int x, int y, int width, int height) {
+    struct builder_paint_ctx *ctx = vctx;
+    double sc = ctx->builder->scale;
+    struct ui_irect r = {
+        (int)floor(ctx->ox + (double)x * sc), (int)floor(ctx->oy + (double)y * sc),
+        (int)ceil((double)width * sc), (int)ceil((double)height * sc)
+    };
+    struct ui_irect clipped = intersect(bp_cur_clip(ctx), r);
+    if (ctx->clip_depth < 32) ctx->clips[ctx->clip_depth++] = clipped;
+}
+
+static void bp_clip_pop(void *vctx) {
+    struct builder_paint_ctx *ctx = vctx;
+    if (ctx->clip_depth > 1) ctx->clip_depth--;
+}
+
+static void bp_hit(void *vctx, const char *key, const char *on_click,
+        const char *on_hover, int x, int y, int width, int height) {
+    struct builder_paint_ctx *ctx = vctx;
+    double sc = ctx->builder->scale;
+    struct ui_irect hr = {
+        (int)floor(ctx->ox + (double)x * sc), (int)floor(ctx->oy + (double)y * sc),
+        (int)ceil((double)width * sc), (int)ceil((double)height * sc)
+    };
+    hr = intersect(bp_cur_clip(ctx), hr);
+    if (hr.width <= 0 || hr.height <= 0) return;
+    char kbuf[64];
+    const char *use_key = (key && key[0]) ? key : NULL;
+    if (!use_key) {
+        snprintf(kbuf, sizeof(kbuf), "dom-%d", ctx->hit_serial++);
+        use_key = kbuf;
+    }
+    for (size_t i = 0; i < ctx->builder->hit_count; i++) {
+        if (!strcmp(ctx->builder->hits[i].key, use_key)) {
+            char tmp[64];
+            snprintf(tmp, sizeof(tmp), "%.48s-%d", use_key, ctx->hit_serial++);
+            memcpy(kbuf, tmp, sizeof(kbuf));
+            use_key = kbuf;
+            break;
+        }
+    }
+    struct ui_plan_hit *hit = push_hit(ctx->builder);
+    hit->key = copy_text(use_key);
+    hit->command = copy_text((on_click && on_click[0]) ? on_click : "none");
+    hit->hover = (on_hover && on_hover[0]) ? copy_text(on_hover) : NULL;
+    hit->x = hr.x; hit->y = hr.y; hit->width = hr.width; hit->height = hr.height;
+}
+
+static void bp_custom(void *vctx, void *userdata, double x, double y,
+        double width, double height, double alpha) {
+    struct builder_paint_ctx *ctx = vctx;
+    const struct ui_dom_embed *em = userdata;
+    if (!em) return;
+    double sc = ctx->builder->scale;
+    double ox = ctx->ox + x * sc, oy = ctx->oy + y * sc;
+    struct ui_irect parent = bp_cur_clip(ctx);
+    if (em->image_asset) {
+        if (parent.width <= 0 || parent.height <= 0) return;
+        struct ui_draw *op = push_draw(ctx->builder);
+        op->kind = UI_DRAW_ASSET;
+        op->asset = em->image_asset;
+        op->shape.x = ox; op->shape.y = oy;
+        op->shape.width = width * sc; op->shape.height = height * sc;
+        uint32_t a = (uint32_t)(fmax(0.0, fmin(1.0, alpha)) * 255.0 + 0.5);
+        op->shape.rgba = 0xffffff00u | a;
+        set_clip(op, &parent);
+        return;
+    }
+    for (size_t i = 0; i < em->op_count; i++) {
+        const struct ui_dom_embed_op *src = &em->ops[i];
+        struct ui_irect c = {
+            src->clip[0] + (int)llround(ox), src->clip[1] + (int)llround(oy),
+            src->clip[2], src->clip[3]
+        };
+        struct ui_irect cl = intersect(parent, c);
+        if (cl.width <= 0 || cl.height <= 0) continue;
+        struct ui_draw *op = push_draw(ctx->builder);
+        op->kind = src->kind;
+        op->shape = src->shape;
+        op->shape.x += ox; op->shape.y += oy;
+        if (src->points && src->shape.point_count > 0) {
+            size_t bytes = (size_t)src->shape.point_count * sizeof(double);
+            double *pts = malloc(bytes);
+            if (pts) memcpy(pts, src->points, bytes);
+            op->shape.points = pts;
+        }
+        op->start = src->start; op->end = src->end;
+        op->rotate = src->rotate; op->tint = src->tint; op->markup = src->markup;
+        op->asset = src->asset;
+        op->text = copy_text(src->text);
+        op->font = copy_text(src->font);
+        set_clip(op, &cl);
+    }
+    for (size_t i = 0; i < em->hit_count; i++) {
+        const struct ui_dom_embed_hit *h = &em->hits[i];
+        struct ui_irect hr = intersect(parent, (struct ui_irect){
+            h->x + (int)llround(ox), h->y + (int)llround(oy), h->width, h->height
+        });
+        if (hr.width <= 0 || hr.height <= 0) continue;
+        struct ui_plan_hit *hit = push_hit(ctx->builder);
+        hit->key = copy_text(h->key);
+        hit->command = copy_text(h->command);
+        hit->hover = h->hover ? copy_text(h->hover) : NULL;
+        hit->x = hr.x; hit->y = hr.y; hit->width = hr.width; hit->height = hr.height;
+    }
+}
+
+static const struct css_painter builder_css_painter = {
+    .shape = bp_shape,
+    .text = bp_text,
+    .hit = bp_hit,
+    .clip_push = bp_clip_push,
+    .clip_pop = bp_clip_pop,
+    .custom = bp_custom,
+};
+
+void paint_css_doc_to_builder(struct css_doc *doc, struct ui_builder *builder,
+        double ox, double oy, struct ui_irect base_clip) {
+    struct builder_paint_ctx ctx = {
+        .builder = builder, .ox = ox, .oy = oy, .clip_depth = 1, .hit_serial = 0
+    };
+    ctx.clips[0] = base_clip;
+    css_doc_paint(doc, &builder_css_painter, &ctx);
+}
+
+static void record_asset_id(uint64_t id, uint64_t *ids, size_t *count, size_t limit) {
+    if (!id) return;
+    for (size_t i = 0; i < *count; i++) if (ids[i] == id) return;
+    if (*count < limit) ids[(*count)++] = id;
+}
+
+static void build_el_tree(pv tree, const struct ui_source *source, double scale,
+        uint32_t color, double fsize, struct ui_embed_vec *embeds,
+        uint64_t *asset_ids, size_t *asset_count, size_t asset_limit,
+        struct css_input_node *out, int depth) {
+    memset(out, 0, sizeof(*out));
+    if (depth > 34) return;
+    if (!is_el_tree(tree)) {
+        struct ui_lnode ln;
+        memset(&ln, 0, sizeof(ln));
+        ln.tree = tree;
+        measure_node(&ln, source, scale, color, fsize);
+        collect_asset_ids(&ln, asset_ids, asset_count, asset_limit);
+        struct ui_builder lb = { .scale = scale, .size = fsize, .color = color };
+        int serial = 0;
+        index_tree(&ln, &serial);
+        struct ui_irect lcanvas = { 0, 0, (int)ceil(ln.width), (int)ceil(ln.height) };
+        place_node(&lb, &ln, (struct ui_rect){ 0, 0, ln.width, ln.height }, lcanvas);
+        struct ui_dom_embed em = { 0 };
+        if (lb.draw_count > 0) {
+            em.ops = calloc(lb.draw_count, sizeof(*em.ops));
+            if (em.ops) {
+                em.op_count = lb.draw_count;
+                for (size_t i = 0; i < lb.draw_count; i++) {
+                    em.ops[i].kind = lb.draw[i].kind;
+                    em.ops[i].shape = lb.draw[i].shape;
+                    em.ops[i].points = (double *)lb.draw[i].shape.points;
+                    em.ops[i].shape.points = NULL;
+                    lb.draw[i].shape.points = NULL;
+                    em.ops[i].start = lb.draw[i].start;
+                    em.ops[i].end = lb.draw[i].end;
+                    em.ops[i].rotate = lb.draw[i].rotate;
+                    em.ops[i].tint = lb.draw[i].tint;
+                    em.ops[i].markup = lb.draw[i].markup;
+                    em.ops[i].asset = lb.draw[i].asset;
+                    em.ops[i].text = lb.draw[i].text; lb.draw[i].text = NULL;
+                    em.ops[i].font = lb.draw[i].font; lb.draw[i].font = NULL;
+                    memcpy(em.ops[i].clip, lb.draw[i].clip, sizeof(em.ops[i].clip));
+                }
+            }
+        }
+        if (lb.hit_count > 0) {
+            em.hits = calloc(lb.hit_count, sizeof(*em.hits));
+            if (em.hits) {
+                em.hit_count = lb.hit_count;
+                for (size_t i = 0; i < lb.hit_count; i++) {
+                    em.hits[i].key = lb.hits[i].key; lb.hits[i].key = NULL;
+                    em.hits[i].command = lb.hits[i].command; lb.hits[i].command = NULL;
+                    em.hits[i].hover = lb.hits[i].hover; lb.hits[i].hover = NULL;
+                    em.hits[i].x = lb.hits[i].x; em.hits[i].y = lb.hits[i].y;
+                    em.hits[i].width = lb.hits[i].width; em.hits[i].height = lb.hits[i].height;
+                }
+            }
+        }
+        free_draw(lb.draw, lb.draw_count);
+        free_hits(lb.hits, lb.hit_count);
+        size_t idx = embed_vec_push(embeds, em);
+        char sbuf[96];
+        snprintf(sbuf, sizeof(sbuf), "width: %.3fpx; height: %.3fpx; flex-shrink: 0;",
+            ln.width / scale, ln.height / scale);
+        out->tag = "div";
+        out->style = arena_duplicate(sbuf);
+        out->userdata = (void *)(uintptr_t)(idx + 1);
+        return;
+    }
+    const char *tag = text_value(pv_car(pv_cdr(tree)));
+    pv props = pv_cdr(pv_cdr(tree));
+    out->tag = tag ? tag : "div";
+    out->key = text_value(plist_get(props, "KEY"));
+    out->id = text_value(plist_get(props, "ID"));
+    out->class_list = text_value(plist_get(props, "CLASS"));
+    out->style = text_value(plist_get(props, "STYLE"));
+    out->text = text_value(plist_get(props, "TEXT"));
+    pv oc = plist_get(props, "ON-CLICK");
+    if (!pv_nilp(oc) && pv_symbolp(oc)) out->on_click = arena_lower(pv_symbol_name(oc));
+    pv oh = plist_get(props, "ON-HOVER");
+    if (!pv_nilp(oh) && pv_symbolp(oh)) out->on_hover = arena_lower(pv_symbol_name(oh));
+
+    const char *img_src = NULL;
+    pv data = plist_get(props, "DATA");
+    size_t dcount = list_length(data);
+    if (dcount > 0) {
+        struct css_input_attr *attrs = arena_alloc(dcount * sizeof(*attrs));
+        size_t ai = 0;
+        for (pv t = data; pv_consp(t) && ai < dcount; t = pv_cdr(t)) {
+            pv pair = pv_car(t);
+            if (!pv_consp(pair) || !pv_symbolp(pv_car(pair))) continue;
+            const char *kname = arena_lower(pv_symbol_name(pv_car(pair)));
+            size_t alen = strlen(kname) + 6;
+            char *aname = arena_alloc(alen);
+            snprintf(aname, alen, "data-%s", kname);
+            const char *aval = text_value(pv_cdr(pair));
+            attrs[ai].name = aname;
+            attrs[ai].value = aval ? aval : "";
+            if (strcmp(out->tag, "img") == 0 && strcmp(aname, "data-src") == 0 && aval && *aval)
+                img_src = aval;
+            ai++;
+        }
+        out->attrs = attrs;
+        out->attr_count = ai;
+    }
+
+    if (img_src && ui_server && source && source->loader) {
+        const char *resolved = img_src;
+        if (img_src[0] != '/' && source->directory && source->directory[0] == '/') {
+            size_t len = strlen(source->directory) + strlen(img_src) + 1;
+            char *joined = arena_alloc(len);
+            snprintf(joined, len, "%s%s", source->directory, img_src);
+            resolved = joined;
+        }
+        uint64_t aid = tomoe_ui_asset_load(ui_server, source->owner, source->source_id, 1, resolved, "");
+        if (aid) {
+            record_asset_id(aid, asset_ids, asset_count, asset_limit);
+            struct ui_dom_embed em = { .image_asset = aid };
+            size_t idx = embed_vec_push(embeds, em);
+            out->userdata = (void *)(uintptr_t)(idx + 1);
+        }
+    }
+
+    pv children = plist_get(props, "CHILDREN");
+    size_t ccount = list_length(children);
+    if (ccount > 0) {
+        struct css_input_node *kids = arena_alloc(ccount * sizeof(*kids));
+        size_t ci = 0;
+        for (pv t = children; pv_consp(t) && ci < ccount; t = pv_cdr(t))
+            build_el_tree(pv_car(t), source, scale, color, fsize, embeds,
+                asset_ids, asset_count, asset_limit, &kids[ci++], depth + 1);
+        out->children = kids;
+        out->child_count = ci;
+    }
 }
 
 static struct ui_cached_plan *plan_find_identity(const char *identity, uint64_t hash) {
@@ -818,11 +1597,16 @@ static void reserve_area(struct ui_area *area, pv anchors, int64_t amount) {
 
 static pv ui_resolve(int argc, pv *argv) {
     arena_reset();
+    sub_cleanups_reset();
     pv declarations = argv[0], outputs = argv[1], workareas = argv[2];
     pv viewport = argc > 3 ? argv[3] : pv_nil();
+    pv stylesheets = argc > 4 ? argv[4] : pv_nil();
+    pv theme_env = argc > 5 ? argv[5] : pv_nil();
+    bool theme_dark = pv_nilp(theme_env) ? true : !pv_nilp(plist_get(theme_env, "DARK"));
+    bool reduced_motion = pv_nilp(theme_env) ? false : !pv_nilp(plist_get(theme_env, "REDUCED-MOTION"));
+    sync_stylesheets(stylesheets, theme_dark, reduced_motion);
     check_list(declarations, 64, "Shell declarations");
     check_list(outputs, 64, "Shell outputs");
-
     size_t area_count = list_length(workareas), area_index = 0;
     struct ui_area *areas = area_count ? arena_alloc(area_count * sizeof(*areas)) : NULL;
     for (pv tail = workareas; pv_consp(tail); tail = pv_cdr(tail)) {
@@ -908,24 +1692,69 @@ static pv ui_resolve(int argc, pv *argv) {
             int64_t ow = pv_get_int(plist_get(base, "WIDTH"));
             int64_t oh = pv_get_int(plist_get(base, "HEIGHT"));
 
-            struct ui_lnode measured = { .tree = plist_get(declaration, "TREE") };
+            cur_resolve_ow = (double)ow;
+            cur_resolve_oh = (double)oh;
+            pv tree_pv = plist_get(declaration, "TREE");
+            bool dom_root = is_el_tree(tree_pv);
+            struct ui_lnode measured = { .tree = tree_pv };
             uint32_t base_color = pv_nilp(color) ? UINT32_MAX : (uint32_t)pv_get_uint(color);
             double base_fsize = pv_nilp(font_size) ? 13.0 : pv_get_double(font_size);
-            measure_node(&measured, &source, scale, base_color, base_fsize);
-
             bool a_left = keyword_in(anchors, "LEFT"), a_right = keyword_in(anchors, "RIGHT");
             bool a_top = keyword_in(anchors, "TOP"), a_bottom = keyword_in(anchors, "BOTTOM");
-            int64_t width = (a_left && a_right) ? (ow - margin_px[1] - margin_px[3])
+            bool def_w = (a_left && a_right) || (!pv_nilp(declared_width) && pv_get_double(declared_width) > 0);
+            bool def_h = (a_top && a_bottom) || (!pv_nilp(declared_height) && pv_get_double(declared_height) > 0);
+            int64_t fixed_w = (a_left && a_right) ? (ow - margin_px[1] - margin_px[3])
                 : (!pv_nilp(declared_width) && pv_get_double(declared_width) > 0)
-                  ? (int64_t)round_value(scale * pv_get_double(declared_width))
-                  : (int64_t)ceil(measured.width);
-            if (width < 1) width = 1;
-            int64_t height = (a_top && a_bottom) ? (oh - margin_px[0] - margin_px[2])
+                  ? (int64_t)round_value(scale * pv_get_double(declared_width)) : 0;
+            int64_t fixed_h = (a_top && a_bottom) ? (oh - margin_px[0] - margin_px[2])
                 : (!pv_nilp(declared_height) && pv_get_double(declared_height) > 0)
-                  ? (int64_t)round_value(scale * pv_get_double(declared_height))
-                  : (int64_t)ceil(measured.height);
-            if (height < 1) height = 1;
+                  ? (int64_t)round_value(scale * pv_get_double(declared_height)) : 0;
 
+            struct ui_dom *dom = NULL;
+            uint64_t dom_asset_ids[512];
+            size_t dom_asset_count = 0;
+            struct css_box dom_outer = { 0 };
+            if (dom_root) {
+                char name_lower[256];
+                to_lower_copy(name_lower, sizeof(name_lower), name_text);
+                dom = ui_dom_acquire(ui_server, source.owner, name_lower, output_text, scale);
+                if (!dom) pv_error("Cannot allocate CSS document for shell surface.");
+                struct css_media media = {
+                    .width = (double)ow / scale, .height = (double)oh / scale,
+                    .scale = scale, .dark = active_theme_dark, .reduced_motion = active_reduced_motion
+                };
+                css_doc_set_media(dom->doc, &media);
+                if (dom->sheet_hash != active_sheet_hash) {
+                    struct css_sheet_desc descs[UI_MAX_SHEETS + 4];
+                    size_t dcount = assemble_sheet_descs(descs, UI_MAX_SHEETS + 4, active_theme_dark);
+                    css_doc_set_sheets(dom->doc, descs, dcount);
+                    dom->sheet_hash = active_sheet_hash;
+                }
+                struct ui_embed_vec embeds = { 0 };
+                struct css_input_node root_in;
+                build_el_tree(tree_pv, &source, scale, base_color, base_fsize, &embeds,
+                    dom_asset_ids, &dom_asset_count, 512, &root_in, 0);
+                if (embeds.count > 0) fixup_embed_ptrs(&root_in, embeds.items);
+                ui_dom_replace_embeds(dom, embeds.items, embeds.count);
+                double now = layout_monotonic_seconds();
+                css_doc_reconcile(dom->doc, &root_in, now);
+                double lay_w = def_w ? ((double)fixed_w / scale) : ((double)ow / scale);
+                double lay_h = def_h ? ((double)fixed_h / scale) : ((double)oh / scale);
+                css_doc_layout_ex(dom->doc, lay_w, lay_h, def_w, def_h);
+                double dl = -1.0;
+                css_doc_tick(dom->doc, now, &dl);
+                dom->next_deadline = dl;
+                css_doc_root_outer_box(dom->doc, &dom_outer);
+                measured.width = ceil(dom_outer.width * scale);
+                measured.height = ceil(dom_outer.height * scale);
+            } else {
+                measure_node(&measured, &source, scale, base_color, base_fsize);
+            }
+
+            int64_t width = def_w ? fixed_w : (int64_t)ceil(measured.width);
+            if (width < 1) width = 1;
+            int64_t height = def_h ? fixed_h : (int64_t)ceil(measured.height);
+            if (height < 1) height = 1;
             int64_t x = pv_get_int(plist_get(base, "X")) +
                 (a_left ? margin_px[3] : a_right ? (ow - width - margin_px[1]) : (ow - width) / 2);
             int64_t stacked = 0;
@@ -994,21 +1823,27 @@ static pv ui_resolve(int argc, pv *argv) {
             pv draw_bg = (is_trail || !pv_nilp(backdrop)) ? pv_nil() : background;
             char *id_text = printed(pv_list(5, pv_string(source.owner, strlen(source.owner)),
                 name, pv_string(output_text, strlen(output_text)), backdrop, trail));
-            char *arg_text = printed(pv_list(7, measured.tree, pv_int(width), pv_int(height),
-                pv_double(scale), draw_bg, color, font_size));
+            char *arg_text = dom_root
+                ? printed(pv_list(8, measured.tree, pv_int(width), pv_int(height),
+                    pv_double(scale), draw_bg, color, font_size, pv_uint(active_sheet_hash)))
+                : printed(pv_list(7, measured.tree, pv_int(width), pv_int(height),
+                    pv_double(scale), draw_bg, color, font_size));
             size_t nodes = node_total(&measured), measure_at = 0;
             double *measure = arena_alloc(nodes * 4 * sizeof(double));
             collect_measurement(&measured, measure, &measure_at);
             uint64_t id_hash = str_hash64(id_text);
             struct ui_cached_plan *entry = plan_find_identity(id_text, id_hash);
             bool reuse = entry && !strcmp(entry->arguments, arg_text) && entry->measure &&
-                entry->measure_count == nodes && !memcmp(entry->measure, measure, nodes * 4 * sizeof(double));
+                entry->measure_count == nodes && !memcmp(entry->measure, measure, nodes * 4 * sizeof(double)) &&
+                (!dom_root || entry->dom == dom);
             if (entry && !reuse) {
                 free(entry->arguments);
                 entry->arguments = strdup(arg_text);
                 if (!entry->arguments) pv_error("Cannot allocate shell plan cache.");
                 free_draw(entry->draw, entry->draw_count);
                 free_hits(entry->hits, entry->hit_count);
+                ui_dom_unref(entry->dom);
+                entry->dom = NULL;
                 entry->draw = NULL; entry->hits = NULL; entry->draw_count = entry->hit_count = 0;
                 entry->id = ++next_plan_id;
                 store_measurement(entry, measure, nodes);
@@ -1022,27 +1857,61 @@ static pv ui_resolve(int argc, pv *argv) {
                 store_measurement(entry, measure, nodes);
             }
             entry->touched = ++plan_clock;
-            if (!reuse || !entry->draw) {
+            if (dom_root) {
+                dom->has_bg = !pv_nilp(draw_bg) && !pv_consp(draw_bg);
+                dom->bg_rgba = dom->has_bg ? (uint32_t)pv_get_uint(draw_bg) : 0;
+                if (entry->dom != dom) {
+                    ui_dom_unref(entry->dom);
+                    entry->dom = dom;
+                    ui_dom_ref(dom);
+                }
+            }
+            if (!reuse || (!entry->draw && !dom_root)) {
                 struct ui_builder builder = { .scale = scale, .size = base_fsize, .color = base_color };
-                int serial = 0;
-                index_tree(&measured, &serial);
                 struct ui_irect canvas = { 0, 0, (int)width, (int)height };
                 fill_rect(&builder, canvas, draw_bg, pv_nil(), 0, 0, &canvas);
-                place_node(&builder, &measured, (struct ui_rect){ 0, 0, (double)width, (double)height }, canvas);
+                if (dom_root) {
+                    paint_css_doc_to_builder(dom->doc, &builder, 0.0, 0.0, canvas);
+                } else {
+                    int serial = 0;
+                    index_tree(&measured, &serial);
+                    place_node(&builder, &measured, (struct ui_rect){ 0, 0, (double)width, (double)height }, canvas);
+                }
                 entry->draw = builder.draw; entry->draw_count = builder.draw_count;
                 entry->hits = builder.hits; entry->hit_count = builder.hit_count;
             }
             free(id_text); free(arg_text);
-            if (entry->draw_count) pixels += width * height;
+            if (entry->draw_count || dom_root) pixels += width * height;
             if (plan_count >= UI_MAX_PLANS || pixels > UI_MAX_TOTAL_BYTES)
                 pv_error("Shell surface set exceeds its canvas budget.");
 
             uint64_t asset_ids[512];
             size_t asset_count = 0;
-            collect_asset_ids(&measured, asset_ids, &asset_count, 512);
+            if (dom_root) {
+                for (size_t i = 0; i < dom_asset_count; i++) asset_ids[asset_count++] = dom_asset_ids[i];
+            } else {
+                collect_asset_ids(&measured, asset_ids, &asset_count, 512);
+            }
             pv assets = pv_nilp(backdrop) ? pv_nil() : pv_list(1, pv_car(backdrop));
             for (size_t i = asset_count; i > 0; i--) assets = pv_cons(pv_uint(asset_ids[i - 1]), assets);
             pv blur_val = pv_nilp(blur) ? pv_nil() : pv_int((int64_t)round_value(scale * pv_get_double(blur)));
+            if (dom_root) {
+                dom->has_blur_box = false;
+                if (pv_nilp(blur) && css_doc_backdrop_blur(dom->doc) > 0.0) {
+                    double brad = css_doc_backdrop_radius(dom->doc);
+                    blur_val = pv_int((int64_t)round_value(brad * scale));
+                    if (brad >= 0.0 && dom_outer.content_width > 0.0 && dom_outer.content_height > 0.0 &&
+                            (dom_outer.content_x > 0.5 || dom_outer.content_y > 0.5 ||
+                             dom_outer.content_width < dom_outer.width - 0.5 ||
+                             dom_outer.content_height < dom_outer.height - 0.5)) {
+                        dom->has_blur_box = true;
+                        dom->blur_x = dom_outer.content_x * scale;
+                        dom->blur_y = dom_outer.content_y * scale;
+                        dom->blur_w = dom_outer.content_width * scale;
+                        dom->blur_h = dom_outer.content_height * scale;
+                    }
+                }
+            }
 
             pv keys[20], vals[20];
             int k = 0;
@@ -1091,6 +1960,7 @@ static pv ui_resolve(int argc, pv *argv) {
         }
         area_list = pv_cons(pv_nreverse(rev), area_list);
     }
+    sub_cleanups_reset();
     arena_reset();
     return pv_cons(plan_list, pv_cons(area_list, pv_nil()));
 }
@@ -1129,7 +1999,7 @@ static bool stage_surface(pv plan, const char **failed_owner, char *message, siz
         !pv_nilp(plist_get(plan, "CLICK-THROUGH")), !pv_nilp(plist_get(plan, "SLIDE")),
         pv_nilp(blur) ? -1 : (int)pv_get_int(blur),
         pv_nilp(attach) ? 0 : (uint32_t)pv_get_uint(attach),
-        axes_bits, entry && entry->draw_count);
+        axes_bits, entry && (entry->draw_count || entry->dom));
     if (status != 1 && status != 2)
         STAGE_FAILED("Cannot prepare shell surface %s of %s.", name_text, owner ? owner : "");
     pv inputs = plist_get(plan, "SHADER-INPUTS");
@@ -1152,6 +2022,8 @@ static bool stage_surface(pv plan, const char **failed_owner, char *message, siz
     if (status != 1) return true;
     if (!entry) STAGE_FAILED("Cannot prepare retained shell rendering: surface %s of %s has no resolved plan %llu.",
         name_text, owner ? owner : "", (unsigned long long)plan_id);
+    if (entry->dom && !tomoe_present_ui_dom(ui_server, entry->dom))
+        STAGE_FAILED("Cannot attach CSS document to surface %s of %s.", name_text, owner ? owner : "");
     for (pv a = plist_get(plan, "ASSETS"); pv_consp(a); a = pv_cdr(a))
         if (!tomoe_present_ui_asset_ref(ui_server, pv_get_uint(pv_car(a))))
             STAGE_FAILED("Cannot prepare retained shell rendering: surface %s of %s lost asset %llu.",
@@ -1273,7 +2145,7 @@ static pv ui_stats(int argc, pv *argv) {
 
 void ui_layout_register_primitives(struct tomoe *server) {
     ui_server = server;
-    prim_define("%ui-resolve", ui_resolve, 3, 4);
+    prim_define("%ui-resolve", ui_resolve, 3, 6);
     prim_define("%ui-stage", ui_stage, 1, 1);
     prim_define("%ui-shell-viewport", ui_shell_viewport, 2, 2);
     prim_define("%ui-asset-load", ui_asset_load, 5, 5);

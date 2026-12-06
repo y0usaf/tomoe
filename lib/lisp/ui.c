@@ -84,6 +84,7 @@ static struct {
     lisp_value align_choices, justify_choices, orientation_choices, rotate_choices;
     lisp_value node_text, children_text, edges_text, properties_text;
     lisp_value points_text, shadow_text, stops_text;
+    lisp_value el_key;
 } ui;
 
 static lisp_value keyword(const char *name)
@@ -99,6 +100,7 @@ void lisp_ui_init(void)
         ui.kinds[i] = keyword(kind_names[i]);
     for (int i = 0; i < UW_COUNT; i++)
         ui.words[i] = keyword(word_names[i]);
+    ui.el_key = keyword("EL");
     ui.zero = make_double(0.0);
     ui.one = make_double(1.0);
     ui.two = make_double(2.0);
@@ -542,6 +544,13 @@ static lisp_value walk_node(struct ui_walk *walk, lisp_value node, int depth)
 {
     if (++walk->count > 512 || depth > 32)
         lisp_fail_format("UI tree exceeds 512 nodes or depth 32.", 0, NULL);
+    if (consp(node) && eql_value(CAR(node), ui.el_key)) {
+        struct lisp_symbol *sym = symbol_find(PKG_TOMOE, "CANONICAL-EL", 12);
+        if (!sym || nilp(sym->function))
+            lisp_fail_format("Unsupported UI kind :EL.", 0, NULL);
+        lisp_value arg = node;
+        return apply_function(sym->function, 1, &arg);
+    }
     ui_list(node, 64, ui.node_text);
     lisp_value kind_value = keyword_get(node, ui.keys[UK_KIND], NIL_VAL);
     int kind = kind_index(kind_value);
