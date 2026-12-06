@@ -696,11 +696,18 @@ class, id and attribute selectors with the structural pseudo-classes, `:hover`,
 `:active` and `:focus`, flex and simple grid, transitions and `@keyframes`, but
 no pseudo-elements and no `url()`.
 
-The vocabulary, the kit, the themes and the Lisp side are in place, and
+Pass an `:el` root straight to `shell-surface` — or nest `:el` and legacy
+`(:kind ...)` nodes inside each other. The native CSS engine lays the tree out,
+auto-sizes the surface from the root box, maps whole-surface
+`backdrop-filter: blur(...)` to the compositor's surface blur, and drives
+`:hover`, `:active`, CSS `cursor`, transitions and `@keyframes` in C with zero
+Lisp wakeups; `:on-click` still delivers `:ui` events to the owning extension.
+Stylesheets declared with `:path` hot-reload when the file changes on disk.
+Switch themes with `(settings :theme :auto)` (follows the published `:theme`
+palette's luminance, defaulting to dark), `:dark` or `:light`, and toggle
+`prefers-reduced-motion` with `(settings :reduced-motion t)`. See
 [`dom-bar.lisp`](examples/dom-bar.lisp) and
-[`dom-notifications.lisp`](examples/dom-notifications.lisp) are written against
-them; the native engine that lays the nodes out is the next step, and until it
-lands `shell-surface` refuses a tree with an `:el` root.
+[`dom-notifications.lisp`](examples/dom-notifications.lisp).
 
 ## Documentation
 
