@@ -45,6 +45,11 @@ void fte_layout_destroy(struct fte_layout *layout);
 void fte_layout_extents(const struct fte_layout *layout, struct fte_rect *ink, int *width,
     int *height);
 
+void fte_layout_vmetrics(const struct fte_layout *layout, double *ascent, double *descent);
+
+bool fte_font_vmetrics(const char *font, double size, double *ascent, double *descent,
+    double *cap_height, double *x_height);
+
 bool fte_layout_draw(const struct fte_layout *layout, double layout_width, double layout_height,
     uint32_t *pixels, int stride, int width, int height, struct fte_rect clip, double x,
     double y, int rotate, uint32_t rgba);

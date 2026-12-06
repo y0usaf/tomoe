@@ -588,6 +588,8 @@ static bool inherited_changed(const struct css_style *a, const struct css_style 
            a->text_align != b->text_align ||
            a->white_space != b->white_space ||
            a->text_transform != b->text_transform ||
+           a->text_box_over != b->text_box_over ||
+           a->text_box_under != b->text_box_under ||
            a->visibility != b->visibility ||
            a->pointer_events != b->pointer_events ||
            strcmp(a->font_family, b->font_family) != 0;
@@ -600,6 +602,8 @@ static bool layout_style_changed(const struct css_style *a, const struct css_sty
         a->align_items != b->align_items || a->align_self != b->align_self ||
         a->align_content != b->align_content || a->order != b->order ||
         a->white_space != b->white_space || a->text_transform != b->text_transform ||
+        a->text_box_trim != b->text_box_trim || a->text_box_over != b->text_box_over ||
+        a->text_box_under != b->text_box_under ||
         fabsf(a->font_size - b->font_size) > 1e-4f ||
         fabsf(a->line_height - b->line_height) > 1e-4f ||
         fabsf(a->flex_grow - b->flex_grow) > 1e-4f ||

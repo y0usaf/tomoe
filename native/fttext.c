@@ -1523,6 +1523,8 @@ struct fte_fontset {
     int count;
     double ascent;
     double descent;
+    double cap_height;
+    double x_height;
 };
 
 static struct fte_fontset *fte_fontsets;
@@ -1697,6 +1699,34 @@ static void fte_scaled_extents(struct fte_scaled *scaled, double *ascent, double
     if (*descent < 0.0) *descent = 0.0;
 }
 
+static double fte_glyph_top(FT_Face ft, uint32_t cp)
+{
+    FT_UInt gid = FT_Get_Char_Index(ft, cp);
+    if (!gid || FT_Load_Glyph(ft, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0) return 0.0;
+    return (double)ft->glyph->metrics.horiBearingY;
+}
+
+static void fte_scaled_letter_heights(struct fte_scaled *scaled, double ascent,
+    double *cap_height, double *x_height)
+{
+    *cap_height = ascent * 0.72;
+    *x_height = ascent * 0.52;
+    if (!scaled || !scaled->face || !scaled->face->face) return;
+    FT_Face ft = scaled->face->face;
+    if (!FT_IS_SCALABLE(ft) || ft->units_per_EM == 0) return;
+    double cap = 0.0, ex = 0.0;
+    const TT_OS2 *os2 = FT_Get_Sfnt_Table(ft, FT_SFNT_OS2);
+    if (os2 && os2->version >= 2 && os2->version != 0xffff) {
+        cap = (double)os2->sCapHeight;
+        ex = (double)os2->sxHeight;
+    }
+    if (!(cap > 0.0)) cap = fte_glyph_top(ft, 'H');
+    if (!(ex > 0.0)) ex = fte_glyph_top(ft, 'x');
+    double unit = scaled->face->y_scale / (double)ft->units_per_EM;
+    if (cap > 0.0) *cap_height = cap * unit;
+    if (ex > 0.0) *x_height = ex * unit;
+}
+
 static void fte_fontset_free(struct fte_fontset *set)
 {
     if (!set) return;
@@ -1756,6 +1786,7 @@ static struct fte_fontset *fte_fontset_get(const struct fte_font_desc *desc, dou
     }
     struct fte_scaled *primary = fte_fontset_font(set, 0);
     if (primary) fte_scaled_extents(primary, &set->ascent, &set->descent);
+    fte_scaled_letter_heights(primary, set->ascent, &set->cap_height, &set->x_height);
     if (fte_fontset_count >= FTE_FONTSET_LIMIT && fte_fontsets) {
         struct fte_fontset **pp = &fte_fontsets;
         while (*pp && (*pp)->next) pp = &(*pp)->next;
@@ -2894,6 +2925,30 @@ void fte_layout_extents(const struct fte_layout *layout, struct fte_rect *ink, i
     if (ink) *ink = layout->ink;
     if (width) *width = layout->width;
     if (height) *height = layout->height;
+}
+
+void fte_layout_vmetrics(const struct fte_layout *layout, double *ascent, double *descent)
+{
+    if (ascent) *ascent = layout ? layout->ascent : 0.0;
+    if (descent) *descent = layout ? layout->descent : 0.0;
+}
+
+bool fte_font_vmetrics(const char *font, double size, double *ascent, double *descent,
+    double *cap_height, double *x_height)
+{
+    struct fte_font_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    fte_parse_font_desc(font ? font : "sans", &desc);
+    if (!(size > 0.0)) size = desc.size > 0.0 ? desc.size : 12.0;
+    if (!(size <= 16384.0)) size = 16384.0;
+    struct fte_fontset *set = fte_fontset_get(&desc, size);
+    if (!set) return false;
+    *ascent = set->ascent;
+    *descent = set->descent;
+    *cap_height = set->cap_height;
+    *x_height = set->x_height;
+    fte_fontset_unref(set);
+    return true;
 }
 
 static void fte_ctm(struct fte_matrix *m, double x, double y, int rotate, double width,

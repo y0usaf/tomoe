@@ -102,6 +102,7 @@ struct ui_dom {
     bool has_bg;
     bool has_blur_box;
     double blur_x, blur_y, blur_w, blur_h;
+    int pad_left, pad_top, pad_right, pad_bottom;
     double next_deadline;
     bool pointer_inside;
     struct ui_dom_embed *embeds;
@@ -131,6 +132,9 @@ int tomoe_present_ui_cancel(struct tomoe *s, const char *owner, const char *name
 
 uint64_t tomoe_ui_text_size(const char *text, const char *font,
     double size, double line_height, int markup);
+struct css_font_metrics;
+void tomoe_ui_font_metrics(const char *text, const char *font, double size,
+    double line_height, double scale, struct css_font_metrics *out);
 const char *tomoe_ui_stats(struct tomoe *s);
 
 bool ui_hit_at(struct tomoe *s, double x, double y, struct ui_hit *out);

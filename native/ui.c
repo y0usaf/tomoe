@@ -2031,6 +2031,38 @@ static void dom_measure_text_cb(void *ctx, const char *text, const char *font,
     *height_out = (double)(packed & UINT32_MAX) / scale;
 }
 
+void tomoe_ui_font_metrics(const char *text, const char *font, double size,
+        double line_height, double scale, struct css_font_metrics *out) {
+    if (!(scale > 0.0)) scale = 1.0;
+    double psize = size * scale;
+    if (!(psize > 0.0)) return;
+    const char *family = font && *font ? font : "sans";
+    double ascent, descent, cap, ex;
+    if (fte_font_vmetrics(family, psize, &ascent, &descent, &cap, &ex)) {
+        out->ascent = ascent / scale;
+        out->descent = descent / scale;
+        out->cap_height = cap / scale;
+        out->x_height = ex / scale;
+        out->text_ascent = out->ascent;
+        out->text_descent = out->descent;
+    }
+    double plh = ceil(line_height * scale);
+    if (!(plh >= 1.0)) plh = 1.0;
+    if (!text || !*text || !valid_text_args(text, family, psize, plh)) return;
+    struct ui_text *entry = ui_text_get(family, text, psize, plh, false);
+    if (!entry) return;
+    fte_layout_vmetrics(entry->layout, &ascent, &descent);
+    out->text_ascent = ascent / scale;
+    out->text_descent = descent / scale;
+    ui_text_release(entry);
+}
+
+static void dom_font_metrics_cb(void *ctx, const char *text, const char *font,
+        double size, double line_height, struct css_font_metrics *out) {
+    const struct ui_dom *dom = ctx;
+    tomoe_ui_font_metrics(text, font, size, line_height, dom ? dom->scale : 1.0, out);
+}
+
 void ui_dom_ref(struct ui_dom *dom) {
     if (dom) dom->references++;
 }
@@ -2075,6 +2107,7 @@ struct ui_dom *ui_dom_acquire(struct tomoe *s, const char *owner, const char *na
     dom->name = copy_string(name);
     dom->output = copy_string(output);
     dom->doc = css_doc_create(dom_measure_text_cb, dom);
+    if (dom->doc) css_doc_set_font_metrics(dom->doc, dom_font_metrics_cb);
     if (!dom->owner || !dom->name || !dom->output || !dom->doc) {
         ui_dom_unref(dom);
         return NULL;
@@ -2137,8 +2170,8 @@ static void dom_painter_shape(void *vctx, const struct css_paint_shape *src) {
     double sc = ctx->dom->scale;
     struct ui_shape sh;
     memset(&sh, 0, sizeof(sh));
-    sh.x = src->x * sc;
-    sh.y = src->y * sc;
+    sh.x = src->x * sc + ctx->dom->pad_left;
+    sh.y = src->y * sc + ctx->dom->pad_top;
     sh.width = src->width * sc;
     sh.height = src->height * sc;
     sh.radius = fmax(0.0, src->radius * sc);
@@ -2172,16 +2205,17 @@ static void dom_painter_text(void *vctx, double x, double y, const char *text,
     if (!(plh >= 1.0)) plh = 1.0;
     int r = ((rotate % 360) + 360) % 360;
     r = (r == 90 || r == 180 || r == 270) ? r : 0;
-    surface_append_text_direct(ctx->surface, x * sc, y * sc, text,
-        font && *font ? font : "sans", psize, plh, rgba, r, 0);
+    surface_append_text_direct(ctx->surface, x * sc + ctx->dom->pad_left,
+        y * sc + ctx->dom->pad_top, text, font && *font ? font : "sans", psize, plh, rgba, r, 0);
 }
 
 static void dom_painter_clip_push(void *vctx, int x, int y, int width, int height) {
     struct dom_paint_ctx *ctx = vctx;
     double sc = ctx->dom->scale;
+    int ox = ctx->dom->pad_left, oy = ctx->dom->pad_top;
     struct rect r = {
-        (int)floor((double)x * sc), (int)floor((double)y * sc),
-        (int)ceil((double)(x + width) * sc), (int)ceil((double)(y + height) * sc)
+        (int)floor((double)x * sc) + ox, (int)floor((double)y * sc) + oy,
+        (int)ceil((double)(x + width) * sc) + ox, (int)ceil((double)(y + height) * sc) + oy
     };
     struct rect parent = ctx->clip_depth > 0 ? ctx->clips[ctx->clip_depth - 1]
         : (struct rect){ 0, 0, ctx->surface->width, ctx->surface->height };
@@ -2203,8 +2237,8 @@ static void dom_painter_hit(void *vctx, const char *key, const char *on_click,
     struct dom_paint_ctx *ctx = vctx;
     if (!ctx->update_hits) return;
     double sc = ctx->dom->scale;
-    int px = (int)floor((double)x * sc);
-    int py = (int)floor((double)y * sc);
+    int px = (int)floor((double)x * sc) + ctx->dom->pad_left;
+    int py = (int)floor((double)y * sc) + ctx->dom->pad_top;
     int pw = (int)ceil((double)width * sc);
     int ph = (int)ceil((double)height * sc);
     if (ctx->clip_depth > 0) {
@@ -2238,7 +2272,7 @@ static void dom_painter_custom(void *vctx, void *userdata, double x, double y,
     const struct ui_dom_embed *em = userdata;
     if (!em) return;
     double sc = ctx->dom->scale;
-    double ox = x * sc, oy = y * sc;
+    double ox = x * sc + ctx->dom->pad_left, oy = y * sc + ctx->dom->pad_top;
     if (em->image_asset) {
         uint32_t a = (uint32_t)(fmax(0.0, fmin(1.0, alpha)) * 255.0 + 0.5);
         surface_append_asset_direct(ctx->surface, em->image_asset,
@@ -2316,8 +2350,10 @@ static void ui_surface_repaint_dom(struct tomoe *s, struct ui_surface *surface, 
     if (dom->has_bg && (dom->bg_rgba & 0xffu)) {
         struct ui_shape bg;
         memset(&bg, 0, sizeof(bg));
-        bg.width = surface->width;
-        bg.height = surface->height;
+        bg.x = dom->pad_left;
+        bg.y = dom->pad_top;
+        bg.width = surface->width - dom->pad_left - dom->pad_right;
+        bg.height = surface->height - dom->pad_top - dom->pad_bottom;
         bg.rgba = dom->bg_rgba;
         surface_append_shape_direct(surface, &bg);
     }
@@ -2361,8 +2397,9 @@ void ui_dom_reload_sheets(struct tomoe *s, const struct css_sheet_desc *sheets,
         css_doc_set_media(dom->doc, &media);
         css_doc_set_sheets(dom->doc, sheets, count);
         dom->sheet_hash = sheet_hash;
-        css_doc_layout_ex(dom->doc, (double)surface->width / dom->scale,
-            (double)surface->height / dom->scale, true, true);
+        css_doc_layout_ex(dom->doc,
+            (double)(surface->width - dom->pad_left - dom->pad_right) / dom->scale,
+            (double)(surface->height - dom->pad_top - dom->pad_bottom) / dom->scale, true, true);
         double dl = -1.0;
         css_doc_tick(dom->doc, now, &dl);
         dom->next_deadline = dl;
@@ -2657,6 +2694,13 @@ static bool point_in_box(double x, double y, const struct box *box) {
         x < (double)box->x + box->width && y < (double)box->y + box->height;
 }
 
+static bool dom_content_contains(const struct ui_surface *surface, double x, double y) {
+    const struct ui_dom *dom = surface->dom;
+    if (!dom) return true;
+    return x >= dom->pad_left && y >= dom->pad_top &&
+        x < surface->width - dom->pad_right && y < surface->height - dom->pad_bottom;
+}
+
 bool ui_hit_at(struct tomoe *s, double x, double y, struct ui_hit *out) {
     if (!s || !s->ui || !out || !isfinite(x) || !isfinite(y)) return false;
     struct output *output;
@@ -2690,6 +2734,7 @@ bool ui_hit_at(struct tomoe *s, double x, double y, struct ui_hit *out) {
         bool below = surface->layer < ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
         if (below && scene_covers(s, x, y, surface->layer)) return false;
         double local_x = x - left, local_y = y - top;
+        if (!dom_content_contains(surface, local_x, local_y)) continue;
         for (size_t hit_index = surface->hit_count; hit_index > 0; hit_index--) {
             const struct ui_hit_entry *hit = &surface->hits[hit_index - 1];
             if (local_x < hit->x || local_y < hit->y ||
@@ -2795,6 +2840,7 @@ static void ui_dom_pointer_update(struct tomoe *s) {
         double left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
         if (x < left || y < top || x >= left + surface->width || y >= top + surface->height)
             continue;
+        if (!dom_content_contains(surface, x - left, y - top)) continue;
         bool below = surface->layer < ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
         if (below && scene_covers(s, x, y, surface->layer)) break;
         hit_surface = surface;
@@ -2824,8 +2870,8 @@ static void ui_dom_pointer_update(struct tomoe *s) {
     struct ui_dom *dom = hit_surface->dom;
     double left = hit_surface->x + hit_surface->offset_x;
     double top = hit_surface->y + hit_surface->offset_y;
-    double lx = (x - left) / dom->scale;
-    double ly = (y - top) / dom->scale;
+    double lx = (x - left - dom->pad_left) / dom->scale;
+    double ly = (y - top - dom->pad_top) / dom->scale;
     struct css_hit_result hres;
     bool repaint = css_doc_pointer(dom->doc, lx, ly, s->ui_buttons, now, &hres);
     dom->pointer_inside = true;

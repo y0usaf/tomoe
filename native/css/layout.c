@@ -64,6 +64,36 @@ static void measure_span(struct css_doc *doc, const struct css_style *st,
     }
 }
 
+void css_text_metrics(struct css_doc *doc, const struct css_style *st,
+    const char *font_desc, const char *text, struct css_font_metrics *out) {
+    double size = (double)st->font_size;
+    *out = (struct css_font_metrics){ size * 0.8, size * 0.2, size * 0.7, size * 0.5,
+        size * 0.8, size * 0.2 };
+    if (doc->font_metrics)
+        doc->font_metrics(doc->measure_ctx, text, font_desc, size, (double)st->line_height, out);
+    if (!text) {
+        out->text_ascent = out->ascent;
+        out->text_descent = out->descent;
+    }
+}
+
+void css_text_trim(const struct css_style *st, const struct css_font_metrics *m,
+    double line_h, double *top_out, double *bottom_out) {
+    double half = (line_h - (m->ascent + m->descent)) * 0.5;
+    double top = 0.0, bottom = 0.0;
+    if (st->text_box_trim & CSS_TBOX_TRIM_START) {
+        top = half;
+        if (st->text_box_over == CSS_TBOX_EDGE_CAP) top += m->ascent - m->cap_height;
+        else if (st->text_box_over == CSS_TBOX_EDGE_EX) top += m->ascent - m->x_height;
+    }
+    if (st->text_box_trim & CSS_TBOX_TRIM_END) {
+        bottom = half;
+        if (st->text_box_under == CSS_TBOX_EDGE_ALPHABETIC) bottom += m->descent;
+    }
+    *top_out = top;
+    *bottom_out = bottom;
+}
+
 size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
     const char *font_desc, const char *txt, double max_w,
     struct css_text_line *lines, size_t max_lines,
@@ -87,7 +117,6 @@ size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
         size_t plen = para_end - pstart;
         double pw = 0.0, ph = 0.0;
         measure_span(doc, st, font_desc, txt + pstart, plen, &pw, &ph);
-        if (ph > single_h) single_h = ph;
         if (!do_wrap || plen == 0 || pw <= max_w + 0.5) {
             if (lines) lines[count] = (struct css_text_line){ pstart, plen, pw };
             count++;
@@ -106,7 +135,6 @@ size_t css_wrap_text(struct css_doc *doc, const struct css_style *st,
                     while (wend < para_end && txt[wend] != ' ') wend++;
                     double cw = 0.0, ch = 0.0;
                     measure_span(doc, st, font_desc, txt + line_start, wend - line_start, &cw, &ch);
-                    if (ch > single_h) single_h = ch;
                     if (cw <= max_w + 0.5 || best_end == line_start) {
                         best_end = wend;
                         best_w = cw;
@@ -138,7 +166,14 @@ static void measure_text_raw(struct css_doc *doc, const struct css_style *st,
     char font_desc[CSS_MAX_FONT_LEN + 32];
     css_format_font(st, font_desc, sizeof(font_desc));
     double lw = 0.0, lh = 0.0, th = 0.0;
-    css_wrap_text(doc, st, font_desc, doc->text_scratch, max_w, NULL, 64, &lw, &lh, &th);
+    size_t lines = css_wrap_text(doc, st, font_desc, doc->text_scratch, max_w, NULL, 64, &lw, &lh, &th);
+    if (lines && st->text_box_trim) {
+        struct css_font_metrics m;
+        css_text_metrics(doc, st, font_desc, NULL, &m);
+        double top = 0.0, bottom = 0.0;
+        css_text_trim(st, &m, lh, &top, &bottom);
+        th = fmax(0.0, th - top - bottom);
+    }
     *w_out = lw;
     *h_out = th;
 }

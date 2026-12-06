@@ -693,12 +693,17 @@ appear, and unlayered rules come last. Any extension rule beats the kit's
 whatever its specificity. A sheet belongs to its extension and goes when the
 extension is unmounted. Sheets keep to the CSS the engine implements: type,
 class, id and attribute selectors with the structural pseudo-classes, `:hover`,
-`:active` and `:focus`, flex and simple grid, transitions and `@keyframes`, but
-no pseudo-elements and no `url()`.
+`:active` and `:focus` (`:focus-visible` never matches, as nothing takes
+keyboard focus), flex and simple grid, transitions and `@keyframes`, and
+`text-box` (`text-box-trim`, `text-box-edge`), which the kit uses to centre a
+label's capitals rather than its line box; but no pseudo-elements and no
+`url()`. Text sits in its line box by half-leading from the first font's ascent
+and descent, so a glyph from a fallback font does not move the baseline.
 
 Pass an `:el` root straight to `shell-surface` — or nest `:el` and legacy
 `(:kind ...)` nodes inside each other. The native CSS engine lays the tree out,
-auto-sizes the surface from the root box, maps whole-surface
+auto-sizes the surface from the root box (grown to hold the shadows and
+outlines its boxes cast, which take no pointer input), maps whole-surface
 `backdrop-filter: blur(...)` to the compositor's surface blur, and drives
 `:hover`, `:active`, CSS `cursor`, transitions and `@keyframes` in C with zero
 Lisp wakeups; `:on-click` still delivers `:ui` events to the owning extension.
