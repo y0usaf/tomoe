@@ -19,44 +19,11 @@ lisp_value cons(lisp_value car, lisp_value cdr)
     struct lisp_cons *out = PTR(alloc_obj(LT_CONS, sizeof(*out)), lisp_cons);
     out->car = car;
     out->cdr = cdr;
-    return VAL(out);
+    return CONS_VAL(out);
 }
 
-#define SMALL_INT_MIN (-4096)
-#define SMALL_INT_MAX 65536
-#define SMALL_INT_COUNT (SMALL_INT_MAX - SMALL_INT_MIN + 1)
-
-static struct lisp_int small_ints[SMALL_INT_COUNT];
-static bool small_ints_ready;
-
-static struct lisp_char ascii_chars[128];
-
-void lisp_init_small_ints(void)
+lisp_value make_int_boxed(int64_t v)
 {
-    for (uint32_t code = 0; code < 128; code++) {
-        struct lisp_char *slot = &ascii_chars[code];
-        slot->h.type = LT_CHAR;
-        slot->h.flags = 0;
-        slot->h.aux = 0;
-        slot->h.size = sizeof(*slot);
-        slot->code = code;
-    }
-    small_ints_ready = true;
-}
-
-lisp_value make_int(int64_t v)
-{
-    if (small_ints_ready && v >= SMALL_INT_MIN && v <= SMALL_INT_MAX) {
-        struct lisp_int *slot = &small_ints[v - SMALL_INT_MIN];
-        if (!slot->h.type) {
-            slot->h.type = LT_INT;
-            slot->h.flags = 0;
-            slot->h.aux = 0;
-            slot->h.size = sizeof(*slot);
-            slot->value = v;
-        }
-        return VAL(slot);
-    }
     struct lisp_int *out = PTR(alloc_obj(LT_INT, sizeof(*out)), lisp_int);
     out->value = v;
     return VAL(out);
@@ -106,14 +73,6 @@ lisp_value make_double(double v)
     return VAL(out);
 }
 
-lisp_value make_char(uint32_t cp)
-{
-    if (small_ints_ready && cp < 128)
-        return VAL(&ascii_chars[cp]);
-    struct lisp_char *out = PTR(alloc_obj(LT_CHAR, sizeof(*out)), lisp_char);
-    out->code = cp;
-    return VAL(out);
-}
 
 lisp_value make_string_raw(const char *data, size_t bytes, uint32_t cp_len)
 {
@@ -157,19 +116,19 @@ bool eql_value(lisp_value a, lisp_value b)
 {
     if (a == b)
         return true;
-    uint8_t ta = TYPE(a), tb = TYPE(b);
+    if (!is_obj(a) || !is_obj(b))
+        return false;
+    uint8_t ta = OBJ(a)->type, tb = OBJ(b)->type;
     if (ta != tb)
         return false;
     switch (ta) {
     case LT_INT:
-        return INTVAL(a) == INTVAL(b);
+        return PTR(a, lisp_int)->value == PTR(b, lisp_int)->value;
     case LT_RATIO:
         return PTR(a, lisp_ratio)->num == PTR(b, lisp_ratio)->num &&
                PTR(a, lisp_ratio)->den == PTR(b, lisp_ratio)->den;
     case LT_DOUBLE:
         return eql_double(DBLVAL(a), DBLVAL(b));
-    case LT_CHAR:
-        return PTR(a, lisp_char)->code == PTR(b, lisp_char)->code;
     default:
         return false;
     }
@@ -235,11 +194,6 @@ bool hash_table_match(lisp_value table, lisp_value a, lisp_value b)
     return truthy(apply_function(test, 2, args));
 }
 
-bool lisp_is_true(lisp_value v)
-{
-    return v != NIL_VAL;
-}
-
 int64_t require_int(lisp_value v, const char *what)
 {
     if (TYPE(v) != LT_INT)
@@ -269,9 +223,9 @@ const char *require_string(lisp_value v, size_t *len, const char *what)
 
 uint32_t require_char(lisp_value v, const char *what)
 {
-    if (TYPE(v) != LT_CHAR)
+    if (!charp(v))
         lisp_error("%s must be a character", what);
-    return PTR(v, lisp_char)->code;
+    return CHARVAL(v);
 }
 
 lisp_value bool_value(bool b)
@@ -400,17 +354,6 @@ int64_t list_count(lisp_value list)
     return n;
 }
 
-void mv_reset(lisp_value primary)
-{
-    lisp.mv[0] = primary;
-    lisp.mv_count = 1;
-}
-
-lisp_value mv_first(void)
-{
-    return lisp.mv[0];
-}
-
 void mv_return2(lisp_value a, lisp_value b)
 {
     lisp.mv[0] = a;
@@ -441,6 +384,8 @@ static void ratio_parts(lisp_value v, int64_t *num, int64_t *den)
 
 lisp_value number_add(lisp_value a, lisp_value b)
 {
+    if ((a & b) & 1u)
+        return make_int(FIXVAL(a) + FIXVAL(b));
     if (doublep(a) || doublep(b))
         return make_double(number_to_double(a) + number_to_double(b));
     int64_t an, ad, bn, bd;
@@ -459,6 +404,8 @@ lisp_value number_add(lisp_value a, lisp_value b)
 
 lisp_value number_sub(lisp_value a, lisp_value b)
 {
+    if ((a & b) & 1u)
+        return make_int(FIXVAL(a) - FIXVAL(b));
     if (doublep(a) || doublep(b))
         return make_double(number_to_double(a) - number_to_double(b));
     int64_t an, ad, bn, bd;
@@ -477,6 +424,12 @@ lisp_value number_sub(lisp_value a, lisp_value b)
 
 lisp_value number_mul(lisp_value a, lisp_value b)
 {
+    if ((a & b) & 1u) {
+        int64_t r;
+        if (!__builtin_mul_overflow(FIXVAL(a), FIXVAL(b), &r))
+            return make_int(r);
+        lisp_error("arithmetic overflow");
+    }
     if (doublep(a) || doublep(b))
         return make_double(number_to_double(a) * number_to_double(b));
     int64_t an, ad, bn, bd;
@@ -516,6 +469,8 @@ lisp_value number_div(lisp_value a, lisp_value b)
 int number_compare(lisp_value a, lisp_value b, bool *ok)
 {
     *ok = true;
+    if ((a & b) & 1u)
+        return (int64_t)a < (int64_t)b ? -1 : (int64_t)a > (int64_t)b ? 1 : 0;
     if (doublep(a) || doublep(b)) {
         double x = number_to_double(a), y = number_to_double(b);
         if (isnan(x) || isnan(y)) {
@@ -628,6 +583,11 @@ uint32_t utf8_strlen(const char *s, size_t len)
     uint32_t n = 0;
     size_t pos = 0;
     while (pos < len) {
+        if ((unsigned char)s[pos] < 0x80) {
+            pos++;
+            n++;
+            continue;
+        }
         size_t adv = 0;
         utf8_decode(s + pos, len - pos, &adv);
         if (adv == 0)
@@ -682,17 +642,6 @@ lisp_value string_from_range(lisp_value str, uint32_t start, uint32_t end)
     return make_string_raw(s->data + a, b - a, end - start);
 }
 
-lisp_value string_subseq(lisp_value str, uint32_t start, uint32_t end)
-{
-    return string_from_range(str, start, end);
-}
-
-bool string_equal_to(lisp_value a, lisp_value b)
-{
-    struct lisp_string *x = PTR(a, lisp_string), *y = PTR(b, lisp_string);
-    return x->byte_len == y->byte_len && memcmp(x->data, y->data, x->byte_len) == 0;
-}
-
 lisp_value string_concat(int count, lisp_value *items)
 {
     size_t total = 0;
@@ -730,17 +679,4 @@ lisp_value keyword_get(lisp_value plist, lisp_value key, lisp_value deflt)
         plist = CDR(CDR(plist));
     }
     return deflt;
-}
-
-bool plist_lookup(lisp_value plist, const char *name, lisp_value *out)
-{
-    struct lisp_symbol *key = symbol_find(PKG_KEYWORD, name, strlen(name));
-    if (!key)
-        return false;
-    lisp_value found = keyword_get(plist, VAL(key), VAL(lisp.sym_unbound));
-    if (found == VAL(lisp.sym_unbound))
-        return false;
-    if (out)
-        *out = found;
-    return true;
 }

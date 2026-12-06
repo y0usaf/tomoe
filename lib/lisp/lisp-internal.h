@@ -46,8 +46,6 @@ enum lisp_symbol_flags {
     SYM_VISIBLE = 1u << 3,
     SYM_UNINTERNED = 1u << 4,
     SYM_CONSTANT = 1u << 5,
-    SYM_LOCAL_VAR = 1u << 6,
-    SYM_LOCAL_FUNC = 1u << 7
 };
 
 enum lisp_binding_kind {
@@ -126,7 +124,6 @@ enum lisp_ctl_kind {
 #define LISP_MAX_CTL 4096
 #define LISP_MAX_MV 16
 #define LISP_MAX_DEPTH 512
-#define LISP_MAX_DYN 4096
 
 struct lisp_obj {
     uint8_t type;
@@ -137,10 +134,10 @@ struct lisp_obj {
 
 struct lisp_symbol {
     struct lisp_obj h;
-    uint32_t package;
-    uint32_t name_len;
+    uint8_t package;
+    uint8_t special_id;
+    uint16_t name_len;
     uint32_t hash;
-    uint32_t special_id;
     char *name;
     lisp_value value;
     lisp_value function;
@@ -168,11 +165,6 @@ struct lisp_double {
     double value;
 };
 
-struct lisp_char {
-    struct lisp_obj h;
-    uint32_t code;
-};
-
 struct lisp_string {
     struct lisp_obj h;
     uint32_t len;
@@ -180,15 +172,9 @@ struct lisp_string {
     char data[];
 };
 
-struct lisp_frame;
-
-struct lisp_generation;
-
 enum lisp_fn_info {
     FNI_KNOWN = 1u << 0,
-    FNI_SIMPLE = 1u << 1,
     FNI_ARMED = 1u << 2,
-    FNI_CAPTURES = 1u << 3,
     FNI_COMPILED = 1u << 4
 };
 
@@ -198,8 +184,6 @@ struct lisp_function {
     struct lisp_obj h;
     uint8_t kind;
     uint8_t info;
-    uint16_t calls;
-    uint32_t slots;
     int16_t min_args;
     int16_t max_args;
     lisp_primitive fn;
@@ -208,24 +192,10 @@ struct lisp_function {
     lisp_value self_name;
     lisp_value params;
     lisp_value body;
-    struct lisp_frame *env;
     struct lisp_region *gen;
     const struct lisp_code *code;
     uint32_t upval_count;
     lisp_value *upvals;
-};
-
-struct lisp_binding {
-    lisp_value sym;
-    lisp_value value;
-    uint8_t kind;
-};
-
-struct lisp_frame {
-    struct lisp_obj h;
-    struct lisp_frame *parent;
-    uint32_t count;
-    struct lisp_binding entry[];
 };
 
 struct lisp_hashtable {
@@ -283,7 +253,6 @@ struct lisp_ctl {
     jmp_buf jb;
     lisp_value name;
     lisp_value form;
-    struct lisp_frame *env;
     struct lisp_symbol *sym;
     lisp_value old;
 };
@@ -291,19 +260,18 @@ struct lisp_ctl {
 struct lisp_runtime {
     uint64_t arena_peak;
     uint32_t memo_epochs;
-    struct lisp_symbol symbols[LISP_MAX_SYMBOLS];
+    struct lisp_symbol *symbols;
     uint32_t symbol_count;
     uint32_t *intern_table;
     uint32_t intern_cap;
     uint32_t intern_count;
     char *name_pool;
     size_t name_used;
-    struct lisp_package packages[LISP_MAX_PACKAGES];
+    struct lisp_package *packages;
     struct lisp_block *blocks;
-    size_t block_count;
     uint64_t region_limit;
     uint64_t heap_used;
-    struct lisp_region regions[LISP_MAX_REGIONS];
+    struct lisp_region *regions;
     struct lisp_region *free_regions;
     struct lisp_region arena;
     struct lisp_region system;
@@ -328,10 +296,8 @@ struct lisp_runtime {
     int call_depth;
     int limited_depth;
     int load_depth;
-    int analysis_depth;
-    int eval_depth;
     uint32_t cur_package;
-    struct lisp_ctl ctl[LISP_MAX_CTL];
+    struct lisp_ctl *ctl;
     int ctl_top;
     lisp_value mv[LISP_MAX_MV];
     int mv_count;
@@ -377,41 +343,66 @@ struct lisp_runtime {
 
 extern struct lisp_runtime lisp;
 
+#define LISP_FIXNUM_MIN (-(int64_t)1 << 62)
+#define LISP_FIXNUM_MAX (((int64_t)1 << 62) - 1)
+#define MAKE_FIXNUM(x) ((((lisp_value)(uint64_t)(x)) << 1) | (lisp_value)1u)
+#define MAKE_CHAR(cp) ((((lisp_value)(uint32_t)(cp)) << 2) | (lisp_value)2u)
+
+static inline bool is_fixnum(lisp_value v) { return (v & 1u) != 0; }
+static inline bool is_imm_char(lisp_value v) { return (v & 3u) == 2u; }
+static inline bool is_heap_ptr(lisp_value v) { return (v & 3u) == 0u; }
+static inline bool is_obj(lisp_value v) { return (v & 7u) == 0u; }
+static inline int64_t FIXVAL(lisp_value v) { return (int64_t)v >> 1; }
+static inline uint32_t CHARVAL(lisp_value v) { return (uint32_t)(v >> 2); }
+
 #define OBJ(v) ((struct lisp_obj *)(uintptr_t)(v))
-#define TYPE(v) (OBJ(v)->type)
 #define PTR(v, t) ((struct t *)(uintptr_t)(v))
 #define VAL(p) ((lisp_value)(uintptr_t)(p))
+#define CONS_TAG 4u
+#define CONS_PTR(v) ((struct lisp_cons *)((uintptr_t)(v) - CONS_TAG))
+#define CONS_VAL(p) ((lisp_value)(uintptr_t)(p) + CONS_TAG)
+
+static inline uint8_t value_type(lisp_value v)
+{
+    if (v & 1u) return LT_INT;
+    if (v & 2u) return LT_CHAR;
+    if (v & 4u) return LT_CONS;
+    return OBJ(v)->type;
+}
+#define TYPE(v) value_type(v)
 
 #define NIL_VAL VAL(lisp.sym_nil)
 #define T_VAL VAL(lisp.sym_t)
 
-#define CAR(v) (PTR(v, lisp_cons)->car)
-#define CDR(v) (PTR(v, lisp_cons)->cdr)
+#define CAR(v) (CONS_PTR(v)->car)
+#define CDR(v) (CONS_PTR(v)->cdr)
 
 #define LIST1(a) lisp_cons((a), NIL_VAL)
 #define LIST2(a, b) lisp_cons((a), lisp_cons((b), NIL_VAL))
 #define LIST3(a, b, c) lisp_cons((a), lisp_cons((b), lisp_cons((c), NIL_VAL)))
 #define LIST4(a, b, c, d) lisp_cons((a), lisp_cons((b), lisp_cons((c), lisp_cons((d), NIL_VAL))))
 
+static inline bool obj_is(lisp_value v, uint8_t t) { return is_obj(v) && OBJ(v)->type == t; }
 static inline bool nilp(lisp_value v) { return v == NIL_VAL; }
-static inline bool consp(lisp_value v) { return TYPE(v) == LT_CONS; }
-static inline bool symbolp(lisp_value v) { return TYPE(v) == LT_SYMBOL; }
-static inline bool intp(lisp_value v) { return TYPE(v) == LT_INT; }
-static inline bool doublep(lisp_value v) { return TYPE(v) == LT_DOUBLE; }
-static inline bool ratiop(lisp_value v) { return TYPE(v) == LT_RATIO; }
+static inline bool consp(lisp_value v) { return (v & 7u) == CONS_TAG; }
+static inline bool symbolp(lisp_value v) { return obj_is(v, LT_SYMBOL); }
+static inline bool intp(lisp_value v) { return is_fixnum(v) || obj_is(v, LT_INT); }
+static inline bool doublep(lisp_value v) { return obj_is(v, LT_DOUBLE); }
+static inline bool ratiop(lisp_value v) { return obj_is(v, LT_RATIO); }
 static inline bool numberp(lisp_value v) {
-    uint8_t t = TYPE(v);
+    if (is_fixnum(v)) return true;
+    if (!is_obj(v)) return false;
+    uint8_t t = OBJ(v)->type;
     return t == LT_INT || t == LT_RATIO || t == LT_DOUBLE;
 }
-static inline bool stringp(lisp_value v) { return TYPE(v) == LT_STRING; }
-static inline bool charp(lisp_value v) { return TYPE(v) == LT_CHAR; }
-static inline bool functionp(lisp_value v) { return TYPE(v) == LT_FUNCTION; }
+static inline bool stringp(lisp_value v) { return obj_is(v, LT_STRING); }
+static inline bool charp(lisp_value v) { return is_imm_char(v); }
+static inline bool functionp(lisp_value v) { return obj_is(v, LT_FUNCTION); }
 static inline struct lisp_symbol *SYM(lisp_value v) { return PTR(v, lisp_symbol); }
-static inline int64_t INTVAL(lisp_value v) { return PTR(v, lisp_int)->value; }
+static inline int64_t INTVAL(lisp_value v) { return is_fixnum(v) ? FIXVAL(v) : PTR(v, lisp_int)->value; }
 static inline double DBLVAL(lisp_value v) { return PTR(v, lisp_double)->value; }
 static inline bool truthy(lisp_value v) { return v != NIL_VAL; }
 static inline lisp_value truth(bool b) { return b ? T_VAL : NIL_VAL; }
-
 static inline void mv_return1(lisp_value v)
 {
     lisp.mv[0] = v;
@@ -441,11 +432,9 @@ void buf_puts(struct lisp_buf *buf, const char *s);
 void buf_putn(struct lisp_buf *buf, const char *s, size_t n);
 void buf_printf(struct lisp_buf *buf, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-void *heap_alloc_raw(size_t bytes);
 void *heap_alloc_in(struct lisp_region *region, size_t bytes);
 void *heap_alloc(size_t bytes);
 struct lisp_region *heap_current_region(void);
-void heap_set_region(struct lisp_region *region);
 void region_reset(struct lisp_region *region);
 void region_destroy(struct lisp_region *region);
 struct lisp_region *region_new(int kind, const char *name, uint32_t package);
@@ -456,7 +445,6 @@ lisp_value heap_copy_into(lisp_value value, struct lisp_region *dst);
 bool heap_appendable(struct lisp_region *region);
 struct lisp_region *heap_region_of(const void *ptr);
 lisp_value heap_store(const void *container, lisp_value value);
-uint64_t heap_region_used(struct lisp_region *region);
 void heap_arena_reset(void);
 void heap_reclaim_dropped(void);
 void heap_reset_blocks(void);
@@ -465,7 +453,6 @@ void heap_shutdown(void);
 _Noreturn void lisp_oom(void);
 lisp_value lisp_keep(lisp_value value);
 void lisp_release(lisp_value value);
-lisp_value lisp_frame_alloc(struct lisp_frame *parent, uint32_t count);
 lisp_value *lisp_upvals_alloc(struct lisp_region *region, uint32_t count);
 uint64_t lisp_now_ns(void);
 uint64_t lisp_cpu_ns(void);
@@ -478,21 +465,14 @@ bool symbol_is_keyword(lisp_value v);
 uint32_t package_find(const char *name);
 uint32_t package_find_or_create(const char *name);
 void package_drop(uint32_t package);
-void symbol_make_visible(struct lisp_symbol *sym);
 void symbol_make_special(struct lisp_symbol *sym);
 void symbol_defun(struct lisp_symbol *sym, lisp_value fn);
-void symbol_set_global(struct lisp_symbol *sym, lisp_value value);
-lisp_value symbol_global(struct lisp_symbol *sym);
 void lisp_register_builtin(const char *name, lisp_primitive fn, int min_args, int max_args);
 void lisp_register_internal(const char *name, lisp_primitive fn, int min_args, int max_args);
 void lisp_register_special(const char *name, int id);
-uint32_t lisp_current_package(void);
 void lisp_set_current_package(uint32_t pkg);
 
-struct lisp_frame *frame_new(struct lisp_frame *parent, uint32_t count);
-lisp_value *frame_slot(struct lisp_frame *frame, lisp_value sym, int kind);
-struct lisp_frame *frame_parent(struct lisp_frame *frame);
-lisp_value make_closure(lisp_value params, lisp_value body, struct lisp_frame *env, lisp_value name);
+lisp_value make_closure(lisp_value params, lisp_value body, lisp_value name);
 lisp_value make_builtin(lisp_primitive fn, const char *name, int min_args, int max_args);
 lisp_value apply_function(lisp_value fn, int argc, lisp_value *argv);
 lisp_value apply_closure(struct lisp_function *fn, int argc, lisp_value *argv);
@@ -516,7 +496,6 @@ static inline lisp_value apply_fast(lisp_value fn, int argc, lisp_value *argv)
     }
     return apply_function(fn, argc, argv);
 }
-void lisp_closure_info(struct lisp_function *fn);
 void lisp_compile_closure(struct lisp_function *fn);
 void lisp_compile_cleanup(int target_ctl);
 lisp_value lisp_vm_apply(struct lisp_function *fn, int argc, lisp_value *argv);
@@ -528,52 +507,33 @@ void lisp_vm_sp_set(uint32_t sp);
 uint32_t lisp_vm_fp_get(void);
 void lisp_vm_fp_set(uint32_t fp);
 lisp_value lisp_vm_current_name(void);
+void lisp_vm_init(void);
 void lisp_vm_reset(void);
-lisp_value lisp_eval_cached(lisp_value form, struct lisp_frame *env);
-void lisp_forget_forms(struct lisp_region *region);
+void lisp_vm_shutdown(void);
+lisp_value lisp_eval_compiled(lisp_value form);
+lisp_value eval_defun_form(lisp_value name, lisp_value fn, bool is_macro);
+lisp_value eval_defvar_form(lisp_value name, lisp_value val, bool force);
+lisp_value eval_in_package(lisp_value target);
+lisp_value eval_define_extension_call(lisp_value name, lisp_value reads, lisp_value state, lisp_value fn, lisp_value admission);
 static inline void lisp_mark_builtin_redefined(struct lisp_symbol *sym) {
     if (sym && TYPE(sym->function) == LT_FUNCTION && PTR(sym->function, lisp_function)->kind == FN_BUILTIN)
         lisp.builtin_redefined++;
 }
-lisp_value variable_value(lisp_value sym, struct lisp_frame *env);
-void set_variable(lisp_value sym, lisp_value value, struct lisp_frame *env);
-lisp_value function_value(lisp_value sym, struct lisp_frame *env, bool *found);
+lisp_value variable_value(lisp_value sym);
+void set_variable(lisp_value sym, lisp_value value);
 void restore_dynamic_to(int ctl_index);
 lisp_value eval_unwind_thunk(lisp_value body_fn, lisp_value cleanup_fn);
 lisp_value eval_ignore_errors_thunk(lisp_value body_fn);
 lisp_value eval_handler_case_thunk(lisp_value body_fn, lisp_value handler_fn);
 lisp_value eval_block_thunk(lisp_value name, lisp_value body_fn);
 
-enum place_kind { PLACE_VAR, PLACE_GETF, PLACE_CDR, PLACE_NTH, PLACE_GETHASH, PLACE_VALUE };
-
-struct lisp_place {
-    int kind;
-    lisp_value sym;
-    lisp_value container;
-    lisp_value key;
-    int64_t index;
-    struct lisp_frame *env;
-    lisp_value parent_form;
-    lisp_value value;
-};
-
-void eval_place(lisp_value form, struct lisp_frame *env, struct lisp_place *place);
-lisp_value place_get(struct lisp_place *place);
-void place_set(struct lisp_place *place, lisp_value value);
-bool lisp_type_check(lisp_value value, lisp_value type, struct lisp_frame *env);
-bool lisp_place_head(lisp_value head);
+bool lisp_type_check(lisp_value value, lisp_value type);
 bool case_match(lisp_value key, lisp_value spec);
-lisp_value eval(lisp_value form, struct lisp_frame *env);
-lisp_value eval_progn(lisp_value body, struct lisp_frame *env);
-lisp_value eval_body(lisp_value body, struct lisp_frame *env);
-void eval_bind_lambda(struct lisp_frame *frame, lisp_value params, int argc, lisp_value *argv);
-void destructure_bind(struct lisp_frame *frame, lisp_value pattern, lisp_value value);
-uint32_t pattern_slot_count(lisp_value pattern);
+lisp_value eval(lisp_value form);
 _Noreturn void throw_error_value(lisp_value condition);
 _Noreturn void throw_return(lisp_value name, int count, lisp_value *values);
 lisp_value make_condition(const char *message);
 lisp_value condition_message(lisp_value condition);
-void frame_bind(struct lisp_frame *frame, uint32_t index, lisp_value sym, lisp_value value, int kind);
 int push_ctl(int kind);
 void pop_ctl(int index);
 _Noreturn void unwind_to(int index);
@@ -586,13 +546,9 @@ lisp_value lisp_escape_condition(void);
 const lisp_value *lisp_escape_values_ptr(void);
 void lisp_signal_error(const char *msg);
 void lisp_set_error_location(const char *file, int line);
-const char *lisp_source_file(void);
-int lisp_source_line(void);
 void lisp_clear_location(void);
 bool lisp_loading(void);
-void lisp_enter_call(void);
-void lisp_leave_call(void);
-lisp_value lisp_analyse_and_eval(lisp_value form, struct lisp_frame *env);
+lisp_value lisp_analyse_and_eval(lisp_value form);
 void lisp_analyse_form(lisp_value form, lisp_value file_functions, lisp_value file_variables);
 
 struct kw {
@@ -687,7 +643,6 @@ struct loop_plan {
 
 bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail);
 void loop_analyse(struct lisp_actx *ctx, lisp_value clauses);
-lisp_value read_token_symbol(const char *name, size_t len, bool keyword, bool uninterned);
 
 struct lisp_reader {
     const char *text;
@@ -711,11 +666,16 @@ void print_double(struct lisp_buf *buf, double value);
 void print_integer(struct lisp_buf *buf, int64_t value);
 
 lisp_value cons(lisp_value car, lisp_value cdr);
-void lisp_init_small_ints(void);
-lisp_value make_int(int64_t v);
+lisp_value make_int_boxed(int64_t v);
+static inline lisp_value make_int(int64_t v)
+{
+    if (v >= LISP_FIXNUM_MIN && v <= LISP_FIXNUM_MAX)
+        return MAKE_FIXNUM(v);
+    return make_int_boxed(v);
+}
 lisp_value make_ratio(int64_t num, int64_t den);
 lisp_value make_double(double v);
-lisp_value make_char(uint32_t cp);
+static inline lisp_value make_char(uint32_t cp) { return MAKE_CHAR(cp); }
 lisp_value make_string_len(const char *data, size_t len);
 lisp_value make_string_raw(const char *data, size_t bytes, uint32_t cp_len);
 lisp_value make_hashtable(lisp_value test);
@@ -723,7 +683,6 @@ lisp_value make_condition_obj(const char *message);
 bool equal_value(lisp_value a, lisp_value b);
 bool hash_table_match(lisp_value table, lisp_value a, lisp_value b);
 bool eql_value(lisp_value a, lisp_value b);
-bool lisp_is_true(lisp_value v);
 int64_t require_int(lisp_value v, const char *what);
 lisp_value require_number(lisp_value v, const char *what);
 const char *require_string(lisp_value v, size_t *len, const char *what);
@@ -738,8 +697,6 @@ lisp_value list_nth(lisp_value list, int64_t n);
 lisp_value list_nthcdr(lisp_value list, int64_t n);
 lisp_value list_last(lisp_value list);
 int64_t list_count(lisp_value list);
-void mv_reset(lisp_value primary);
-lisp_value mv_first(void);
 void mv_return2(lisp_value a, lisp_value b);
 lisp_value number_add(lisp_value a, lisp_value b);
 lisp_value number_sub(lisp_value a, lisp_value b);
@@ -753,243 +710,105 @@ uint32_t utf8_decode(const char *s, size_t len, size_t *advance);
 size_t utf8_encode(uint32_t cp, char *out);
 uint32_t utf8_strlen(const char *s, size_t len);
 uint32_t string_char_at(lisp_value str, uint32_t index);
-lisp_value string_subseq(lisp_value str, uint32_t start, uint32_t end);
 lisp_value string_from_range(lisp_value str, uint32_t start, uint32_t end);
-bool string_equal_to(lisp_value a, lisp_value b);
 lisp_value string_concat(int count, lisp_value *items);
-lisp_value builtin_values(int argc, lisp_value *argv);
-lisp_value builtin_error(int argc, lisp_value *argv);
-lisp_value builtin_funcall(int argc, lisp_value *argv);
+#define LISP_PRIMITIVES(B, I, S, H) \
+    B("CAR", car, 1, 1) B("CDR", cdr, 1, 1) B("CDDR", cddr, 1, 1) B("CAAR", caar, 1, 1) B("CDAR", cdar, 1, 1) \
+    B("SIXTH", sixth, 1, 1) B("FIRST", first, 1, 1) B("SECOND", second, 1, 1) B("THIRD", third, 1, 1) \
+    B("FOURTH", fourth, 1, 1) B("FIFTH", fifth, 1, 1) B("REST", rest, 1, 1) B("NTH", nth, 2, 2) \
+    B("NTHCDR", nthcdr, 2, 2) B("LAST", last, 1, 2) B("LIST", list, 0, -1) B("LIST*", list_star, 0, -1) \
+    B("CONS", cons, 2, 2) B("ACONS", acons, 3, 3) B("APPEND", append, 0, -1) B("COPY-LIST", copy_list, 1, 1) \
+    B("COPY-SEQ", copy_seq, 1, 1) B("REVERSE", reverse, 1, 1) B("NREVERSE", nreverse, 1, 1) \
+    B("LENGTH", length, 1, 1) B("MAKE-LIST", make_list, 1, -1) B("GETF", getf, 2, 3) B("MEMBER", member, 2, -1) \
+    B("ASSOC", assoc, 2, -1) B("MAPCAR", mapcar, 2, -1) B("MAPC", mapc, 2, -1) B("MAPCAN", mapcan, 2, -1) \
+    B("APPLY", apply, 2, -1) B("FUNCALL", funcall, 1, -1) B("REDUCE", reduce, 2, -1) B("REMOVE", remove, 2, -1) \
+    B("REMOVE-IF", remove_if, 2, -1) B("REMOVE-IF-NOT", remove_if_not, 2, -1) B("DELETE", delete, 2, -1) \
+    B("DELETE-IF", delete_if, 2, -1) B("REMOVE-DUPLICATES", remove_duplicates, 1, -1) B("FIND", find, 2, -1) \
+    B("FIND-IF", find_if, 2, -1) B("POSITION", position, 2, -1) B("POSITION-IF", position_if, 2, -1) \
+    B("SOME", some, 2, -1) B("EVERY", every, 2, -1) B("NOTANY", notany, 2, -1) B("COUNT-IF", count_if, 2, -1) \
+    B("SET-DIFFERENCE", set_difference, 2, -1) B("INTERSECTION", intersection, 2, -1) B("UNION", union, 2, -1) \
+    B("SUBSETP", subsetp, 2, -1) B("ADJOIN", adjoin, 2, -1) B("NCONC", nconc, 0, -1) \
+    B("COPY-TREE", copy_tree, 1, 1) B("SORT", sort, 2, -1) B("STABLE-SORT", stable_sort, 2, -1) \
+    B("SUBSEQ", subseq, 2, 3) B("SUBSTITUTE", substitute, 3, -1) B("SEARCH", search, 2, -1) B("MAP", map, 3, 3) \
+    B("NULL", null, 1, 1) B("NOT", not, 1, 1) B("LISTP", listp, 1, 1) B("CONSP", consp, 1, 1) \
+    B("STRINGP", stringp, 1, 1) B("INTEGERP", integerp, 1, 1) B("REALP", realp, 1, 1) B("ZEROP", zerop, 1, 1) \
+    B("PLUSP", plusp, 1, 1) B("MINUSP", minusp, 1, 1) B("EVENP", evenp, 1, 1) B("ODDP", oddp, 1, 1) \
+    B("DIGIT-CHAR-P", digit_char_p, 1, 2) B("KEYWORDP", keywordp, 1, 1) B("SYMBOLP", symbolp, 1, 1) \
+    B("FUNCTIONP", functionp, 1, 1) B("NUMBERP", numberp, 1, 1) B("FLOATP", floatp, 1, 1) \
+    B("RATIONALP", rationalp, 1, 1) B("CHARACTERP", characterp, 1, 1) B("VECTORP", vectorp, 1, 1) \
+    B("FBOUNDP", fboundp, 1, 1) B("BOUNDP", boundp, 1, 1) B("SYMBOL-VALUE", symbol_value, 1, 1) \
+    B("SYMBOL-FUNCTION", symbol_function, 1, 1) B("TYPEP", typep, 2, 2) B("+", add, 0, -1) B("-", sub, 1, -1) \
+    B("*", mul, 0, -1) B("/", div, 1, -1) B("1+", one_plus, 1, 1) B("1-", one_minus, 1, 1) B("=", num_eq, 1, -1) \
+    B("/=", num_ne, 1, -1) B("<", lt, 1, -1) B(">", gt, 1, -1) B("<=", le, 1, -1) B(">=", ge, 1, -1) \
+    B("MIN", min, 1, -1) B("MAX", max, 1, -1) B("ABS", abs, 1, 1) B("MOD", mod, 2, 2) B("FLOOR", floor, 1, 2) \
+    B("CEILING", ceiling, 1, 2) B("ROUND", round, 1, 2) B("TRUNCATE", truncate, 1, 2) B("FLOAT", float, 1, 2) \
+    B("COERCE", coerce, 2, 2) B("SQRT", sqrt, 1, 1) I("%SPRING", spring, 6, 6) B("SIN", sin, 1, 1) \
+    B("COS", cos, 1, 1) B("TANH", tanh, 1, 1) B("COSH", cosh, 1, 1) B("ACOSH", acosh, 1, 1) \
+    B("EXPT", expt, 2, 2) B("LOGTEST", logtest, 2, 2) B("LDB", ldb, 2, 2) B("BYTE", byte, 2, 2) \
+    B("LOGAND", logand, 0, -1) B("LOGANDC2", logandc2, 2, 2) B("LOGXOR", logxor, 0, -1) \
+    B("LOGNOT", lognot, 1, 1) B("LOGIOR", logior, 0, -1) B("ASH", ash, 2, 2) B("SIGNUM", signum, 1, 1) \
+    B("RANDOM", random, 1, 1) B("GET-INTERNAL-REAL-TIME", get_internal_time, 0, 0) \
+    B("%FINITE-P", finite_p, 1, 1) B("CHAR", char, 2, 2) B("CHAR=", char_eq, 2, -1) B("CHAR<", char_lt, 2, -1) \
+    B("CHAR-CODE", char_code, 1, 1) B("CODE-CHAR", code_char, 1, 1) B("ALPHA-CHAR-P", alpha_char_p, 1, 1) \
+    B("ALPHANUMERICP", alphanumericp, 1, 1) B("CHAR-UPCASE", char_upcase, 1, 1) B("STRING", string_impl, 1, 1) \
+    B("STRING=", string_eq, 2, -1) B("STRING-EQUAL", string_equal, 2, -1) B("STRING<", string_lt, 2, 2) \
+    B("STRING>", string_gt, 2, 2) B("STRING<=", string_le, 2, 2) B("STRING-UPCASE", string_upcase, 1, 1) \
+    B("STRING-DOWNCASE", string_downcase, 1, 1) B("STRING-TRIM", string_trim, 2, 2) \
+    B("STRING-PREFIX-P", string_prefix_p, 2, 2) B("STRING-SUFFIX-P", string_suffix_p, 2, 2) \
+    B("CONCATENATE", concatenate, 1, -1) B("MAKE-STRING", make_string, 1, -1) \
+    B("PARSE-INTEGER", parse_integer, 1, -1) B("PARSE-NUMBER", parse_number, 1, 1) \
+    B("READ-FROM-STRING", read_from_string, 1, -1) B("INTERN", intern, 1, 2) B("SYMBOL-NAME", symbol_name, 1, 1) \
+    B("GENSYM", gensym, 0, 1) B("FORMAT", format, 2, -1) B("PRINC-TO-STRING", princ_to_string, 1, 1) \
+    B("PRIN1-TO-STRING", prin1_to_string, 1, 1) B("WRITE-TO-STRING", write_to_string, 1, 1) B("EQ", eq, 2, 2) \
+    B("EQL", eql, 2, 2) B("EQUAL", equal, 2, 2) B("VALUES", values, 0, -1) B("ERROR", error, 1, -1) \
+    B("MAKE-HASH-TABLE", make_hash_table, 0, -1) B("GETHASH", gethash, 2, 3) B("REMHASH", remhash, 2, 2) \
+    B("CLRHASH", clrhash, 1, 1) B("HASH-TABLE-COUNT", hash_count, 1, 1) B("MAPHASH", maphash, 2, 2) \
+    I("%KEEP", keep, 1, 1) I("%R", runtime_read, 1, 1) I("%LIMIT", limit, 1, 1) \
+    I("%COMMAND-NAME-P", command_name_p, 1, 1) I("%CHANGED-KEYS", changed_keys, 3, 3) \
+    I("%EFFECTS-OF-KIND", effects_of_kind, 2, 2) I("%SAME-ELEMENTS-P", same_elements_p, 2, 2) \
+    I("%CONSTRUCTION-HASH", construction_hash, 1, 1) I("%CONSTRUCTION-FIND", construction_find, 2, 2) \
+    I("%CONSTRUCTION-COPY", construction_copy, 1, 1) B("COPY-DATA", copy_data, 1, 1) \
+    I("%R!", runtime_write, 2, 2) I("%PERSIST-STATE", persist_state, 0, 0) B("CANONICAL-UI", canonical_ui, 1, 1) \
+    B("UI", ui, 1, -1) I("%UI-LIST", ui_list, 3, 3) I("%UI-PROPERTIES", ui_properties, 2, 2) \
+    I("%UI-LENGTH", ui_length, 1, 3) I("%UI-STRING", ui_string, 2, 3) I("%UI-KEY", ui_key, 1, 2) \
+    I("%UI-EDGES", ui_edges, 1, 2) I("%UI-CHOICE", ui_choice, 2, 2) I("%UI-COLOR", ui_color, 1, 2) \
+    I("%UI-DEFAULT", ui_default, 2, 2) I("%DOUBLE-FLOAT", double_float, 1, 1) \
+    I("%FINITE-REAL-P", finite_real_p, 1, 1) I("%FINITE-FLOAT-P", finite_float_p, 1, 1) \
+    H(lisp_runtime_symbols_init) H(lisp_ui_init) I("%RELEASE", release, 1, 1) \
+    I("%CONDITION-MESSAGE", condition_message, 1, 1) I("%WITH-LIMITS", with_limits, 3, 3) \
+    I("%BUDGET-FAILURES", budget_failures, 0, 0) I("%WITH-HELD-CLOCK", with_held_clock, 1, 1) \
+    I("%LOAD-SOURCE", load_source, 3, 3) I("%DROP-PACKAGE", drop_package, 1, 1) I("%EXPORT", export, 1, 1) \
+    I("%READ-SOURCE", read_source, 2, 2) I("%SYMBOL-DEFINITION", symbol_definition, 1, 1) \
+    I("%SYMBOL-PACKAGE-NAME", symbol_package_name, 1, 1) \
+    I("%SET-SYMBOL-DEFINITION", set_symbol_definition, 2, 2) I("%CATCH", catch, 2, 2) \
+    I("%SYMBOL-VALUE", symbol_value_cell, 1, 1) I("%SET-SYMBOL-VALUE", set_symbol_value_cell, 2, 2) \
+    I("%UNBIND-SYMBOL", unbind_symbol, 1, 1) S("QUOTE", SF_QUOTE) S("FUNCTION", SF_FUNCTION) S("IF", SF_IF) \
+    S("PROGN", SF_PROGN) S("LET", SF_LET) S("LET*", SF_LET_STAR) S("SETQ", SF_SETQ) S("FLET", SF_FLET) \
+    S("LABELS", SF_LABELS) S("LAMBDA", SF_LAMBDA) S("BLOCK", SF_BLOCK) S("RETURN-FROM", SF_RETURN_FROM) \
+    S("RETURN", SF_RETURN) S("MULTIPLE-VALUE-BIND", SF_MULTIPLE_VALUE_BIND) \
+    S("MULTIPLE-VALUE-SETQ", SF_MULTIPLE_VALUE_SETQ) S("DECLARE", SF_DECLARE) S("DECLAIM", SF_DECLAIM) \
+    S("DEFUN", SF_DEFUN) S("DEFPARAMETER", SF_DEFPARAMETER) S("DEFVAR", SF_DEFVAR) S("DEFMACRO", SF_DEFMACRO) \
+    S("IN-PACKAGE", SF_IN_PACKAGE) S("AND", SF_AND) S("OR", SF_OR) S("WHEN", SF_WHEN) S("UNLESS", SF_UNLESS) \
+    S("COND", SF_COND) S("CASE", SF_CASE) S("ECASE", SF_ECASE) S("DOLIST", SF_DOLIST) S("DOTIMES", SF_DOTIMES) \
+    S("DESTRUCTURING-BIND", SF_DESTRUCTURING_BIND) S("IGNORE-ERRORS", SF_IGNORE_ERRORS) \
+    S("HANDLER-CASE", SF_HANDLER_CASE) S("UNWIND-PROTECT", SF_UNWIND_PROTECT) S("SETF", SF_SETF) \
+    S("PUSH", SF_PUSH) S("PUSHNEW", SF_PUSHNEW) S("POP", SF_POP) S("INCF", SF_INCF) S("DECF", SF_DECF) \
+    S("ROTATEF", SF_ROTATEF) S("LOOP", SF_LOOP) S("DEFINE-EXTENSION", SF_DEFINE_EXTENSION) S("EVAL", SF_EVAL) \
+    S("QUASIQUOTE", SF_QUASIQUOTE) S("MULTIPLE-VALUE-LIST", SF_MULTIPLE_VALUE_LIST) S("PROG1", SF_PROG1) \
+    S("CHECK-TYPE", SF_CHECK_TYPE) H(lisp_eval_symbols_init)
+#define LISP_PROTO(n, f, a, b) lisp_value builtin_##f(int argc, lisp_value *argv);
+#define LISP_SKIP(...)
+LISP_PRIMITIVES(LISP_PROTO, LISP_PROTO, LISP_SKIP, LISP_SKIP)
 lisp_value list_to_array(lisp_value list, int *count_out);
 lisp_value keyword_get(lisp_value plist, lisp_value key, lisp_value deflt);
-bool plist_lookup(lisp_value plist, const char *name, lisp_value *out);
-lisp_value builtin_format(int argc, lisp_value *argv);
-lisp_value builtin_apply(int argc, lisp_value *argv);
-lisp_value builtin_mapcar(int argc, lisp_value *argv);
-lisp_value builtin_remove(int argc, lisp_value *argv);
-lisp_value builtin_find(int argc, lisp_value *argv);
-lisp_value builtin_position(int argc, lisp_value *argv);
-lisp_value builtin_sort(int argc, lisp_value *argv);
-lisp_value builtin_make_hash_table(int argc, lisp_value *argv);
-lisp_value builtin_gethash(int argc, lisp_value *argv);
-lisp_value builtin_parse_integer(int argc, lisp_value *argv);
-lisp_value builtin_read_from_string(int argc, lisp_value *argv);
-lisp_value builtin_intern(int argc, lisp_value *argv);
-lisp_value builtin_coerce(int argc, lisp_value *argv);
-lisp_value builtin_typep(int argc, lisp_value *argv);
-lisp_value builtin_floor(int argc, lisp_value *argv);
-lisp_value builtin_ceiling(int argc, lisp_value *argv);
-lisp_value builtin_round(int argc, lisp_value *argv);
-lisp_value builtin_truncate(int argc, lisp_value *argv);
-lisp_value builtin_values_call(int argc, lisp_value *argv);
-lisp_value builtin_char(int argc, lisp_value *argv);
-lisp_value builtin_char_eq(int argc, lisp_value *argv);
-lisp_value builtin_char_lt(int argc, lisp_value *argv);
-lisp_value builtin_char_code(int argc, lisp_value *argv);
-lisp_value builtin_code_char(int argc, lisp_value *argv);
 lisp_value builtin_string(lisp_value *argv, int argc);
-lisp_value builtin_string_eq(int argc, lisp_value *argv);
-lisp_value builtin_string_equal(int argc, lisp_value *argv);
-lisp_value builtin_string_lt(int argc, lisp_value *argv);
-lisp_value builtin_string_gt(int argc, lisp_value *argv);
-lisp_value builtin_string_le(int argc, lisp_value *argv);
-lisp_value builtin_string_upcase(int argc, lisp_value *argv);
-lisp_value builtin_string_downcase(int argc, lisp_value *argv);
-lisp_value builtin_string_trim(int argc, lisp_value *argv);
-lisp_value builtin_concatenate(int argc, lisp_value *argv);
-lisp_value builtin_make_string(int argc, lisp_value *argv);
-lisp_value builtin_search(int argc, lisp_value *argv);
-lisp_value builtin_subseq(int argc, lisp_value *argv);
-lisp_value builtin_map(int argc, lisp_value *argv);
-lisp_value builtin_substitute(int argc, lisp_value *argv);
-lisp_value builtin_write_to_string(int argc, lisp_value *argv);
-lisp_value builtin_prin1_to_string(int argc, lisp_value *argv);
-lisp_value builtin_princ_to_string(int argc, lisp_value *argv);
-lisp_value builtin_symbol_name(int argc, lisp_value *argv);
-lisp_value builtin_gensym(int argc, lisp_value *argv);
-lisp_value builtin_eq(int argc, lisp_value *argv);
-lisp_value builtin_eql(int argc, lisp_value *argv);
-lisp_value builtin_equal(int argc, lisp_value *argv);
-lisp_value builtin_listp(int argc, lisp_value *argv);
-lisp_value builtin_null(int argc, lisp_value *argv);
-lisp_value builtin_not(int argc, lisp_value *argv);
-lisp_value builtin_consp(int argc, lisp_value *argv);
-lisp_value builtin_stringp(int argc, lisp_value *argv);
-lisp_value builtin_integerp(int argc, lisp_value *argv);
-lisp_value builtin_realp(int argc, lisp_value *argv);
-lisp_value builtin_numberp(int argc, lisp_value *argv);
-lisp_value builtin_floatp(int argc, lisp_value *argv);
-lisp_value builtin_rationalp(int argc, lisp_value *argv);
-lisp_value builtin_characterp(int argc, lisp_value *argv);
-lisp_value builtin_symbolp(int argc, lisp_value *argv);
-lisp_value builtin_keywordp(int argc, lisp_value *argv);
-lisp_value builtin_functionp(int argc, lisp_value *argv);
-lisp_value builtin_vectorp(int argc, lisp_value *argv);
-lisp_value builtin_fboundp(int argc, lisp_value *argv);
-lisp_value builtin_boundp(int argc, lisp_value *argv);
-lisp_value builtin_symbol_value(int argc, lisp_value *argv);
-lisp_value builtin_symbol_function(int argc, lisp_value *argv);
-lisp_value builtin_add(int argc, lisp_value *argv);
-lisp_value builtin_sub(int argc, lisp_value *argv);
-lisp_value builtin_mul(int argc, lisp_value *argv);
-lisp_value builtin_div(int argc, lisp_value *argv);
-lisp_value builtin_num_eq(int argc, lisp_value *argv);
-lisp_value builtin_num_ne(int argc, lisp_value *argv);
-lisp_value builtin_lt(int argc, lisp_value *argv);
-lisp_value builtin_gt(int argc, lisp_value *argv);
-lisp_value builtin_le(int argc, lisp_value *argv);
-lisp_value builtin_ge(int argc, lisp_value *argv);
-lisp_value builtin_min(int argc, lisp_value *argv);
-lisp_value builtin_max(int argc, lisp_value *argv);
-lisp_value builtin_abs(int argc, lisp_value *argv);
-lisp_value builtin_mod(int argc, lisp_value *argv);
-lisp_value builtin_one_plus(int argc, lisp_value *argv);
-lisp_value builtin_one_minus(int argc, lisp_value *argv);
-lisp_value builtin_zerop(int argc, lisp_value *argv);
-lisp_value builtin_plusp(int argc, lisp_value *argv);
-lisp_value builtin_minusp(int argc, lisp_value *argv);
-lisp_value builtin_evenp(int argc, lisp_value *argv);
-lisp_value builtin_oddp(int argc, lisp_value *argv);
-lisp_value builtin_signum(int argc, lisp_value *argv);
-lisp_value builtin_logand(int argc, lisp_value *argv);
-lisp_value builtin_logior(int argc, lisp_value *argv);
-lisp_value builtin_logandc2(int argc, lisp_value *argv);
-lisp_value builtin_logxor(int argc, lisp_value *argv);
-lisp_value builtin_lognot(int argc, lisp_value *argv);
-lisp_value builtin_logtest(int argc, lisp_value *argv);
-lisp_value builtin_ash(int argc, lisp_value *argv);
-lisp_value builtin_float(int argc, lisp_value *argv);
-lisp_value builtin_sqrt(int argc, lisp_value *argv);
-lisp_value builtin_spring(int argc, lisp_value *argv);
-lisp_value builtin_sin(int argc, lisp_value *argv);
-lisp_value builtin_cos(int argc, lisp_value *argv);
-lisp_value builtin_tanh(int argc, lisp_value *argv);
-lisp_value builtin_cosh(int argc, lisp_value *argv);
-lisp_value builtin_acosh(int argc, lisp_value *argv);
-lisp_value builtin_expt(int argc, lisp_value *argv);
-lisp_value builtin_random(int argc, lisp_value *argv);
-lisp_value builtin_get_internal_time(int argc, lisp_value *argv);
-lisp_value builtin_with_held_clock(int argc, lisp_value *argv);
-lisp_value builtin_finite_p(int argc, lisp_value *argv);
-lisp_value builtin_length(int argc, lisp_value *argv);
-lisp_value builtin_char_pred(int argc, lisp_value *argv);
-lisp_value builtin_alpha_char_p(int argc, lisp_value *argv);
-lisp_value builtin_alphanumericp(int argc, lisp_value *argv);
-lisp_value builtin_digit_char_p(int argc, lisp_value *argv);
-lisp_value builtin_char_upcase(int argc, lisp_value *argv);
-lisp_value builtin_string_prefix_p(int argc, lisp_value *argv);
-lisp_value builtin_string_suffix_p(int argc, lisp_value *argv);
 _Noreturn void lisp_fail_format(const char *control, int argc, lisp_value *argv);
 void lisp_runtime_symbols_init(void);
 void lisp_eval_symbols_init(void);
 void lisp_ui_init(void);
-lisp_value builtin_canonical_ui(int argc, lisp_value *argv);
-lisp_value builtin_ui(int argc, lisp_value *argv);
-lisp_value builtin_ui_list(int argc, lisp_value *argv);
-lisp_value builtin_ui_properties(int argc, lisp_value *argv);
-lisp_value builtin_ui_length(int argc, lisp_value *argv);
-lisp_value builtin_ui_string(int argc, lisp_value *argv);
-lisp_value builtin_ui_key(int argc, lisp_value *argv);
-lisp_value builtin_ui_edges(int argc, lisp_value *argv);
-lisp_value builtin_ui_choice(int argc, lisp_value *argv);
-lisp_value builtin_ui_color(int argc, lisp_value *argv);
-lisp_value builtin_ui_default(int argc, lisp_value *argv);
-lisp_value builtin_double_float(int argc, lisp_value *argv);
-lisp_value builtin_finite_real_p(int argc, lisp_value *argv);
-lisp_value builtin_finite_float_p(int argc, lisp_value *argv);
-lisp_value builtin_copy_data(int argc, lisp_value *argv);
-lisp_value builtin_runtime_read(int argc, lisp_value *argv);
-lisp_value builtin_limit(int argc, lisp_value *argv);
-lisp_value builtin_command_name_p(int argc, lisp_value *argv);
-lisp_value builtin_changed_keys(int argc, lisp_value *argv);
 bool lisp_kw_direct_test(lisp_value fn, lisp_value a, lisp_value b, bool *result);
-lisp_value builtin_effects_of_kind(int argc, lisp_value *argv);
-lisp_value builtin_same_elements_p(int argc, lisp_value *argv);
-lisp_value builtin_construction_hash(int argc, lisp_value *argv);
-lisp_value builtin_construction_find(int argc, lisp_value *argv);
-lisp_value builtin_construction_copy(int argc, lisp_value *argv);
-lisp_value builtin_runtime_write(int argc, lisp_value *argv);
-lisp_value builtin_persist_state(int argc, lisp_value *argv);
-lisp_value builtin_keep(int argc, lisp_value *argv);
-lisp_value builtin_release(int argc, lisp_value *argv);
-lisp_value builtin_condition_message(int argc, lisp_value *argv);
-lisp_value builtin_with_limits(int argc, lisp_value *argv);
-lisp_value builtin_budget_failures(int argc, lisp_value *argv);
-lisp_value builtin_load_source(int argc, lisp_value *argv);
-lisp_value builtin_drop_package(int argc, lisp_value *argv);
-lisp_value builtin_export(int argc, lisp_value *argv);
-lisp_value builtin_eval(int argc, lisp_value *argv);
-lisp_value builtin_apply_fn(int argc, lisp_value *argv);
-lisp_value builtin_maphash(int argc, lisp_value *argv);
-lisp_value builtin_remhash(int argc, lisp_value *argv);
-lisp_value builtin_clrhash(int argc, lisp_value *argv);
-lisp_value builtin_hash_count(int argc, lisp_value *argv);
-lisp_value builtin_reduce(int argc, lisp_value *argv);
-lisp_value builtin_catch(int argc, lisp_value *argv);
-lisp_value builtin_read_source(int argc, lisp_value *argv);
-lisp_value builtin_symbol_definition(int argc, lisp_value *argv);
-lisp_value builtin_symbol_package_name(int argc, lisp_value *argv);
-lisp_value builtin_set_symbol_definition(int argc, lisp_value *argv);
-lisp_value builtin_symbol_value_cell(int argc, lisp_value *argv);
-lisp_value builtin_set_symbol_value_cell(int argc, lisp_value *argv);
-lisp_value builtin_unbind_symbol(int argc, lisp_value *argv);
-lisp_value builtin_identity(int argc, lisp_value *argv);
-lisp_value builtin_cons(int argc, lisp_value *argv);
-lisp_value builtin_car(int argc, lisp_value *argv);
-lisp_value builtin_cdr(int argc, lisp_value *argv);
-lisp_value builtin_cddr(int argc, lisp_value *argv);
-lisp_value builtin_first(int argc, lisp_value *argv);
-lisp_value builtin_second(int argc, lisp_value *argv);
-lisp_value builtin_third(int argc, lisp_value *argv);
-lisp_value builtin_fourth(int argc, lisp_value *argv);
-lisp_value builtin_fifth(int argc, lisp_value *argv);
-lisp_value builtin_rest(int argc, lisp_value *argv);
-lisp_value builtin_nth(int argc, lisp_value *argv);
-lisp_value builtin_nthcdr(int argc, lisp_value *argv);
-lisp_value builtin_last(int argc, lisp_value *argv);
-lisp_value builtin_list(int argc, lisp_value *argv);
-lisp_value builtin_list_star(int argc, lisp_value *argv);
-lisp_value builtin_acons(int argc, lisp_value *argv);
-lisp_value builtin_append(int argc, lisp_value *argv);
-lisp_value builtin_copy_list(int argc, lisp_value *argv);
-lisp_value builtin_reverse(int argc, lisp_value *argv);
-lisp_value builtin_nreverse(int argc, lisp_value *argv);
-lisp_value builtin_make_list(int argc, lisp_value *argv);
-lisp_value builtin_getf(int argc, lisp_value *argv);
-lisp_value builtin_member(int argc, lisp_value *argv);
-lisp_value builtin_assoc(int argc, lisp_value *argv);
-lisp_value builtin_some(int argc, lisp_value *argv);
-lisp_value builtin_every(int argc, lisp_value *argv);
-lisp_value builtin_notany(int argc, lisp_value *argv);
-lisp_value builtin_count_if(int argc, lisp_value *argv);
-lisp_value builtin_set_difference(int argc, lisp_value *argv);
-lisp_value builtin_intersection(int argc, lisp_value *argv);
-lisp_value builtin_subsetp(int argc, lisp_value *argv);
-lisp_value builtin_adjoin(int argc, lisp_value *argv);
-lisp_value builtin_nconc(int argc, lisp_value *argv);
-lisp_value builtin_delete(int argc, lisp_value *argv);
-lisp_value builtin_delete_if(int argc, lisp_value *argv);
-lisp_value builtin_remove_duplicates(int argc, lisp_value *argv);
-lisp_value builtin_copy_tree(int argc, lisp_value *argv);
-lisp_value builtin_mapc(int argc, lisp_value *argv);
-lisp_value builtin_mapcan(int argc, lisp_value *argv);
-lisp_value builtin_find_if(int argc, lisp_value *argv);
-lisp_value builtin_position_if(int argc, lisp_value *argv);
-lisp_value builtin_parse_number(int argc, lisp_value *argv);
-lisp_value builtin_string_impl(int argc, lisp_value *argv);
-lisp_value builtin_remove_if(int argc, lisp_value *argv);
-lisp_value builtin_remove_if_not(int argc, lisp_value *argv);
-lisp_value builtin_stable_sort(int argc, lisp_value *argv);
-lisp_value builtin_caar(int argc, lisp_value *argv);
-lisp_value builtin_cdar(int argc, lisp_value *argv);
-lisp_value builtin_sixth(int argc, lisp_value *argv);
-lisp_value builtin_copy_seq(int argc, lisp_value *argv);
-lisp_value builtin_ldb(int argc, lisp_value *argv);
-lisp_value builtin_byte(int argc, lisp_value *argv);
-lisp_value builtin_union(int argc, lisp_value *argv);
 
 int init_symbols(void);
 int init_primitives(void);
-lisp_value loop_eval(lisp_value clauses, struct lisp_frame *env, const char *file);
 
 #endif

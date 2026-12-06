@@ -57,10 +57,6 @@ void loop_update_fd(struct loop_source *source, uint32_t mask) {
     if (source) source->mask = mask ? mask : WL_EVENT_READABLE;
 }
 
-void loop_set_data(struct loop_source *source, void *data) {
-    if (source) source->data = data;
-}
-
 void loop_remove(struct loop_source *source) {
     if (source) source->dead = true;
 }
@@ -77,10 +73,6 @@ void loop_timer_arm(struct loop_source *source, uint64_t delay_ms) {
     if (!source) return;
     source->armed = delay_ms != 0;
     source->due = loop_now_ms() + delay_ms;
-}
-
-void loop_request_quit(struct tomoe *server) {
-    quitting = true;
 }
 
 bool loop_quitting(void) {

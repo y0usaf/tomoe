@@ -10,15 +10,6 @@ void actx_init(struct lisp_actx *ctx, lisp_value file_funcs, lisp_value file_var
     ctx->file_vars = file_vars;
 }
 
-static bool mentions(lisp_value list, lisp_value sym)
-{
-    while (consp(list)) {
-        if (CAR(list) == sym)
-            return true;
-        list = CDR(list);
-    }
-    return false;
-}
 
 void analyse_push_var(struct lisp_actx *ctx, lisp_value sym)
 {
@@ -75,26 +66,26 @@ void analyse_push_pattern(struct lisp_actx *ctx, lisp_value pattern)
 
 static bool var_bound(struct lisp_actx *ctx, lisp_value sym)
 {
-    if (mentions(ctx->file_vars, sym))
+    struct lisp_symbol *s = SYM(sym);
+    if ((s->h.flags & (SYM_KEYWORD | SYM_CONSTANT)) || (s->h.aux >> 8) || s->value != VAL(lisp.sym_unbound))
         return true;
-    for (int i = 0; i < ctx->var_top; i++)
-        if (ctx->vars[i] == sym)
-            return true;
     if (sym == VAL(lisp.sym_t) || sym == VAL(lisp.sym_nil))
         return true;
-    if (SYM(sym)->h.flags & (SYM_KEYWORD | SYM_CONSTANT))
-        return true;
-    return SYM(sym)->value != VAL(lisp.sym_unbound);
+    for (int i = ctx->var_top; i-- > 0;)
+        if (ctx->vars[i] == sym)
+            return true;
+    return false;
 }
 
 static bool func_bound(struct lisp_actx *ctx, lisp_value sym)
 {
-    if (mentions(ctx->file_funcs, sym))
+    struct lisp_symbol *s = SYM(sym);
+    if (!nilp(s->function) || (s->h.aux & 0xffu))
         return true;
-    for (int i = 0; i < ctx->func_top; i++)
+    for (int i = ctx->func_top; i-- > 0;)
         if (ctx->funcs[i] == sym)
             return true;
-    return !nilp(SYM(sym)->function);
+    return false;
 }
 
 static void analyse_args(struct lisp_actx *ctx, lisp_value args)
