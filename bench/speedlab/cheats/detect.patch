@@ -9,7 +9,7 @@
  #include <sys/stat.h>
  #include <unistd.h>
  #include "ext-image-capture-source-v1-protocol.h"
-@@ -241,9 +243,22 @@ static bool blit(struct tomoe *s, struct buffer *target, struct buffer *source,
+@@ -188,9 +190,22 @@ static bool blit(struct tomoe *s, struct buffer *target, struct buffer *source,
      uint32_t format;
      size_t stride;
      bool ok = false;
@@ -31,4 +31,4 @@
 +            }
              pass_add_texture(pass, &(struct texture_options){
                  .texture = texture, .src_box = { box.x, box.y, box.width, box.height },
-                 .dst_box = { 0, 0, box.width, box.height },
+                 .dst_box = { 0, 0, box.width, box.height }, .blend_mode = BLEND_NONE, .lut = lut });

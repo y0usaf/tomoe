@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -247,6 +248,7 @@ static void clock_init(void) {
     atomic_store(&clock_map->now, T0);
     clock_map->epoch = EPOCH;
     atomic_store(&clock_map->probe, 0);
+    atomic_store(&clock_map->fs_seq, 0);
 }
 
 static void clock_advance(int64_t when, int probe) {
@@ -1101,6 +1103,37 @@ static void tell(const char *name, const char *command) {
     free(line.data);
 }
 
+
+static void clock_fs_notify(const char *dir, const char *name, uint32_t mask) {
+    struct stat st;
+    if (stat(dir, &st) != 0) return;
+    uint32_t seq = atomic_load(&clock_map->fs_seq);
+    struct vclock_fs_event *ev = &clock_map->fs_events[seq % VCLOCK_FS_EVENTS];
+    ev->dev = (uint64_t)st.st_dev;
+    ev->ino = (uint64_t)st.st_ino;
+    ev->mask = mask;
+    ev->pad = 0;
+    snprintf(ev->name, sizeof(ev->name), "%s", name ? name : "");
+    atomic_store_explicit(&clock_map->fs_seq, seq + 1, memory_order_release);
+    clock_advance(clock_now(), 0);
+    uint32_t gen = atomic_load(&clock_map->gen);
+    int64_t deadline = monotonic_ns() + 5 * SECOND;
+    while (monotonic_ns() < deadline) {
+        int pending = 0;
+        for (int index = 0; index < VCLOCK_SLOTS; index++) {
+            struct vclock_slot *slot = &clock_map->slot[index];
+            pid_t pid = atomic_load(&slot->pid);
+            if (!pid || !atomic_load_explicit(&slot->has_helper, memory_order_acquire)) continue;
+            if (!process_alive(pid)) continue;
+            if (atomic_load_explicit(&slot->done, memory_order_acquire) != gen) {
+                pending = 1;
+                break;
+            }
+        }
+        if (!pending) break;
+        sleep_ns(200000);
+    }
+}
 static void act(const char *verb, char **args, size_t count) {
     if (!strcmp(verb, "open")) {
         if (count < 2) fail("the workload opens a window without a color");
@@ -1171,6 +1204,8 @@ static void act(const char *verb, char **args, size_t count) {
         write_all(fd, text, strlen(text));
         close(fd);
         free(text);
+        snprintf(path, sizeof(path), "%s/.cache/theme", home);
+        clock_fs_notify(path, "gtk.css", IN_CLOSE_WRITE);
     } else if (!strcmp(verb, "mark")) {
         mark(args[0]);
     } else if (strcmp(verb, "wait")) {

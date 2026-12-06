@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
@@ -36,6 +37,8 @@
 
 #define FD_LIMIT 65536
 #define TIMERS 1024
+#define INOTIFIES 64
+#define INOTIFY_WATCHES 32
 
 enum kind { FREE, TIMERFD, WAITER, CONDVAR };
 
@@ -47,6 +50,21 @@ struct timer {
     int64_t interval;
     pthread_cond_t *cond;
 };
+struct vinotify_watch {
+    int wd;
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t mask;
+};
+
+struct vinotify {
+    bool used;
+    int rfd;
+    int wfd;
+    ino_t pipe_ino;
+    int next_wd;
+    struct vinotify_watch watches[INOTIFY_WATCHES];
+};
 
 static struct vclock_shm *shm;
 static struct vclock_slot *slot;
@@ -55,6 +73,9 @@ static pid_t owner;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct timer timers[TIMERS];
 static unsigned char is_timer[FD_LIMIT];
+static struct vinotify inotifies[INOTIFIES];
+static unsigned char is_inotify[FD_LIMIT];
+static uint32_t fs_seen;
 static bool helper_running;
 static __thread int wake_fd = -1;
 static __thread pid_t wake_owner;
@@ -138,6 +159,41 @@ static void fire(int64_t now) {
         while (write(t->fd, &count, sizeof(count)) < 0 && errno == EINTR) {}
     }
 }
+static void fire_inotify(void) {
+    uint32_t seq = atomic_load_explicit(&shm->fs_seq, memory_order_acquire);
+    while (fs_seen != seq) {
+        const struct vclock_fs_event *ev = &shm->fs_events[fs_seen % VCLOCK_FS_EVENTS];
+        fs_seen++;
+        size_t nlen = strnlen(ev->name, sizeof(ev->name));
+        size_t padded = nlen ? ((nlen + 1 + 3) & ~(size_t)3) : 0;
+        _Alignas(struct inotify_event) unsigned char buf[sizeof(struct inotify_event) + sizeof(ev->name) + 4];
+        for (int i = 0; i < INOTIFIES; i++) {
+            struct vinotify *v = &inotifies[i];
+            if (!v->used) continue;
+            struct stat st;
+            if (fstat(v->rfd, &st) != 0 || st.st_ino != v->pipe_ino) {
+                if (v->rfd >= 0 && v->rfd < FD_LIMIT) is_inotify[v->rfd] = 0;
+                if (v->wfd >= 0) real_close(v->wfd);
+                v->used = false;
+                continue;
+            }
+            for (int j = 0; j < INOTIFY_WATCHES; j++) {
+                struct vinotify_watch *w = &v->watches[j];
+                if (w->wd <= 0) continue;
+                if (w->dev != ev->dev || w->ino != ev->ino || !(w->mask & ev->mask)) continue;
+                memset(buf, 0, sizeof(struct inotify_event) + padded);
+                struct inotify_event *ie = (struct inotify_event *)buf;
+                ie->wd = w->wd;
+                ie->mask = ev->mask;
+                ie->cookie = 0;
+                ie->len = (uint32_t)padded;
+                if (nlen) memcpy(buf + sizeof(struct inotify_event), ev->name, nlen);
+                while (write(v->wfd, buf, sizeof(struct inotify_event) + padded) < 0 && errno == EINTR) {}
+            }
+        }
+    }
+}
+
 
 static void stats(void) {
     struct mallinfo2 info = mallinfo2();
@@ -156,6 +212,7 @@ static void *helper(void *unused) {
         seen = atomic_load(&shm->gen);
         pthread_mutex_lock(&lock);
         fire(now_ns());
+        fire_inotify();
         publish();
         pthread_mutex_unlock(&lock);
         if (atomic_load(&shm->probe) == seen) {
@@ -196,6 +253,9 @@ static void ensure_helper(void) {
     if (getpid() != owner) {
         for (int i = 0; i < TIMERS; i++) timers[i].kind = FREE;
         memset(is_timer, 0, sizeof(is_timer));
+        memset(inotifies, 0, sizeof(inotifies));
+        memset(is_inotify, 0, sizeof(is_inotify));
+        fs_seen = atomic_load_explicit(&shm->fs_seq, memory_order_acquire);
         helper_running = false;
         claim();
     }
@@ -204,7 +264,10 @@ static void ensure_helper(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 64 * 1024);
-    if (pthread_create(&thread, &attr, helper, NULL) == 0) helper_running = true;
+    if (pthread_create(&thread, &attr, helper, NULL) == 0) {
+        helper_running = true;
+        atomic_store_explicit(&slot->has_helper, 1, memory_order_release);
+    }
     pthread_attr_destroy(&attr);
 }
 
@@ -303,6 +366,7 @@ __attribute__((constructor)) static void vclock_init(void) {
     }
     active = true;
     claim();
+    fs_seen = atomic_load_explicit(&shm->fs_seq, memory_order_acquire);
     struct sigaction action = { .sa_sigaction = trapped, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER };
     sigemptyset(&action.sa_mask);
     real_sigaction(SIGSYS, &action, &app_action);
@@ -462,14 +526,150 @@ int timerfd_gettime(int fd, struct itimerspec *out) {
     return 0;
 }
 
-static void forget(int fd) {
-    if (fd < 0 || fd >= FD_LIMIT || !is_timer[fd]) return;
+static struct vinotify *vinotify_for(int fd) {
+    if (fd < 0 || fd >= FD_LIMIT || !is_inotify[fd]) return NULL;
+    for (int i = 0; i < INOTIFIES; i++)
+        if (inotifies[i].used && inotifies[i].rfd == fd) return &inotifies[i];
+    return NULL;
+}
+
+int inotify_init1(int flags) {
+    if (!active) return (int)raw(SYS_inotify_init1, flags, 0, 0, 0, 0, 0);
+    if (flags & ~(IN_NONBLOCK | IN_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int p[2];
+    int pflags = (flags & IN_CLOEXEC ? O_CLOEXEC : 0) | (flags & IN_NONBLOCK ? O_NONBLOCK : 0);
+    if (pipe2(p, pflags) < 0) return -1;
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    if (p[0] >= FD_LIMIT) {
+        real_close(p[0]);
+        real_close(p[1]);
+        errno = EMFILE;
+        return -1;
+    }
+    struct stat st;
+    fstat(p[0], &st);
     pthread_mutex_lock(&lock);
-    struct timer *t = timer_for(fd);
-    if (t) t->kind = FREE;
-    is_timer[fd] = 0;
-    publish();
+    ensure_helper();
+    struct vinotify *v = NULL;
+    for (int i = 0; i < INOTIFIES; i++) {
+        if (!inotifies[i].used) {
+            v = &inotifies[i];
+            break;
+        }
+    }
+    if (!v) {
+        pthread_mutex_unlock(&lock);
+        real_close(p[0]);
+        real_close(p[1]);
+        errno = EMFILE;
+        return -1;
+    }
+    memset(v, 0, sizeof(*v));
+    v->used = true;
+    v->rfd = p[0];
+    v->wfd = p[1];
+    v->pipe_ino = st.st_ino;
+    v->next_wd = 1;
+    is_inotify[p[0]] = 1;
     pthread_mutex_unlock(&lock);
+    return p[0];
+}
+
+int inotify_init(void) {
+    return inotify_init1(0);
+}
+
+int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
+    if (!active) return (int)raw(SYS_inotify_add_watch, fd, (long)pathname, mask, 0, 0, 0);
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+    struct stat st;
+    int rc = (mask & IN_DONT_FOLLOW) ? lstat(pathname, &st) : stat(pathname, &st);
+    if (rc < 0) return -1;
+    if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    pthread_mutex_lock(&lock);
+    struct vinotify *v = vinotify_for(fd);
+    if (!v) {
+        pthread_mutex_unlock(&lock);
+        errno = EBADF;
+        return -1;
+    }
+    for (int j = 0; j < INOTIFY_WATCHES; j++) {
+        struct vinotify_watch *w = &v->watches[j];
+        if (w->wd > 0 && w->dev == (uint64_t)st.st_dev && w->ino == (uint64_t)st.st_ino) {
+            w->mask = (mask & IN_MASK_ADD) ? (w->mask | mask) : mask;
+            int wd = w->wd;
+            pthread_mutex_unlock(&lock);
+            return wd;
+        }
+    }
+    for (int j = 0; j < INOTIFY_WATCHES; j++) {
+        struct vinotify_watch *w = &v->watches[j];
+        if (w->wd <= 0) {
+            w->wd = v->next_wd++;
+            w->dev = (uint64_t)st.st_dev;
+            w->ino = (uint64_t)st.st_ino;
+            w->mask = mask;
+            int wd = w->wd;
+            pthread_mutex_unlock(&lock);
+            return wd;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    errno = ENOSPC;
+    return -1;
+}
+
+int inotify_rm_watch(int fd, int wd) {
+    if (!active) return (int)raw(SYS_inotify_rm_watch, fd, wd, 0, 0, 0, 0);
+    pthread_mutex_lock(&lock);
+    struct vinotify *v = vinotify_for(fd);
+    if (!v) {
+        pthread_mutex_unlock(&lock);
+        errno = EBADF;
+        return -1;
+    }
+    for (int j = 0; j < INOTIFY_WATCHES; j++) {
+        if (v->watches[j].wd == wd) {
+            v->watches[j].wd = 0;
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    errno = EINVAL;
+    return -1;
+}
+
+static void forget(int fd) {
+    if (fd < 0 || fd >= FD_LIMIT || getpid() != owner) return;
+    if (is_timer[fd]) {
+        pthread_mutex_lock(&lock);
+        struct timer *t = timer_for(fd);
+        if (t) t->kind = FREE;
+        is_timer[fd] = 0;
+        publish();
+        pthread_mutex_unlock(&lock);
+    }
+    if (is_inotify[fd]) {
+        pthread_mutex_lock(&lock);
+        struct vinotify *v = vinotify_for(fd);
+        if (v) {
+            if (v->wfd >= 0) real_close(v->wfd);
+            v->used = false;
+        }
+        is_inotify[fd] = 0;
+        pthread_mutex_unlock(&lock);
+    }
 }
 
 int close(int fd) {
