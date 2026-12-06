@@ -16,1550 +16,630 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BUS_MAX_DEPTH 32
-#define BUS_MAX_SIGNATURE 256
-#define BUS_MAX_NAME 256
-#define BUS_MAX_PATH 4096
-#define BUS_MAX_RULE 1024
-#define BUS_MAX_MESSAGE (64U * 1024U * 1024U)
-#define BUS_READ_CHUNK 65536U
-
-#define BUS_TYPE_CALL 1
-#define BUS_TYPE_RETURN 2
-#define BUS_TYPE_ERROR 3
-#define BUS_TYPE_SIGNAL 4
-
-#define BUS_FIELD_PATH 1
-#define BUS_FIELD_INTERFACE 2
-#define BUS_FIELD_MEMBER 3
-#define BUS_FIELD_ERROR 4
-#define BUS_FIELD_REPLY 5
-#define BUS_FIELD_DESTINATION 6
-#define BUS_FIELD_SENDER 7
-#define BUS_FIELD_SIGNATURE 8
-
-struct bus_buffer {
-    uint8_t *data;
-    size_t length;
-    size_t capacity;
+enum {
+    BUS_MAX_DEPTH = 32, BUS_MAX_SIGNATURE = 256, BUS_MAX_NAME = 256,
+    BUS_MAX_PATH = 4096, BUS_MAX_RULE = 1024, BUS_READ_CHUNK = 16384,
+    BUS_MAX_MESSAGE = 64U * 1024U * 1024U,
+    BUS_TYPE_CALL = 1, BUS_TYPE_RETURN, BUS_TYPE_ERROR, BUS_TYPE_SIGNAL,
+    BUS_FIELD_PATH = 1, BUS_FIELD_INTERFACE, BUS_FIELD_MEMBER, BUS_FIELD_ERROR,
+    BUS_FIELD_REPLY, BUS_FIELD_DESTINATION, BUS_FIELD_SENDER, BUS_FIELD_SIGNATURE,
+    BUS_SLOT_MATCH = 0, BUS_SLOT_OBJECT, BUS_SLOT_CALL,
 };
 
-struct bus_frame {
-    size_t end;
-    const char *signature;
-    size_t position;
-    int repeat;
-};
-
-struct bus_out_frame {
-    char type;
-    size_t length_position;
-    size_t data_start;
-};
-
-enum bus_slot_kind {
-    BUS_SLOT_MATCH,
-    BUS_SLOT_OBJECT,
-    BUS_SLOT_CALL,
-};
-
-struct bus_rule {
-    char sender[BUS_MAX_NAME];
-    char path[BUS_MAX_PATH];
-    char path_namespace[BUS_MAX_PATH];
-    char interface[BUS_MAX_NAME];
-    char member[BUS_MAX_NAME];
-    char arg0[BUS_MAX_NAME];
-    char arg0_namespace[BUS_MAX_NAME];
-    int has_type;
-    int has_sender;
-    int has_path;
-    int has_path_namespace;
-    int has_interface;
-    int has_member;
-    int has_arg0;
-    int has_arg0_namespace;
-};
+struct bus_buffer { uint8_t *data; size_t length, capacity; };
+struct bus_frame { size_t end, position; const char *signature; int repeat; };
+struct bus_out_frame { char type; size_t length_position, data_start; };
+struct bus_rule { char *sender, *path, *path_ns, *interface, *member, *arg0, *arg0_ns; int has_type; };
 
 struct tomoe_bus_slot {
-    int refs;
-    int running;
-    int anonymous;
-    int kind;
+    int refs, running, anonymous, kind, collect, done, result;
     struct tomoe_bus *bus;
     struct tomoe_bus_slot *next;
     int (*handle)(struct tomoe_bus_message *, void *);
     void *userdata;
-    struct bus_rule rule;
-    char *path;
-    char *interface;
+    struct bus_rule *rule;
+    char *path, *interface;
     const struct tomoe_bus_method *methods;
-    size_t method_count;
     const struct tomoe_bus_property *properties;
-    size_t property_count;
     const struct tomoe_bus_signal *signals;
-    size_t signal_count;
+    size_t method_count, property_count, signal_count;
     uint32_t serial;
     struct tomoe_bus_message *collected;
-    int collect;
-    int done;
-    int result;
 };
 
 struct tomoe_bus {
-    int refs;
-    int fd;
-    int closed;
-    int failed;
+    int refs, fd, closed, failed;
     uint64_t timeout;
     uint32_t next_serial;
     char unique[BUS_MAX_NAME];
-    struct bus_buffer input;
-    size_t input_start;
-    struct bus_buffer output;
-    size_t output_start;
+    struct bus_buffer input, output;
+    size_t input_start, output_start;
     struct tomoe_bus_slot *slots;
 };
 
 struct tomoe_bus_message {
-    int refs;
+    int refs, depth, out_depth, discard, signature_suppress, borrowed;
     struct tomoe_bus *bus;
-    uint8_t type;
-    uint8_t flags;
-    uint32_t serial;
-    uint32_t reply_serial;
-    char *path;
-    char *interface;
-    char *member;
-    char *destination;
-    char *error_name;
-    char *sender;
-    const char *signature;
-    char signature_buffer[BUS_MAX_SIGNATURE];
+    uint8_t type, flags;
+    uint32_t serial, reply_serial;
+    const char *path, *interface, *member, *destination, *error_name, *sender, *signature;
+    char signature_buffer[BUS_MAX_SIGNATURE], contents[BUS_MAX_SIGNATURE], out_signature[BUS_MAX_SIGNATURE];
     uint8_t *data;
-    size_t size;
-    size_t body_start;
-    size_t body_end;
-    size_t cursor;
+    size_t size, body_start, body_end, cursor;
     struct bus_frame frames[BUS_MAX_DEPTH];
-    int depth;
-    char contents[BUS_MAX_SIGNATURE];
     struct bus_buffer body;
-    char out_signature[BUS_MAX_SIGNATURE];
     struct bus_out_frame out_frames[BUS_MAX_DEPTH];
-    int out_depth;
-    int discard;
-    int signature_suppress;
 };
 
-static void slot_unlink(struct tomoe_bus_slot *slot);
-static int dispatch_message(struct tomoe_bus *bus,
-                            struct tomoe_bus_message *message);
-static int message_append_va(struct tomoe_bus_message *message,
-                             const char *signature, va_list *ap);
-static int message_seal(struct tomoe_bus *bus,
-                        struct tomoe_bus_message *message);
+static int dispatch_message(struct tomoe_bus *bus, struct tomoe_bus_message *m);
+static int message_append_va(struct tomoe_bus_message *m, const char *sig, va_list *ap);
+static int message_seal(struct tomoe_bus *bus, struct tomoe_bus_message *m);
 
 static uint64_t monotonic_usec(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return 0;
     if ((uint64_t)ts.tv_sec > UINT64_MAX / 1000000ULL) return UINT64_MAX;
-    uint64_t seconds = (uint64_t)ts.tv_sec * 1000000ULL;
-    uint64_t nanos = (uint64_t)ts.tv_nsec / 1000ULL;
-    return seconds > UINT64_MAX - nanos ? UINT64_MAX : seconds + nanos;
+    uint64_t sec = (uint64_t)ts.tv_sec * 1000000ULL, us = (uint64_t)ts.tv_nsec / 1000ULL;
+    return sec > UINT64_MAX - us ? UINT64_MAX : sec + us;
 }
+static inline uint64_t deadline_after(uint64_t now, uint64_t d) { return now > UINT64_MAX - d ? UINT64_MAX : now + d; }
+static inline size_t align_up(size_t v, size_t a) { return (v + a - 1U) & ~(a - 1U); }
 
-static uint64_t deadline_after(uint64_t now, uint64_t duration) {
-    return now > UINT64_MAX - duration ? UINT64_MAX : now + duration;
-}
-
-static size_t align_up(size_t value, size_t alignment) {
-    return (value + alignment - 1U) & ~(alignment - 1U);
-}
-
-static int buffer_reserve(struct bus_buffer *buffer, size_t extra) {
-    if (extra > SIZE_MAX - buffer->length) return -ENOMEM;
-    size_t needed = buffer->length + extra;
-    if (needed <= buffer->capacity) return 0;
-    size_t capacity = buffer->capacity ? buffer->capacity : 256U;
-    while (capacity < needed) {
-        if (capacity > SIZE_MAX / 2U) {
-            capacity = needed;
-            break;
-        }
-        capacity *= 2U;
-    }
-    uint8_t *data = realloc(buffer->data, capacity);
+static int buffer_reserve(struct bus_buffer *b, size_t extra) {
+    if (extra > SIZE_MAX - b->length) return -ENOMEM;
+    size_t need = b->length + extra;
+    if (need <= b->capacity) return 0;
+    size_t cap = b->capacity ? b->capacity : 256U;
+    while (cap < need) cap = cap > SIZE_MAX / 2U ? need : cap * 2U;
+    uint8_t *data = realloc(b->data, cap);
     if (!data) return -ENOMEM;
-    buffer->data = data;
-    buffer->capacity = capacity;
+    b->data = data; b->capacity = cap;
     return 0;
 }
-
-static int buffer_add(struct bus_buffer *buffer, const void *data,
-                      size_t length) {
-    int result = buffer_reserve(buffer, length);
-    if (result < 0) return result;
-    if (length) memcpy(buffer->data + buffer->length, data, length);
-    buffer->length += length;
+static int buffer_add(struct bus_buffer *b, const void *data, size_t len) {
+    int r = buffer_reserve(b, len);
+    if (r < 0) return r;
+    if (len) memcpy(b->data + b->length, data, len);
+    b->length += len;
     return 0;
 }
-
-static int buffer_byte(struct bus_buffer *buffer, uint8_t value) {
-    return buffer_add(buffer, &value, 1);
+static int buffer_byte(struct bus_buffer *b, uint8_t v) { return buffer_add(b, &v, 1); }
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
-
-static int buffer_u32(struct bus_buffer *buffer, uint32_t value) {
-    uint8_t bytes[4] = {
-        (uint8_t)value, (uint8_t)(value >> 8),
-        (uint8_t)(value >> 16), (uint8_t)(value >> 24)
-    };
-    return buffer_add(buffer, bytes, sizeof(bytes));
-}
-
-static int buffer_zero(struct bus_buffer *buffer, size_t count) {
-    int result = buffer_reserve(buffer, count);
-    if (result < 0) return result;
-    memset(buffer->data + buffer->length, 0, count);
-    buffer->length += count;
+static int buffer_u32(struct bus_buffer *b, uint32_t v) { uint8_t d[4]; put_le32(d, v); return buffer_add(b, d, 4); }
+static int buffer_zero(struct bus_buffer *b, size_t n) {
+    if (!n) return 0;
+    int r = buffer_reserve(b, n);
+    if (r < 0) return r;
+    memset(b->data + b->length, 0, n); b->length += n;
     return 0;
 }
-
-static int buffer_align(struct bus_buffer *buffer, size_t alignment) {
-    size_t padding = (alignment - (buffer->length % alignment)) % alignment;
-    return buffer_zero(buffer, padding);
+static int buffer_align_from(struct bus_buffer *b, size_t base, size_t a) {
+    return buffer_zero(b, (a - ((b->length - base) & (a - 1U))) & (a - 1U));
 }
-
-static int buffer_text(struct bus_buffer *buffer, const char *text) {
-    return buffer_add(buffer, text, strlen(text));
+static int buffer_align(struct bus_buffer *b, size_t a) { return buffer_align_from(b, 0, a); }
+static int buffer_cat(struct bus_buffer *b, ...) {
+    va_list ap; va_start(ap, b); int r = 0;
+    for (const char *s; r >= 0 && (s = va_arg(ap, const char *)); ) r = buffer_add(b, s, strlen(s));
+    va_end(ap); return r;
 }
-
-static char *text_copy(const char *text) {
-    if (!text) return NULL;
-    size_t length = strlen(text);
-    char *copy = malloc(length + 1U);
-    if (!copy) return NULL;
-    memcpy(copy, text, length + 1U);
-    return copy;
+static int buffer_dbus_str(struct bus_buffer *b, const char *s, int is_sig) {
+    size_t len = strlen(s);
+    if (len > (is_sig ? (size_t)UINT8_MAX : (size_t)UINT32_MAX)) return -E2BIG;
+    int r = is_sig ? buffer_byte(b, (uint8_t)len) : buffer_u32(b, (uint32_t)len);
+    return r < 0 ? r : buffer_add(b, s, len + 1U);
 }
+static char *text_copy_n(const char *s, size_t len) {
+    char *c = malloc(len + 1U);
+    if (c) { memcpy(c, s, len); c[len] = '\0'; }
+    return c;
+}
+static char *text_copy(const char *s) { return s ? text_copy_n(s, strlen(s)) : NULL; }
 
-static int data_u32(const uint8_t *data, size_t position, size_t limit,
-                    uint32_t *value) {
-    if (position > limit || limit - position < 4U) return -EBADMSG;
-    const uint8_t *bytes = data + position;
-    *value = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
-             (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+static int data_u32(const uint8_t *d, size_t pos, size_t lim, uint32_t *v) {
+    if (pos > lim || lim - pos < 4U) return -EBADMSG;
+    const uint8_t *b = d + pos;
+    *v = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
     return 0;
 }
-
-static int data_u64(const uint8_t *data, size_t position, size_t limit,
-                    uint64_t *value) {
-    if (position > limit || limit - position < 8U) return -EBADMSG;
-    uint64_t result = 0;
-    for (size_t index = 0; index < 8U; index++)
-        result |= (uint64_t)data[position + index] << (index * 8U);
-    *value = result;
+static int data_u64(const uint8_t *d, size_t pos, size_t lim, uint64_t *v) {
+    uint32_t lo, hi;
+    if (data_u32(d, pos, lim, &lo) < 0 || data_u32(d, pos + 4U, lim, &hi) < 0) return -EBADMSG;
+    *v = (uint64_t)lo | (uint64_t)hi << 32;
     return 0;
 }
-
-static int data_text(const uint8_t *data, size_t position, size_t limit,
-                     const char **text, size_t *next) {
-    uint32_t length;
-    int result = data_u32(data, position, limit, &length);
-    if (result < 0) return result;
-    size_t start = position + 4U;
-    if (start > limit || length >= limit - start) return -EBADMSG;
-    if (data[start + length] != 0) return -EBADMSG;
-    *text = (const char *)(data + start);
-    *next = start + length + 1U;
+static int data_str(const uint8_t *d, size_t pos, size_t lim, int is_sig, const char **out, size_t *next) {
+    uint32_t len; size_t start;
+    if (is_sig) { if (pos >= lim) return -EBADMSG; len = d[pos]; start = pos + 1U; }
+    else { if (data_u32(d, pos, lim, &len) < 0) return -EBADMSG; start = pos + 4U; }
+    if (start > lim || len >= lim - start || d[start + len] != 0) return -EBADMSG;
+    *out = (const char *)(d + start); *next = start + len + 1U;
     return 0;
 }
-
-static int data_signature(const uint8_t *data, size_t position, size_t limit,
-                          const char **signature, size_t *next) {
-    if (position >= limit) return -EBADMSG;
-    size_t length = data[position];
-    size_t start = position + 1U;
-    if (start > limit || length >= limit - start) return -EBADMSG;
-    if (data[start + length] != 0) return -EBADMSG;
-    *signature = (const char *)(data + start);
-    *next = start + length + 1U;
-    return 0;
-}
-
-static size_t signature_alignment(char type) {
-    switch (type) {
+static size_t sig_align(char t) {
+    switch (t) {
     case 'y': case 'g': case 'v': return 1U;
     case 'n': case 'q': return 2U;
-    case 'b': case 'i': case 'u': case 's': case 'o': case 'a': case 'h':
-        return 4U;
-    case 'x': case 't': case 'd': case 'r': case 'e': case '(': case '{':
-        return 8U;
+    case 'b': case 'i': case 'u': case 's': case 'o': case 'a': case 'h': return 4U;
+    case 'x': case 't': case 'd': case 'r': case 'e': case '(': case '{': return 8U;
     default: return 0U;
     }
 }
-
-static const char *signature_after(const char *signature) {
-    if (!signature || !*signature) return NULL;
-    switch (*signature) {
-    case 'y': case 'b': case 'n': case 'q': case 'i': case 'u': case 'x':
-    case 't': case 'd': case 's': case 'o': case 'g': case 'h': case 'v':
-        return signature + 1;
-    case 'a':
-        return signature_after(signature + 1);
-    case '(':
-    case '{': {
-        char close = *signature == '(' ? ')' : '}';
-        const char *cursor = signature + 1;
-        while (*cursor && *cursor != close) {
-            cursor = signature_after(cursor);
-            if (!cursor) return NULL;
-        }
-        if (*cursor != close) return NULL;
-        return cursor + 1;
+static int basic_type(char t) { return t && strchr("ybnqiuxtdsogh", t) != NULL; }
+static const char *sig_after(const char *s) {
+    if (!s || !*s) return NULL;
+    if (basic_type(*s) || *s == 'v') return s + 1;
+    if (*s == 'a') return sig_after(s + 1);
+    if (*s == '(' || *s == '{') {
+        char close = *s == '(' ? ')' : '}';
+        const char *c = s + 1;
+        while (*c && *c != close) if (!(c = sig_after(c))) return NULL;
+        return *c == close ? c + 1 : NULL;
     }
-    default:
-        return NULL;
-    }
+    return NULL;
 }
+static int position_after(const uint8_t *d, size_t pos, const char *sig, size_t lim, size_t *next);
 
-static int position_after(const uint8_t *data, size_t position,
-                          const char *signature, size_t limit,
-                          size_t *next);
-
-static int position_after_type(const uint8_t *data, size_t position,
-                               const char **signature, size_t limit,
-                               size_t *next) {
-    char type = **signature;
-    size_t alignment = signature_alignment(type);
-    if (!alignment) return -EINVAL;
-    position = align_up(position, alignment);
-    switch (type) {
-    case 'y': case 'b': case 'i': case 'u': case 'h': case 'n': case 'q':
-    case 'x': case 't': case 'd': {
-        size_t size = type == 'y' ? 1U : type == 'n' || type == 'q' ? 2U :
-                      type == 'x' || type == 't' || type == 'd' ? 8U : 4U;
-        if (position > limit || size > limit - position) return -EBADMSG;
-        position += size;
-        break;
-    }
-    case 's':
-    case 'o': {
-        const char *text;
-        size_t after;
-        int result = data_text(data, position, limit, &text, &after);
-        if (result < 0) return result;
-        position = after;
-        break;
-    }
-    case 'g': {
-        const char *text;
-        size_t after;
-        int result = data_signature(data, position, limit, &text, &after);
-        if (result < 0) return result;
-        position = after;
-        break;
-    }
-    case 'v': {
-        const char *inner;
-        size_t start;
-        int result = data_signature(data, position, limit, &inner, &start);
-        if (result < 0) return result;
-        result = position_after(data, start, inner, limit, &position);
-        if (result < 0) return result;
-        break;
-    }
-    case 'a': {
-        uint32_t length;
-        int result = data_u32(data, position, limit, &length);
-        if (result < 0) return result;
-        (*signature)++;
-        size_t element_alignment = signature_alignment(**signature);
-        if (!element_alignment) return -EBADMSG;
-        const char *element = *signature;
-        const char *after_element = signature_after(element);
-        if (!after_element) return -EBADMSG;
-        size_t start = align_up(position + 4U, element_alignment);
-        if (start > limit || length > limit - start) return -EBADMSG;
-        position = start + length;
-        *signature = after_element;
-        *next = position;
+static int position_after_type(const uint8_t *d, size_t pos, const char **sig, size_t lim, size_t *next) {
+    char t = **sig; size_t a = sig_align(t);
+    if (!a) return -EINVAL;
+    pos = align_up(pos, a);
+    if (t == 's' || t == 'o' || t == 'g') {
+        const char *txt; int r = data_str(d, pos, lim, t == 'g', &txt, &pos);
+        if (r < 0) return r;
+    } else if (t == 'v') {
+        const char *inner; size_t start; int r;
+        if ((r = data_str(d, pos, lim, 1, &inner, &start)) < 0 || (r = position_after(d, start, inner, lim, &pos)) < 0) return r;
+    } else if (t == 'a') {
+        uint32_t len;
+        if (data_u32(d, pos, lim, &len) < 0) return -EBADMSG;
+        (*sig)++;
+        size_t ea = sig_align(**sig);
+        const char *after = ea ? sig_after(*sig) : NULL;
+        if (!after) return -EBADMSG;
+        size_t start = align_up(pos + 4U, ea);
+        if (start > lim || len > lim - start) return -EBADMSG;
+        *sig = after; *next = start + len;
         return 0;
-    }
-    case '(':
-    case '{': {
-        char close = type == '(' ? ')' : '}';
-        (*signature)++;
-        while (**signature && **signature != close) {
-            int result = position_after_type(data, position, signature, limit,
-                                             &position);
-            if (result < 0) return result;
-        }
-        if (**signature != close) return -EBADMSG;
-        (*signature)++;
-        break;
-    }
-    default:
-        return -EBADMSG;
-    }
-    (*signature)++;
-    *next = position;
-    return 0;
-}
-
-static int position_after(const uint8_t *data, size_t position,
-                          const char *signature, size_t limit,
-                          size_t *next) {
-    const char *cursor = signature;
-    if (!cursor || !*cursor) return -EINVAL;
-    while (*cursor) {
-        int result = position_after_type(data, position, &cursor, limit,
-                                         &position);
-        if (result < 0) return result;
-    }
-    *next = position;
-    return 0;
-}
-
-static int basic_type(char type) {
-    switch (type) {
-    case 'y': case 'b': case 'n': case 'q': case 'i': case 'u': case 'x':
-    case 't': case 'd': case 's': case 'o': case 'g': case 'h':
-        return 1;
-    default:
+    } else if (t == '(' || t == '{') {
+        char close = t == '(' ? ')' : '}';
+        (*sig)++;
+        while (**sig && **sig != close) { int r = position_after_type(d, pos, sig, lim, &pos); if (r < 0) return r; }
+        if (**sig != close) return -EBADMSG;
+        (*sig)++; *next = pos;
         return 0;
-    }
-}
-
-static int message_push(struct tomoe_bus_message *message, size_t end,
-                        const char *signature, size_t position, int repeat) {
-    if (message->depth >= BUS_MAX_DEPTH) return -ENOBUFS;
-    struct bus_frame *frame = &message->frames[message->depth++];
-    frame->end = end;
-    frame->signature = signature;
-    frame->position = position;
-    frame->repeat = repeat;
+    } else if (basic_type(t)) {
+        if (pos > lim || a > lim - pos) return -EBADMSG;
+        pos += a;
+    } else return -EBADMSG;
+    (*sig)++; *next = pos;
     return 0;
 }
-
-static size_t message_limit(const struct tomoe_bus_message *message) {
-    if (message->depth <= 0) return message->body_end;
-    return message->frames[message->depth - 1].end;
+static int position_after(const uint8_t *d, size_t pos, const char *sig, size_t lim, size_t *next) {
+    if (!sig || !*sig) return -EINVAL;
+    while (*sig) { int r = position_after_type(d, pos, &sig, lim, &pos); if (r < 0) return r; }
+    *next = pos;
+    return 0;
 }
-
-static int parent_advance(struct tomoe_bus_message *message) {
-    if (message->depth <= 0) return -EBADMSG;
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    if (frame->repeat) return 0;
-    if (!frame->signature) return -EBADMSG;
-    const char *next = signature_after(frame->signature + frame->position);
+static size_t message_limit(const struct tomoe_bus_message *m) {
+    return m->depth <= 0 ? m->body_end : m->frames[m->depth - 1].end;
+}
+static int parent_advance(struct tomoe_bus_message *m) {
+    if (m->depth <= 0) return -EBADMSG;
+    struct bus_frame *f = &m->frames[m->depth - 1];
+    if (f->repeat) return 0;
+    const char *next = f->signature ? sig_after(f->signature + f->position) : NULL;
     if (!next) return -EBADMSG;
-    frame->position = (size_t)(next - frame->signature);
+    f->position = (size_t)(next - f->signature);
     return 0;
 }
-
-static int message_read_basic(struct tomoe_bus_message *message, char type,
-                              va_list *ap) {
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    size_t alignment = signature_alignment(type);
-    size_t position = align_up(message->cursor, alignment);
-    if (position >= frame->end) return 0;
-    switch (type) {
-    case 'y': {
-        if (frame->end - position < 1U) return -EBADMSG;
-        uint8_t *out = va_arg(*ap, uint8_t *);
-        *out = message->data[position];
-        position += 1U;
-        break;
-    }
-    case 'b': {
-        uint32_t value;
-        int result = data_u32(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        int *out = va_arg(*ap, int *);
-        *out = value != 0;
-        position += 4U;
-        break;
-    }
-    case 'n': {
-        if (frame->end - position < 2U) return -EBADMSG;
-        int16_t *out = va_arg(*ap, int16_t *);
-        *out = (int16_t)((uint16_t)message->data[position] |
-                         (uint16_t)message->data[position + 1U] << 8);
-        position += 2U;
-        break;
-    }
-    case 'q': {
-        if (frame->end - position < 2U) return -EBADMSG;
-        uint16_t *out = va_arg(*ap, uint16_t *);
-        *out = (uint16_t)((uint16_t)message->data[position] |
-                          (uint16_t)message->data[position + 1U] << 8);
-        position += 2U;
-        break;
-    }
-    case 'i': {
-        uint32_t value;
-        int result = data_u32(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        int32_t *out = va_arg(*ap, int32_t *);
-        *out = (int32_t)value;
-        position += 4U;
-        break;
-    }
-    case 'u':
-    case 'h': {
-        uint32_t value;
-        int result = data_u32(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        uint32_t *out = va_arg(*ap, uint32_t *);
-        *out = value;
-        position += 4U;
-        break;
-    }
-    case 'x': {
-        uint64_t value;
-        int result = data_u64(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        int64_t *out = va_arg(*ap, int64_t *);
-        *out = (int64_t)value;
-        position += 8U;
-        break;
-    }
-    case 't': {
-        uint64_t value;
-        int result = data_u64(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        uint64_t *out = va_arg(*ap, uint64_t *);
-        *out = value;
-        position += 8U;
-        break;
-    }
-    case 'd': {
-        uint64_t value;
-        int result = data_u64(message->data, position, frame->end, &value);
-        if (result < 0) return result;
-        double *out = va_arg(*ap, double *);
-        memcpy(out, &value, sizeof(value));
-        position += 8U;
-        break;
-    }
-    case 's':
-    case 'o': {
-        const char *text;
-        size_t after;
-        int result = data_text(message->data, position, frame->end, &text,
-                               &after);
-        if (result < 0) return result;
-        const char **out = va_arg(*ap, const char **);
-        *out = text;
-        position = after;
-        break;
-    }
-    case 'g': {
-        const char *text;
-        size_t after;
-        int result = data_signature(message->data, position, frame->end, &text,
-                                    &after);
-        if (result < 0) return result;
-        const char **out = va_arg(*ap, const char **);
-        *out = text;
-        position = after;
-        break;
-    }
-    default:
-        return -EINVAL;
-    }
-    message->cursor = position;
+static int message_read_basic(struct tomoe_bus_message *m, char t, va_list *ap) {
+    struct bus_frame *f = &m->frames[m->depth - 1];
+    size_t a = sig_align(t), pos = align_up(m->cursor, a);
+    if (pos >= f->end) return 0;
+    if (t == 's' || t == 'o' || t == 'g') {
+        const char *txt; int r = data_str(m->data, pos, f->end, t == 'g', &txt, &pos);
+        if (r < 0) return r;
+        *va_arg(*ap, const char **) = txt;
+    } else if (t == 'y') {
+        *va_arg(*ap, uint8_t *) = m->data[pos++];
+    } else if (t == 'n' || t == 'q') {
+        if (f->end - pos < 2U) return -EBADMSG;
+        uint16_t v = (uint16_t)((uint16_t)m->data[pos] | (uint16_t)m->data[pos + 1U] << 8);
+        if (t == 'n') *va_arg(*ap, int16_t *) = (int16_t)v; else *va_arg(*ap, uint16_t *) = v;
+        pos += 2U;
+    } else if (t == 'b' || t == 'i' || t == 'u' || t == 'h') {
+        uint32_t v;
+        if (data_u32(m->data, pos, f->end, &v) < 0) return -EBADMSG;
+        if (t == 'b') *va_arg(*ap, int *) = v != 0;
+        else if (t == 'i') *va_arg(*ap, int32_t *) = (int32_t)v;
+        else *va_arg(*ap, uint32_t *) = v;
+        pos += 4U;
+    } else if (t == 'x' || t == 't' || t == 'd') {
+        uint64_t v;
+        if (data_u64(m->data, pos, f->end, &v) < 0) return -EBADMSG;
+        if (t == 'x') *va_arg(*ap, int64_t *) = (int64_t)v;
+        else if (t == 't') *va_arg(*ap, uint64_t *) = v;
+        else memcpy(va_arg(*ap, double *), &v, 8);
+        pos += 8U;
+    } else return -EINVAL;
+    m->cursor = pos;
     return 1;
 }
-
-static int message_read_value(struct tomoe_bus_message *message, char type,
-                              va_list *ap) {
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    size_t alignment = signature_alignment(type);
-    if (align_up(message->cursor, alignment) >= frame->end) return 0;
-    int result = message_read_basic(message, type, ap);
-    if (result <= 0) return result;
-    result = parent_advance(message);
-    return result < 0 ? result : 1;
+static int signature_record(struct tomoe_bus_message *m, const char *text) {
+    size_t len = strlen(m->out_signature), extra = strlen(text);
+    if (len + extra + 1U > sizeof(m->out_signature)) return -E2BIG;
+    memcpy(m->out_signature + len, text, extra + 1U);
+    return 0;
 }
-
-static int message_read_va(struct tomoe_bus_message *message,
-                           const char *signature, va_list *ap) {
-    int result = 0;
-    for (const char *cursor = signature; *cursor; cursor++) {
-        if (!basic_type(*cursor)) return -EINVAL;
-        result = message_read_value(message, *cursor, ap);
-        if (result <= 0) return result;
-    }
-    return 1;
-}
-
-static int message_enter(struct tomoe_bus_message *message, char type,
-                         const char *contents) {
-    size_t limit = message_limit(message);
-    size_t position = message->cursor;
-    if (position >= limit) return 0;
-    size_t start = position;
-    size_t end = position;
-    const char *inner = contents;
+static int message_open_container(struct tomoe_bus_message *m, char type, const char *contents) {
+    if (m->out_depth >= BUS_MAX_DEPTH) return -ENOBUFS;
+    if (!contents) return -EINVAL;
+    struct bus_out_frame *f = &m->out_frames[m->out_depth];
+    *f = (struct bus_out_frame){ .type = type };
+    int r;
     if (type == 'a') {
-        if (!contents) return -EINVAL;
-        size_t alignment = signature_alignment(*contents);
-        if (!alignment) return -EINVAL;
-        position = align_up(position, 4U);
-        uint32_t length;
-        int result = data_u32(message->data, position, limit, &length);
-        if (result < 0) return result;
-        start = align_up(position + 4U, alignment);
-        if (start > limit || length > limit - start) return -EBADMSG;
-        end = start + length;
+        size_t a = sig_align(*contents);
+        if (!a) return -EINVAL;
+        if ((r = buffer_align(&m->body, 4U)) < 0) return r;
+        f->length_position = m->body.length;
+        if ((r = buffer_u32(&m->body, 0)) < 0 || (r = buffer_align(&m->body, a)) < 0) return r;
+        f->data_start = m->body.length;
     } else if (type == TOMOE_BUS_STRUCT || type == TOMOE_BUS_DICT_ENTRY) {
-        if (!contents) return -EINVAL;
-        start = align_up(position, 8U);
-        int result = position_after(message->data, start, contents, limit, &end);
-        if (result < 0) return result;
+        if ((r = buffer_align(&m->body, 8U)) < 0) return r;
     } else if (type == 'v') {
-        const char *wire;
-        size_t after;
-        int result = data_signature(message->data, position, limit, &wire,
-                                    &after);
-        if (result < 0) return result;
-        if (contents && strcmp(contents, wire)) return -EBADMSG;
-        result = position_after(message->data, after, wire, limit, &end);
-        if (result < 0) return result;
-        start = after;
-        inner = wire;
-    } else {
-        return -EINVAL;
-    }
-    int result = parent_advance(message);
-    if (result < 0) return result;
-    result = message_push(message, end, inner, 0, type == 'a');
-    if (result < 0) return result;
-    message->cursor = start;
-    return 1;
+        if ((r = buffer_dbus_str(&m->body, contents, 1)) < 0) return r;
+    } else return -EINVAL;
+    m->out_depth++;
+    if (m->signature_suppress++) return 0;
+    if (type == 'v') return signature_record(m, "v");
+    if (type == 'a') return (r = signature_record(m, "a")) < 0 ? r : signature_record(m, contents);
+    if ((r = signature_record(m, type == TOMOE_BUS_STRUCT ? "(" : "{")) < 0 || (r = signature_record(m, contents)) < 0) return r;
+    return signature_record(m, type == TOMOE_BUS_STRUCT ? ")" : "}");
 }
-
-static int signature_record(struct tomoe_bus_message *message,
-                            const char *text) {
-    size_t length = strlen(message->out_signature);
-    size_t extra = strlen(text);
-    if (length + extra + 1U > sizeof(message->out_signature)) return -E2BIG;
-    memcpy(message->out_signature + length, text, extra + 1U);
-    return 0;
+int tomoe_message_open_container(struct tomoe_bus_message *m, char type, const char *contents) {
+    if (!m) return -EINVAL;
+    int r = message_open_container(m, type, contents);
+    return r < 0 ? r : 1;
 }
-
-static int message_write_text(struct tomoe_bus_message *message,
-                              const char *text) {
-    size_t length = strlen(text);
-    if (length > UINT32_MAX) return -E2BIG;
-    int result = buffer_u32(&message->body, (uint32_t)length);
-    if (result < 0) return result;
-    result = buffer_add(&message->body, text, length);
-    if (result < 0) return result;
-    return buffer_byte(&message->body, 0);
-}
-
-static int message_write_signature(struct tomoe_bus_message *message,
-                                   const char *signature) {
-    size_t length = strlen(signature);
-    if (length > UINT8_MAX) return -E2BIG;
-    int result = buffer_byte(&message->body, (uint8_t)length);
-    if (result < 0) return result;
-    result = buffer_add(&message->body, signature, length);
-    if (result < 0) return result;
-    return buffer_byte(&message->body, 0);
-}
-
-static int message_open_container(struct tomoe_bus_message *message, char type,
-                                  const char *contents) {
-    if (message->out_depth >= BUS_MAX_DEPTH) return -ENOBUFS;
-    if (type == 'a') {
-        if (!contents) return -EINVAL;
-        size_t alignment = signature_alignment(*contents);
-        if (!alignment) return -EINVAL;
-        int result = buffer_align(&message->body, 4U);
-        if (result < 0) return result;
-        struct bus_out_frame *frame = &message->out_frames[message->out_depth];
-        frame->type = 'a';
-        frame->length_position = message->body.length;
-        result = buffer_u32(&message->body, 0);
-        if (result < 0) return result;
-        result = buffer_align(&message->body, alignment);
-        if (result < 0) return result;
-        frame->data_start = message->body.length;
-        message->out_depth++;
-        int record = message->signature_suppress == 0;
-        message->signature_suppress++;
-        if (!record) return 0;
-        result = signature_record(message, "a");
-        if (result < 0) return result;
-        return signature_record(message, contents);
-    }
-    if (type == TOMOE_BUS_STRUCT || type == TOMOE_BUS_DICT_ENTRY) {
-        if (!contents) return -EINVAL;
-        int result = buffer_align(&message->body, 8U);
-        if (result < 0) return result;
-        struct bus_out_frame *frame = &message->out_frames[message->out_depth];
-        frame->type = type;
-        frame->length_position = 0;
-        frame->data_start = 0;
-        message->out_depth++;
-        int record = message->signature_suppress == 0;
-        message->signature_suppress++;
-        if (!record) return 0;
-        result = signature_record(message,
-                                  type == TOMOE_BUS_STRUCT ? "(" : "{");
-        if (result < 0) return result;
-        result = signature_record(message, contents);
-        if (result < 0) return result;
-        return signature_record(message,
-                                type == TOMOE_BUS_STRUCT ? ")" : "}");
-    }
-    if (type == 'v') {
-        if (!contents) return -EINVAL;
-        int result = message_write_signature(message, contents);
-        if (result < 0) return result;
-        struct bus_out_frame *frame = &message->out_frames[message->out_depth];
-        frame->type = 'v';
-        frame->length_position = 0;
-        frame->data_start = 0;
-        message->out_depth++;
-        int record = message->signature_suppress == 0;
-        message->signature_suppress++;
-        if (!record) return 0;
-        return signature_record(message, "v");
-    }
-    return -EINVAL;
-}
-
-int tomoe_message_open_container(struct tomoe_bus_message *message, char type,
-                                 const char *contents) {
-    if (!message) return -EINVAL;
-    int result = message_open_container(message, type, contents);
-    return result < 0 ? result : 1;
-}
-
-int tomoe_message_close_container(struct tomoe_bus_message *message) {
-    if (!message) return -EINVAL;
-    if (message->out_depth <= 0) return -EINVAL;
-    struct bus_out_frame *frame = &message->out_frames[--message->out_depth];
-    if (message->signature_suppress > 0) message->signature_suppress--;
-    if (frame->type == 'a') {
-        size_t length = message->body.length - frame->data_start;
-        if (length > UINT32_MAX) return -E2BIG;
-        message->body.data[frame->length_position] = (uint8_t)length;
-        message->body.data[frame->length_position + 1U] = (uint8_t)(length >> 8);
-        message->body.data[frame->length_position + 2U] = (uint8_t)(length >> 16);
-        message->body.data[frame->length_position + 3U] = (uint8_t)(length >> 24);
+int tomoe_message_close_container(struct tomoe_bus_message *m) {
+    if (!m || m->out_depth <= 0) return -EINVAL;
+    struct bus_out_frame *f = &m->out_frames[--m->out_depth];
+    if (m->signature_suppress > 0) m->signature_suppress--;
+    if (f->type == 'a') {
+        size_t len = m->body.length - f->data_start;
+        if (len > UINT32_MAX) return -E2BIG;
+        put_le32(m->body.data + f->length_position, (uint32_t)len);
     }
     return 1;
 }
-
-static int message_append_basic(struct tomoe_bus_message *message, char type,
-                                va_list *ap) {
-    size_t alignment = signature_alignment(type);
-    if (!alignment) return -EINVAL;
-    uint8_t bytes[8] = {0};
-    const void *data = bytes;
-    size_t length = 0;
-    switch (type) {
-    case 'y': {
-        bytes[0] = (uint8_t)va_arg(*ap, int);
-        length = 1;
-        break;
-    }
-    case 'b': {
-        int value = va_arg(*ap, int);
-        uint32_t encoded = value ? 1U : 0U;
-        for (size_t index = 0; index < 4U; index++)
-            bytes[index] = (uint8_t)(encoded >> (index * 8U));
-        length = 4;
-        break;
-    }
-    case 'n': {
-        uint16_t value = (uint16_t)va_arg(*ap, int);
-        bytes[0] = (uint8_t)value;
-        bytes[1] = (uint8_t)(value >> 8);
-        length = 2;
-        break;
-    }
-    case 'q': {
-        uint16_t value = (uint16_t)va_arg(*ap, int);
-        bytes[0] = (uint8_t)value;
-        bytes[1] = (uint8_t)(value >> 8);
-        length = 2;
-        break;
-    }
-    case 'i': {
-        uint32_t value = (uint32_t)va_arg(*ap, int32_t);
-        for (size_t index = 0; index < 4U; index++)
-            bytes[index] = (uint8_t)(value >> (index * 8U));
-        length = 4;
-        break;
-    }
-    case 'u': {
-        uint32_t value = (uint32_t)va_arg(*ap, uint32_t);
-        for (size_t index = 0; index < 4U; index++)
-            bytes[index] = (uint8_t)(value >> (index * 8U));
-        length = 4;
-        break;
-    }
-    case 'x': {
-        uint64_t value = (uint64_t)va_arg(*ap, int64_t);
-        for (size_t index = 0; index < 8U; index++)
-            bytes[index] = (uint8_t)(value >> (index * 8U));
-        length = 8;
-        break;
-    }
-    case 't': {
-        uint64_t value = va_arg(*ap, uint64_t);
-        for (size_t index = 0; index < 8U; index++)
-            bytes[index] = (uint8_t)(value >> (index * 8U));
-        length = 8;
-        break;
-    }
-    case 'd': {
-        double value = va_arg(*ap, double);
-        uint64_t bits;
-        memcpy(&bits, &value, sizeof(bits));
-        for (size_t index = 0; index < 8U; index++)
-            bytes[index] = (uint8_t)(bits >> (index * 8U));
-        length = 8;
-        break;
-    }
-    default:
-        break;
-    }
-    int result = buffer_align(&message->body, alignment);
-    if (result < 0) return result;
-    if (length) {
-        result = buffer_add(&message->body, data, length);
-        if (result < 0) return result;
-    } else if (type == 's' || type == 'o') {
-        const char *value = va_arg(*ap, const char *);
-        if (!value) return -EINVAL;
-        result = message_write_text(message, value);
-        if (result < 0) return result;
-    } else if (type == 'g') {
-        const char *value = va_arg(*ap, const char *);
-        if (!value) return -EINVAL;
-        result = message_write_signature(message, value);
-        if (result < 0) return result;
-    } else if (type == 'h') {
-        int value = va_arg(*ap, int);
-        uint32_t encoded = (uint32_t)value;
-        for (size_t index = 0; index < 4U; index++)
-            bytes[index] = (uint8_t)(encoded >> (index * 8U));
-        result = buffer_add(&message->body, bytes, 4U);
-        if (result < 0) return result;
+static int message_append_basic(struct tomoe_bus_message *m, char t, va_list *ap) {
+    size_t a = sig_align(t);
+    if (!a || !basic_type(t)) return -EINVAL;
+    int r = buffer_align(&m->body, a);
+    if (r < 0) return r;
+    if (t == 's' || t == 'o' || t == 'g') {
+        const char *v = va_arg(*ap, const char *);
+        r = v ? buffer_dbus_str(&m->body, v, t == 'g') : -EINVAL;
     } else {
-        return -EINVAL;
+        uint8_t b[8]; uint64_t v = 0;
+        if (t == 'y') v = (uint8_t)va_arg(*ap, int);
+        else if (t == 'b') v = va_arg(*ap, int) ? 1U : 0U;
+        else if (t == 'n' || t == 'q') v = (uint16_t)va_arg(*ap, int);
+        else if (t == 'i' || t == 'h') v = (uint32_t)va_arg(*ap, int32_t);
+        else if (t == 'u') v = va_arg(*ap, uint32_t);
+        else if (t == 'x') v = (uint64_t)va_arg(*ap, int64_t);
+        else if (t == 't') v = va_arg(*ap, uint64_t);
+        else { double d = va_arg(*ap, double); memcpy(&v, &d, 8); }
+        for (size_t i = 0; i < a; i++) b[i] = (uint8_t)(v >> (i * 8U));
+        r = buffer_add(&m->body, b, a);
     }
-    if (message->signature_suppress) return 0;
-    char text[2] = { type, 0 };
-    return signature_record(message, text);
+    if (r < 0 || m->signature_suppress) return r;
+    char text[2] = { t, 0 };
+    return signature_record(m, text);
 }
-
-static int message_append_one(struct tomoe_bus_message *message,
-                              const char **cursor, va_list *ap);
-
-static int message_append_container_args(struct tomoe_bus_message *message,
-                                         char type, const char *contents,
-                                         va_list *ap) {
-    int result = message_open_container(message, type, contents);
-    if (result < 0) return result;
-    if (type == 'a') {
-        size_t count = va_arg(*ap, size_t);
-        for (size_t index = 0; index < count; index++) {
-            const char *inner = contents;
-            result = message_append_one(message, &inner, ap);
-            if (result < 0) return result;
+static int message_append_one(struct tomoe_bus_message *m, const char **cursor, va_list *ap) {
+    char c = **cursor;
+    if (!c) return -EINVAL;
+    if (c == 'a' || c == '(' || c == '{' || c == 'v') {
+        char sub[BUS_MAX_SIGNATURE], kind = c == '(' ? TOMOE_BUS_STRUCT : c == '{' ? TOMOE_BUS_DICT_ENTRY : c;
+        const char *contents;
+        if (c == 'v') { if (!(contents = va_arg(*ap, const char *))) return -EINVAL; (*cursor)++; }
+        else {
+            const char *after = sig_after(*cursor);
+            if (!after) return -EINVAL;
+            size_t len = (size_t)(after - (*cursor + 1)) - (c == 'a' ? 0U : 1U);
+            if (len >= sizeof(sub)) return -E2BIG;
+            memcpy(sub, *cursor + 1, len); sub[len] = '\0';
+            contents = sub; *cursor = after;
         }
-        return tomoe_message_close_container(message);
+        int r = message_open_container(m, kind, contents);
+        if (r < 0) return r;
+        if (kind == 'a') {
+            for (size_t n = va_arg(*ap, size_t); n--; ) {
+                const char *in = contents;
+                if ((r = message_append_one(m, &in, ap)) < 0) return r;
+            }
+        } else {
+            for (const char *in = contents; *in; ) if ((r = message_append_one(m, &in, ap)) < 0) return r;
+        }
+        return tomoe_message_close_container(m);
     }
-    const char *inner = contents;
-    while (*inner) {
-        result = message_append_one(message, &inner, ap);
-        if (result < 0) return result;
-    }
-    return tomoe_message_close_container(message);
+    int r = message_append_basic(m, c, ap);
+    if (r >= 0) (*cursor)++;
+    return r;
 }
-
-static int message_append_one(struct tomoe_bus_message *message,
-                              const char **cursor, va_list *ap) {
-    if (!**cursor) return -EINVAL;
-    if (**cursor == 'a') {
-        const char *contents = *cursor + 1;
-        const char *after = signature_after(contents);
-        if (!after) return -EINVAL;
-        size_t length = (size_t)(after - contents);
-        if (length >= BUS_MAX_SIGNATURE) return -E2BIG;
-        char element[BUS_MAX_SIGNATURE];
-        memcpy(element, contents, length);
-        element[length] = '\0';
-        int result = message_append_container_args(message, 'a', element, ap);
-        *cursor = after;
-        return result;
-    }
-    if (**cursor == '(' || **cursor == '{') {
-        char open = **cursor;
-        char close = open == '(' ? ')' : '}';
-        const char *contents = *cursor + 1;
-        const char *end = contents;
-        while (*end && *end != close) {
-            end = signature_after(end);
-            if (!end) return -EINVAL;
-        }
-        if (*end != close) return -EINVAL;
-        size_t length = (size_t)(end - contents);
-        if (length >= BUS_MAX_SIGNATURE) return -E2BIG;
-        char inner[BUS_MAX_SIGNATURE];
-        memcpy(inner, contents, length);
-        inner[length] = '\0';
-        int result = message_append_container_args(
-            message, open == '(' ? TOMOE_BUS_STRUCT : TOMOE_BUS_DICT_ENTRY,
-            inner, ap);
-        *cursor = end + 1;
-        return result;
-    }
-    if (**cursor == 'v') {
-        const char *inner = va_arg(*ap, const char *);
-        if (!inner) return -EINVAL;
-        int result = message_append_container_args(message, 'v', inner, ap);
-        (*cursor)++;
-        return result;
-    }
-    int result = message_append_basic(message, **cursor, ap);
-    if (result < 0) return result;
-    (*cursor)++;
+static int message_append_va(struct tomoe_bus_message *m, const char *sig, va_list *ap) {
+    for (const char *c = sig ? sig : ""; *c; ) { int r = message_append_one(m, &c, ap); if (r < 0) return r; }
     return 0;
 }
-
-static int message_append_va(struct tomoe_bus_message *message,
-                             const char *signature, va_list *ap) {
-    const char *cursor = signature;
-    while (*cursor) {
-        int result = message_append_one(message, &cursor, ap);
-        if (result < 0) return result;
-    }
-    return 0;
+static int field_add(struct bus_buffer *fields, size_t base, uint8_t code, char type, const void *value) {
+    uint8_t hdr[4] = { code, 1, (uint8_t)type, 0 };
+    int r = buffer_align_from(fields, base, 8U);
+    if (r >= 0) r = buffer_add(fields, hdr, 4);
+    if (r >= 0) r = buffer_align_from(fields, base, sig_align(type));
+    if (r < 0) return r;
+    if (type == 'u') return buffer_u32(fields, *(const uint32_t *)value);
+    return (type == 's' || type == 'o' || type == 'g') ? buffer_dbus_str(fields, value, type == 'g') : -EINVAL;
 }
-
-static int field_add(struct bus_buffer *fields, uint8_t code, char type,
-                     const void *value) {
-    int result = buffer_align(fields, 8U);
-    if (result < 0) return result;
-    result = buffer_byte(fields, code);
-    if (result < 0) return result;
-    result = buffer_byte(fields, 1);
-    if (result < 0) return result;
-    result = buffer_byte(fields, (uint8_t)type);
-    if (result < 0) return result;
-    result = buffer_byte(fields, 0);
-    if (result < 0) return result;
-    result = buffer_align(fields, signature_alignment(type));
-    if (result < 0) return result;
-    switch (type) {
-    case 'u':
-        return buffer_u32(fields, *(const uint32_t *)value);
-    case 's':
-    case 'o': {
-        const char *text = value;
-        size_t length = strlen(text);
-        if (length > UINT32_MAX) return -E2BIG;
-        result = buffer_u32(fields, (uint32_t)length);
-        if (result < 0) return result;
-        result = buffer_add(fields, text, length);
-        if (result < 0) return result;
-        return buffer_byte(fields, 0);
+static void slot_free(struct tomoe_bus_slot *s) {
+    if (s->kind == BUS_SLOT_MATCH && s->rule) {
+        free(s->rule->sender); free(s->rule->path); free(s->rule->path_ns);
+        free(s->rule->interface); free(s->rule->member); free(s->rule->arg0); free(s->rule->arg0_ns);
+        free(s->rule);
     }
-    case 'g': {
-        const char *text = value;
-        size_t length = strlen(text);
-        if (length > UINT8_MAX) return -E2BIG;
-        result = buffer_byte(fields, (uint8_t)length);
-        if (result < 0) return result;
-        result = buffer_add(fields, text, length);
-        if (result < 0) return result;
-        return buffer_byte(fields, 0);
-    }
-    default:
-        return -EINVAL;
-    }
+    if (s->kind == BUS_SLOT_OBJECT) { free(s->path); free(s->interface); }
+    if (s->kind == BUS_SLOT_CALL && s->collected) tomoe_message_unref(s->collected);
+    free(s);
 }
-
-static void slot_free(struct tomoe_bus_slot *slot) {
-    if (slot->kind == BUS_SLOT_OBJECT) {
-        free(slot->path);
-        free(slot->interface);
-    }
-    if (slot->kind == BUS_SLOT_CALL && slot->collected)
-        tomoe_message_unref(slot->collected);
-    free(slot);
+static void slot_unlink(struct tomoe_bus_slot *s) {
+    if (!s->bus) return;
+    for (struct tomoe_bus_slot **c = &s->bus->slots; *c; c = &(*c)->next)
+        if (*c == s) { *c = s->next; s->next = NULL; s->bus = NULL; return; }
 }
-
-static void slot_unlink(struct tomoe_bus_slot *slot) {
-    if (!slot->bus) return;
-    struct tomoe_bus_slot **cursor = &slot->bus->slots;
-    while (*cursor) {
-        if (*cursor == slot) {
-            *cursor = slot->next;
-            slot->next = NULL;
-            slot->bus = NULL;
-            return;
-        }
-        cursor = &(*cursor)->next;
-    }
+static void slot_drop(struct tomoe_bus_slot *s) { slot_unlink(s); s->refs = 0; slot_free(s); }
+static void slot_link(struct tomoe_bus *bus, struct tomoe_bus_slot *s) { s->bus = bus; s->next = bus->slots; bus->slots = s; }
+static struct tomoe_bus_slot *slot_new(int kind) {
+    struct tomoe_bus_slot *s = calloc(1, sizeof(*s));
+    if (s) { s->refs = 1; s->kind = kind; }
+    return s;
 }
+void tomoe_bus_slot_unref(struct tomoe_bus_slot *s) { if (s && !--s->refs && !s->running) slot_drop(s); }
 
-void tomoe_bus_slot_unref(struct tomoe_bus_slot *slot) {
-    if (!slot) return;
-    if (--slot->refs) return;
-    if (slot->running) return;
-    slot_unlink(slot);
-    slot_free(slot);
+static int hex_nibble(int ch) {
+    return (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'A' && ch <= 'F') ? ch - 'A' + 10 :
+           (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : -1;
 }
-
 static int bus_connect_socket(const char *address, int *error) {
-    if (!address) {
-        *error = EINVAL;
-        return -1;
-    }
-    const char *cursor = address;
-    if (!strncmp(cursor, "unix:", 5)) cursor += 5;
-    else {
-        *error = EOPNOTSUPP;
-        return -1;
-    }
-    const char *path = NULL;
-    const char *abstract = NULL;
-    size_t path_length = 0, abstract_length = 0;
+    if (!address) { *error = EINVAL; return -1; }
+    if (strncmp(address, "unix:", 5)) { *error = EOPNOTSUPP; return -1; }
+    const char *cursor = address + 5, *path = NULL, *abstract = NULL;
+    size_t path_len = 0, abs_len = 0;
     while (*cursor && *cursor != ';') {
-        const char *field = cursor;
-        const char *end = field + strcspn(field, ",;");
-        const char *equal = memchr(field, '=', (size_t)(end - field));
-        if (!equal) {
-            *error = EINVAL;
-            return -1;
-        }
-        size_t key = (size_t)(equal - field);
-        const char *value = equal + 1;
-        if (key == 4 && !strncmp(field, "path", 4)) {
-            path = value;
-            path_length = (size_t)(end - value);
-        } else if (key == 8 && !strncmp(field, "abstract", 8)) {
-            abstract = value;
-            abstract_length = (size_t)(end - value);
-        }
+        const char *end = cursor + strcspn(cursor, ",;");
+        const char *eq = memchr(cursor, '=', (size_t)(end - cursor));
+        if (!eq) { *error = EINVAL; return -1; }
+        size_t klen = (size_t)(eq - cursor);
+        if (klen == 4 && !strncmp(cursor, "path", 4)) { path = eq + 1; path_len = (size_t)(end - path); }
+        else if (klen == 8 && !strncmp(cursor, "abstract", 8)) { abstract = eq + 1; abs_len = (size_t)(end - abstract); }
         if (*end != ',') break;
         cursor = end + 1;
     }
     struct sockaddr_un local = { .sun_family = AF_UNIX };
-    size_t length = 0;
+    size_t len = 0;
     if (abstract) {
-        length = abstract_length;
-        if (length + 2U > sizeof(local.sun_path)) {
-            *error = ENAMETOOLONG;
-            return -1;
-        }
-        local.sun_path[0] = '\0';
-        memcpy(local.sun_path + 1, abstract, length);
-        length += 1U;
+        if (abs_len + 2U > sizeof(local.sun_path)) { *error = ENAMETOOLONG; return -1; }
+        local.sun_path[0] = '\0'; memcpy(local.sun_path + 1, abstract, abs_len); len = abs_len + 1U;
     } else {
-        char decoded[sizeof(local.sun_path)];
-        size_t written = 0;
-        for (const char *source = path; source && source < path + path_length; source++) {
-            if (*source == '%' && source + 2 < path + path_length) {
-                int value = 0;
-                for (int index = 0; index < 2; index++) {
-                    int digit = source[1 + index];
-                    if (digit >= '0' && digit <= '9') digit -= '0';
-                    else if (digit >= 'A' && digit <= 'F') digit -= 'A' - 10;
-                    else if (digit >= 'a' && digit <= 'f') digit -= 'a' - 10;
-                    else {
-                        *error = EINVAL;
-                        return -1;
-                    }
-                    value = value << 4 | digit;
-                }
-                if (written + 1U >= sizeof(decoded)) {
-                    *error = ENAMETOOLONG;
-                    return -1;
-                }
-                decoded[written++] = (char)value;
-                source += 2;
-            } else {
-                if (written + 1U >= sizeof(decoded)) {
-                    *error = ENAMETOOLONG;
-                    return -1;
-                }
-                decoded[written++] = *source;
+        if (!path || !path_len) { *error = EINVAL; return -1; }
+        for (const char *s = path; s < path + path_len; s++) {
+            char ch = *s;
+            if (ch == '%' && s + 2 < path + path_len) {
+                int hi = hex_nibble(s[1]), lo = hex_nibble(s[2]);
+                if (hi < 0 || lo < 0) { *error = EINVAL; return -1; }
+                ch = (char)((hi << 4) | lo); s += 2;
             }
+            if (len + 1U >= sizeof(local.sun_path)) { *error = ENAMETOOLONG; return -1; }
+            local.sun_path[len++] = ch;
         }
-        if (!path || !written) {
-            *error = EINVAL;
-            return -1;
-        }
-        decoded[written] = '\0';
-        memcpy(local.sun_path, decoded, written + 1U);
-        length = written;
+        local.sun_path[len] = '\0';
     }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        *error = errno;
-        return -1;
-    }
-    socklen_t address_length =
-        (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length);
-    if (connect(fd, (struct sockaddr *)&local, address_length) < 0) {
-        *error = errno;
-        close(fd);
-        return -1;
-    }
+    if (fd < 0) { *error = errno; return -1; }
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+    if (connect(fd, (struct sockaddr *)&local, alen) < 0) { *error = errno; close(fd); return -1; }
     return fd;
 }
-
-static int bus_read_line(int fd, char *buffer, size_t capacity) {
-    size_t used = 0;
-    while (used + 1U < capacity) {
-        ssize_t count = read(fd, buffer + used, capacity - used - 1U);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (!count) return -ECONNRESET;
-        used += (size_t)count;
-        buffer[used] = '\0';
-        if (memchr(buffer, '\n', used)) return 0;
-    }
-    return -ENOBUFS;
-}
-
 static int bus_authenticate(int fd) {
-    char uid[32];
-    int length = snprintf(uid, sizeof(uid), "%u", (unsigned)getuid());
-    if (length <= 0 || (size_t)length >= sizeof(uid)) return -EINVAL;
-    char header[64];
-    int header_length = snprintf(header, sizeof(header), "AUTH EXTERNAL ");
-    size_t written = 0;
-    char line[160];
-    line[written++] = '\0';
-    memcpy(line + written, header, (size_t)header_length);
-    written += (size_t)header_length;
-    for (int index = 0; index < length; index++) {
-        static const char digits[] = "0123456789ABCDEF";
-        unsigned char byte = (unsigned char)uid[index];
-        line[written++] = digits[byte >> 4];
-        line[written++] = digits[byte & 0x0fU];
+    char uid[32], line[160], resp[512];
+    int len = snprintf(uid, sizeof(uid), "%u", (unsigned)getuid());
+    if (len <= 0 || (size_t)len >= sizeof(uid)) return -EINVAL;
+    static const char prefix[] = "\0AUTH EXTERNAL ", digits[] = "0123456789ABCDEF", begin[] = "BEGIN\r\n";
+    size_t w = sizeof(prefix) - 1U, used = 0;
+    memcpy(line, prefix, w);
+    for (int i = 0; i < len; i++) { line[w++] = digits[(unsigned char)uid[i] >> 4]; line[w++] = digits[uid[i] & 0x0f]; }
+    line[w++] = '\r'; line[w++] = '\n';
+    if (write(fd, line, w) != (ssize_t)w) return -EIO;
+    while (used + 1U < sizeof(resp)) {
+        ssize_t n = read(fd, resp + used, sizeof(resp) - used - 1U);
+        if (n < 0) { if (errno == EINTR) continue; return -errno; }
+        if (!n) return -ECONNRESET;
+        used += (size_t)n; resp[used] = '\0';
+        if (memchr(resp, '\n', used)) break;
     }
-    line[written++] = '\r';
-    line[written++] = '\n';
-    if (write(fd, line, written) != (ssize_t)written) return -EIO;
-    char response[512];
-    int result = bus_read_line(fd, response, sizeof(response));
-    if (result < 0) return result;
-    if (!strncmp(response, "REJECTED", 8) || !strncmp(response, "ERROR", 5))
-        return -EACCES;
-    if (strncmp(response, "OK ", 3)) return -EACCES;
-    static const char begin[] = "BEGIN\r\n";
-    if (write(fd, begin, sizeof(begin) - 1U) != (ssize_t)(sizeof(begin) - 1U))
-        return -EIO;
-    return 0;
+    if (!memchr(resp, '\n', used)) return -ENOBUFS;
+    if (strncmp(resp, "OK ", 3)) return -EACCES;
+    return write(fd, begin, sizeof(begin) - 1U) == (ssize_t)(sizeof(begin) - 1U) ? 0 : -EIO;
 }
-
 static int bus_try_flush(struct tomoe_bus *bus) {
     while (bus->output_start < bus->output.length) {
-        ssize_t count = send(bus->fd, bus->output.data + bus->output_start,
-                             bus->output.length - bus->output_start,
-                             MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return -EAGAIN;
-            return -errno;
-        }
-        if (!count) return -EIO;
-        bus->output_start += (size_t)count;
+        ssize_t n = send(bus->fd, bus->output.data + bus->output_start,
+                         bus->output.length - bus->output_start, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) { if (errno == EINTR) continue; return (errno == EAGAIN || errno == EWOULDBLOCK) ? -EAGAIN : -errno; }
+        if (!n) return -EIO;
+        bus->output_start += (size_t)n;
     }
-    bus->output.length = 0;
-    bus->output_start = 0;
+    bus->output.length = bus->output_start = 0;
     return 0;
 }
-
-static int bus_queue(struct tomoe_bus *bus, const void *data, size_t length) {
-    int result = buffer_add(&bus->output, data, length);
-    if (result < 0) return result;
-    result = bus_try_flush(bus);
-    if (result == -EAGAIN) return 0;
-    return result;
+static int message_seal(struct tomoe_bus *bus, struct tomoe_bus_message *m) {
+    if (m->out_depth) return -EBADMSG;
+    if (m->discard) return 0;
+    if (m->body.length > UINT32_MAX) return -E2BIG;
+    if (!(m->serial = ++bus->next_serial)) m->serial = ++bus->next_serial;
+    size_t start = bus->output.length, base = start + 16U;
+    uint8_t fixed[16] = { 'l', m->type, m->type == BUS_TYPE_CALL ? 0 : 1, 1 };
+    int r = buffer_add(&bus->output, fixed, 16);
+    if (r >= 0 && m->path) r = field_add(&bus->output, base, BUS_FIELD_PATH, 'o', m->path);
+    if (r >= 0 && m->interface) r = field_add(&bus->output, base, BUS_FIELD_INTERFACE, 's', m->interface);
+    if (r >= 0 && m->member) r = field_add(&bus->output, base, BUS_FIELD_MEMBER, 's', m->member);
+    if (r >= 0 && m->error_name) r = field_add(&bus->output, base, BUS_FIELD_ERROR, 's', m->error_name);
+    if (r >= 0 && m->reply_serial) { uint32_t s = m->reply_serial; r = field_add(&bus->output, base, BUS_FIELD_REPLY, 'u', &s); }
+    if (r >= 0 && m->destination) r = field_add(&bus->output, base, BUS_FIELD_DESTINATION, 's', m->destination);
+    if (r >= 0 && *m->out_signature) r = field_add(&bus->output, base, BUS_FIELD_SIGNATURE, 'g', m->out_signature);
+    size_t flen = bus->output.length - base;
+    if (r >= 0 && flen > UINT32_MAX) r = -E2BIG;
+    if (r >= 0) {
+        put_le32(bus->output.data + start + 4, (uint32_t)m->body.length);
+        put_le32(bus->output.data + start + 8, m->serial);
+        put_le32(bus->output.data + start + 12, (uint32_t)flen);
+        r = buffer_zero(&bus->output, (8U - ((16U + flen) & 7U)) & 7U);
+        if (r >= 0) r = buffer_add(&bus->output, m->body.data, m->body.length);
+    }
+    if (r < 0) { bus->output.length = start; return r; }
+    r = bus_try_flush(bus);
+    return r == -EAGAIN ? 0 : r;
 }
-
-static int message_seal(struct tomoe_bus *bus,
-                        struct tomoe_bus_message *message) {
-    if (message->out_depth) return -EBADMSG;
-    if (message->discard) return 0;
-    struct bus_buffer fields = {0};
-    int result = 0;
-    message->serial = ++bus->next_serial;
-    if (!message->serial) message->serial = ++bus->next_serial;
-    if (message->path) {
-        result = field_add(&fields, BUS_FIELD_PATH, 'o', message->path);
-        if (result < 0) goto failed;
-    }
-    if (message->interface) {
-        result = field_add(&fields, BUS_FIELD_INTERFACE, 's',
-                           message->interface);
-        if (result < 0) goto failed;
-    }
-    if (message->member) {
-        result = field_add(&fields, BUS_FIELD_MEMBER, 's', message->member);
-        if (result < 0) goto failed;
-    }
-    if (message->error_name) {
-        result = field_add(&fields, BUS_FIELD_ERROR, 's', message->error_name);
-        if (result < 0) goto failed;
-    }
-    if (message->reply_serial) {
-        uint32_t serial = message->reply_serial;
-        result = field_add(&fields, BUS_FIELD_REPLY, 'u', &serial);
-        if (result < 0) goto failed;
-    }
-    if (message->destination) {
-        result = field_add(&fields, BUS_FIELD_DESTINATION, 's',
-                           message->destination);
-        if (result < 0) goto failed;
-    }
-    if (*message->out_signature) {
-        result = field_add(&fields, BUS_FIELD_SIGNATURE, 'g',
-                           message->out_signature);
-        if (result < 0) goto failed;
-    }
-    size_t body_length = message->body.length;
-    if (body_length > UINT32_MAX) {
-        result = -E2BIG;
-        goto failed;
-    }
-    uint8_t fixed[16];
-    fixed[0] = 'l';
-    fixed[1] = message->type;
-    fixed[2] = message->type == BUS_TYPE_CALL ? 0 : 1;
-    fixed[3] = 1;
-    uint32_t length32 = (uint32_t)body_length;
-    uint32_t serial = message->serial;
-    uint32_t fields_length = (uint32_t)fields.length;
-    for (size_t index = 0; index < 4U; index++) {
-        fixed[4 + index] = (uint8_t)(length32 >> (index * 8U));
-        fixed[8 + index] = (uint8_t)(serial >> (index * 8U));
-        fixed[12 + index] = (uint8_t)(fields_length >> (index * 8U));
-    }
-    result = bus_queue(bus, fixed, sizeof(fixed));
-    if (result < 0) goto failed;
-    result = bus_queue(bus, fields.data, fields.length);
-    if (result < 0) goto failed;
-    size_t padding = (8U - ((16U + fields.length) % 8U)) % 8U;
-    if (padding) {
-        static const uint8_t zeros[8] = {0};
-        result = bus_queue(bus, zeros, padding);
-        if (result < 0) goto failed;
-    }
-    result = bus_queue(bus, message->body.data, message->body.length);
-failed:
-    free(fields.data);
-    return result;
+static void message_init_out(struct tomoe_bus_message *m, struct tomoe_bus *bus, uint8_t type,
+        const char *dest, const char *path, const char *iface, const char *member) {
+    *m = (struct tomoe_bus_message){
+        .refs = 1, .depth = 1, .borrowed = 1, .bus = bus, .type = type,
+        .destination = dest, .path = path, .interface = iface, .member = member,
+    };
+    m->signature = m->out_signature; m->frames[0].signature = m->signature_buffer;
 }
-
-static struct tomoe_bus_message *message_new(struct tomoe_bus *bus,
-                                             uint8_t type) {
-    struct tomoe_bus_message *message = calloc(1, sizeof(*message));
-    if (!message) return NULL;
-    message->refs = 1;
-    message->bus = bus;
-    message->type = type;
-    message->signature = message->out_signature;
-    message->depth = 1;
-    message->frames[0].end = 0;
-    message->frames[0].signature = message->signature_buffer;
-    message->frames[0].position = 0;
-    return message;
-}
-
-struct tomoe_bus_message *tomoe_message_ref(struct tomoe_bus_message *message) {
-    if (!message) return NULL;
-    message->refs++;
-    return message;
-}
-
-void tomoe_message_unref(struct tomoe_bus_message *message) {
-    if (!message) return;
-    if (--message->refs) return;
-    free(message->path);
-    free(message->interface);
-    free(message->member);
-    free(message->destination);
-    free(message->error_name);
-    free(message->sender);
-    free(message->data);
-    free(message->body.data);
-    free(message);
-}
-
-const char *tomoe_message_sender(const struct tomoe_bus_message *message) {
-    return message ? message->sender : NULL;
-}
-
-const char *tomoe_message_path(const struct tomoe_bus_message *message) {
-    return message ? message->path : NULL;
-}
-
-const char *tomoe_message_interface(const struct tomoe_bus_message *message) {
-    return message ? message->interface : NULL;
-}
-
-const char *tomoe_message_member(const struct tomoe_bus_message *message) {
-    return message ? message->member : NULL;
-}
-
-const char *tomoe_message_error(const struct tomoe_bus_message *message) {
-    return message ? message->error_name : NULL;
-}
-
-static int message_parse(struct tomoe_bus *bus, const uint8_t *data,
-                         size_t size, struct tomoe_bus_message **out) {
-    if (size < 16U || data[0] != 'l' || data[3] != 1) return -EBADMSG;
-    uint32_t body_length;
-    uint32_t serial;
-    uint32_t fields_length;
-    int result = data_u32(data, 4, size, &body_length);
-    if (result < 0) return result;
-    result = data_u32(data, 8, size, &serial);
-    if (result < 0) return result;
-    result = data_u32(data, 12, size, &fields_length);
-    if (result < 0) return result;
-    size_t fields_start = 16U;
-    if (fields_length > size - fields_start) return -EBADMSG;
-    size_t fields_end = fields_start + fields_length;
-    size_t header_end = align_up(fields_end, 8U);
-    if (header_end > size || body_length > size - header_end)
-        return -EBADMSG;
-    struct tomoe_bus_message *message = calloc(1, sizeof(*message));
-    if (!message) return -ENOMEM;
-    message->refs = 1;
-    message->bus = bus;
-    message->type = data[1];
-    message->flags = data[2];
-    message->serial = serial;
-    if (message->type < BUS_TYPE_CALL || message->type > BUS_TYPE_SIGNAL) {
-        free(message);
-        return -EBADMSG;
+struct tomoe_bus_message *tomoe_message_ref(struct tomoe_bus_message *m) { if (m) m->refs++; return m; }
+void tomoe_message_unref(struct tomoe_bus_message *m) {
+    if (!m || --m->refs) return;
+    if (!m->data && !m->borrowed) {
+        free((void *)m->path); free((void *)m->interface); free((void *)m->member);
+        free((void *)m->destination); free((void *)m->error_name); free((void *)m->sender);
     }
-    message->size = size;
-    message->data = malloc(size);
-    if (!message->data) {
-        free(message);
-        return -ENOMEM;
-    }
-    memcpy(message->data, data, size);
-    size_t position = fields_start;
-    int has_signature = 0;
-    while (position < fields_end) {
-        position = align_up(position, 8U);
-        if (position >= fields_end) break;
-        uint8_t code = message->data[position++];
-        const char *variant;
-        size_t after;
-        result = data_signature(message->data, position, fields_end, &variant,
-                                &after);
-        if (result < 0) goto failed;
-        size_t value_at = align_up(after, signature_alignment(*variant));
-        if (code == BUS_FIELD_PATH || code == BUS_FIELD_INTERFACE ||
-            code == BUS_FIELD_MEMBER || code == BUS_FIELD_ERROR ||
-            code == BUS_FIELD_DESTINATION || code == BUS_FIELD_SENDER) {
-            const char *text;
-            size_t next;
-            result = data_text(message->data, value_at, fields_end, &text,
-                               &next);
-            if (result < 0) goto failed;
-            char **target = code == BUS_FIELD_PATH ? &message->path :
-                            code == BUS_FIELD_INTERFACE ? &message->interface :
-                            code == BUS_FIELD_MEMBER ? &message->member :
-                            code == BUS_FIELD_ERROR ? &message->error_name :
-                            code == BUS_FIELD_DESTINATION ? &message->destination :
-                            &message->sender;
-            *target = text_copy(text);
-            if (!*target) {
-                result = -ENOMEM;
-                goto failed;
-            }
-            position = next;
-            continue;
+    free(m->body.data); free(m);
+}
+const char *tomoe_message_sender(const struct tomoe_bus_message *m) { return m ? m->sender : NULL; }
+const char *tomoe_message_path(const struct tomoe_bus_message *m) { return m ? m->path : NULL; }
+const char *tomoe_message_interface(const struct tomoe_bus_message *m) { return m ? m->interface : NULL; }
+const char *tomoe_message_member(const struct tomoe_bus_message *m) { return m ? m->member : NULL; }
+const char *tomoe_message_error(const struct tomoe_bus_message *m) { return m ? m->error_name : NULL; }
+
+static int message_parse(struct tomoe_bus *bus, const uint8_t *data, size_t size, struct tomoe_bus_message **out) {
+    if (size < 16U || data[0] != 'l' || data[3] != 1 || data[1] < BUS_TYPE_CALL || data[1] > BUS_TYPE_SIGNAL) return -EBADMSG;
+    uint32_t body_len, serial, fields_len;
+    if (data_u32(data, 4, size, &body_len) < 0 || data_u32(data, 8, size, &serial) < 0 ||
+        data_u32(data, 12, size, &fields_len) < 0 || fields_len > size - 16U) return -EBADMSG;
+    size_t fields_end = 16U + fields_len, header_end = align_up(fields_end, 8U);
+    if (header_end > size || body_len > size - header_end) return -EBADMSG;
+    struct tomoe_bus_message *m = calloc(1, sizeof(*m) + size);
+    if (!m) return -ENOMEM;
+    m->refs = 1; m->bus = bus; m->type = data[1]; m->flags = data[2]; m->serial = serial;
+    m->size = size; m->data = (uint8_t *)(m + 1);
+    memcpy(m->data, data, size);
+    int r = 0;
+    for (size_t pos = 16U; (pos = align_up(pos, 8U)) < fields_end; ) {
+        uint8_t code = m->data[pos++];
+        const char *var; size_t after;
+        if ((r = data_str(m->data, pos, fields_end, 1, &var, &after)) < 0) goto fail;
+        size_t vat = align_up(after, sig_align(*var));
+        if (code == BUS_FIELD_PATH || code == BUS_FIELD_INTERFACE || code == BUS_FIELD_MEMBER ||
+            code == BUS_FIELD_ERROR || code == BUS_FIELD_DESTINATION || code == BUS_FIELD_SENDER) {
+            const char *txt;
+            if ((r = data_str(m->data, vat, fields_end, 0, &txt, &pos)) < 0) goto fail;
+            const char **dst = code == BUS_FIELD_PATH ? &m->path : code == BUS_FIELD_INTERFACE ? &m->interface :
+                               code == BUS_FIELD_MEMBER ? &m->member : code == BUS_FIELD_ERROR ? &m->error_name :
+                               code == BUS_FIELD_DESTINATION ? &m->destination : &m->sender;
+            *dst = txt; continue;
         }
-        if (code == BUS_FIELD_REPLY || code == BUS_FIELD_SIGNATURE) {
-            if (code == BUS_FIELD_REPLY) {
-                result = data_u32(message->data, value_at, fields_end,
-                                  &message->reply_serial);
-                if (result < 0) goto failed;
-            } else {
-                const char *text;
-                size_t next;
-                result = data_signature(message->data, value_at, fields_end,
-                                        &text, &next);
-                if (result < 0) goto failed;
-                size_t length = strlen(text);
-                if (length >= sizeof(message->signature_buffer)) {
-                    result = -EBADMSG;
-                    goto failed;
-                }
-                memcpy(message->signature_buffer, text, length + 1U);
-                has_signature = 1;
-            }
+        if (code == BUS_FIELD_REPLY && (r = data_u32(m->data, vat, fields_end, &m->reply_serial)) < 0) goto fail;
+        if (code == BUS_FIELD_SIGNATURE) {
+            const char *txt; size_t next;
+            if ((r = data_str(m->data, vat, fields_end, 1, &txt, &next)) < 0) goto fail;
+            size_t slen = strlen(txt);
+            if (slen >= sizeof(m->signature_buffer)) { r = -EBADMSG; goto fail; }
+            memcpy(m->signature_buffer, txt, slen + 1U);
         }
-        const char *cursor = variant;
-        size_t end;
-        result = position_after(message->data, value_at, cursor, fields_end,
-                                &end);
-        if (result < 0) goto failed;
-        position = end;
+        if ((r = position_after(m->data, vat, var, fields_end, &pos)) < 0) goto fail;
     }
-    if (!has_signature) message->signature_buffer[0] = '\0';
-    message->signature = message->signature_buffer;
-    message->body_start = header_end;
-    message->body_end = header_end + body_length;
-    message->cursor = header_end;
-    message->depth = 1;
-    message->frames[0].end = message->body_end;
-    message->frames[0].signature = message->signature;
-    message->frames[0].position = 0;
-    *out = message;
+    m->signature = m->signature_buffer; m->body_start = m->cursor = header_end;
+    m->body_end = header_end + body_len; m->depth = 1;
+    m->frames[0] = (struct bus_frame){ .end = m->body_end, .signature = m->signature };
+    *out = m;
     return 0;
-failed:
-    tomoe_message_unref(message);
-    return result;
+fail:
+    tomoe_message_unref(m);
+    return r;
 }
-
-static int bus_read_input(struct tomoe_bus *bus) {
-    uint8_t chunk[BUS_READ_CHUNK];
-    for (;;) {
-        ssize_t count = recv(bus->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-            return -errno;
-        }
-        if (!count) return -ECONNRESET;
-        int result = buffer_add(&bus->input, chunk, (size_t)count);
-        if (result < 0) return result;
-    }
-}
-
-static int bus_dispatch_all(struct tomoe_bus *bus, int *count) {
-    int processed = 0;
-    for (;;) {
-        size_t available = bus->input.length - bus->input_start;
-        if (available < 16U) break;
-        const uint8_t *data = bus->input.data + bus->input_start;
-        uint32_t body_length;
-        uint32_t fields_length;
-        int result = data_u32(data, 4, available, &body_length);
-        if (result < 0) return -EPROTO;
-        result = data_u32(data, 12, available, &fields_length);
-        if (result < 0) return -EPROTO;
-        size_t header_end = align_up(16U + fields_length, 8U);
-        if (header_end > BUS_MAX_MESSAGE ||
-            body_length > BUS_MAX_MESSAGE - header_end)
-            return -EMSGSIZE;
-        size_t total = header_end + body_length;
-        if (available < total) break;
-        struct tomoe_bus_message *message = NULL;
-        result = message_parse(bus, data, total, &message);
-        if (result < 0) return result;
-        bus->input_start += total;
-        dispatch_message(bus, message);
-        tomoe_message_unref(message);
-        processed++;
-    }
-    if (bus->input_start == bus->input.length) {
-        bus->input.length = 0;
-        bus->input_start = 0;
-    } else if (bus->input_start > 65536U) {
-        memmove(bus->input.data, bus->input.data + bus->input_start,
-                bus->input.length - bus->input_start);
-        bus->input.length -= bus->input_start;
-        bus->input_start = 0;
-    }
-    *count = processed;
-    return 0;
-}
-
 int tomoe_bus_process(struct tomoe_bus *bus) {
     if (!bus) return -EINVAL;
     if (bus->failed) return -bus->failed;
     if (bus->closed) return -ENOTCONN;
-    int result = bus_try_flush(bus);
-    if (result < 0 && result != -EAGAIN) {
-        bus->failed = -result;
-        return result;
+    int r = bus_try_flush(bus), processed = 0;
+    if (r < 0 && r != -EAGAIN) { bus->failed = -r; return r; }
+    for (;;) {
+        if ((r = buffer_reserve(&bus->input, BUS_READ_CHUNK)) < 0) { bus->failed = -r; return r; }
+        ssize_t n = recv(bus->fd, bus->input.data + bus->input.length, BUS_READ_CHUNK, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            bus->failed = errno; return -errno;
+        }
+        if (!n) { bus->failed = ECONNRESET; return -ECONNRESET; }
+        bus->input.length += (size_t)n;
     }
-    result = bus_read_input(bus);
-    if (result < 0) {
-        bus->failed = -result;
-        return result;
+    for (;;) {
+        size_t avail = bus->input.length - bus->input_start;
+        if (avail < 16U) break;
+        const uint8_t *d = bus->input.data + bus->input_start;
+        uint32_t blen, flen;
+        if (data_u32(d, 4, avail, &blen) < 0 || data_u32(d, 12, avail, &flen) < 0) { bus->failed = EPROTO; return -EPROTO; }
+        size_t hend = align_up(16U + (size_t)flen, 8U);
+        if (hend > BUS_MAX_MESSAGE || blen > BUS_MAX_MESSAGE - hend) { bus->failed = EMSGSIZE; return -EMSGSIZE; }
+        size_t total = hend + blen;
+        if (avail < total) break;
+        struct tomoe_bus_message *m = NULL;
+        if ((r = message_parse(bus, d, total, &m)) < 0) { bus->failed = -r; return r; }
+        bus->input_start += total;
+        dispatch_message(bus, m);
+        tomoe_message_unref(m);
+        processed++;
     }
-    int count = 0;
-    result = bus_dispatch_all(bus, &count);
-    if (result < 0) {
-        bus->failed = -result;
-        return result;
+    if (bus->input_start == bus->input.length) bus->input.length = bus->input_start = 0;
+    else if (bus->input_start > 65536U) {
+        memmove(bus->input.data, bus->input.data + bus->input_start, bus->input.length - bus->input_start);
+        bus->input.length -= bus->input_start; bus->input_start = 0;
     }
-    return count;
+    return processed;
 }
-
 int tomoe_bus_wait(struct tomoe_bus *bus, uint64_t usec) {
     if (!bus || bus->fd < 0) return -EINVAL;
     int timeout = -1;
     if (usec != UINT64_MAX) {
-        uint64_t milliseconds = usec / 1000U + (usec % 1000U ? 1U : 0U);
-        timeout = milliseconds > (uint64_t)INT_MAX ? INT_MAX : (int)milliseconds;
+        uint64_t ms = usec / 1000U + (usec % 1000U ? 1U : 0U);
+        timeout = ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
     }
-    struct pollfd descriptor = {
-        .fd = bus->fd,
-        .events = POLLIN |
-                  (bus->output_start < bus->output.length ? POLLOUT : 0),
-        .revents = 0
-    };
-    int result = poll(&descriptor, 1, timeout);
-    if (result < 0) return errno == EINTR ? -EINTR : -errno;
-    return result;
+    struct pollfd p = { .fd = bus->fd, .events = (short)tomoe_bus_events(bus) };
+    int r = poll(&p, 1, timeout);
+    return r < 0 ? -errno : r;
 }
+int tomoe_bus_fd(const struct tomoe_bus *bus) { return bus && !bus->closed ? bus->fd : -1; }
+int tomoe_bus_events(const struct tomoe_bus *bus) { return POLLIN | (bus && bus->output_start < bus->output.length ? POLLOUT : 0); }
+int tomoe_bus_flush(struct tomoe_bus *bus) { if (!bus || bus->closed) return -ENOTCONN; int r = bus_try_flush(bus); return r == -EAGAIN ? 0 : r; }
+int tomoe_bus_set_timeout(struct tomoe_bus *bus, uint64_t usec) { if (!bus) return -EINVAL; bus->timeout = usec; return 0; }
+const char *tomoe_bus_unique_name(const struct tomoe_bus *bus) { return bus ? bus->unique : NULL; }
 
-int tomoe_bus_fd(const struct tomoe_bus *bus) {
-    return bus && !bus->closed ? bus->fd : -1;
-}
-
-int tomoe_bus_events(const struct tomoe_bus *bus) {
-    int events = POLLIN;
-    if (bus && bus->output_start < bus->output.length) events |= POLLOUT;
-    return events;
-}
-
-int tomoe_bus_flush(struct tomoe_bus *bus) {
-    if (!bus || bus->closed) return -ENOTCONN;
-    int result = bus_try_flush(bus);
-    return result == -EAGAIN ? 0 : result;
-}
-
-int tomoe_bus_set_timeout(struct tomoe_bus *bus, uint64_t usec) {
-    if (!bus) return -EINVAL;
-    bus->timeout = usec;
-    return 0;
-}
-
-const char *tomoe_bus_unique_name(const struct tomoe_bus *bus) {
-    return bus ? bus->unique : NULL;
-}
-
-static const char *error_name_for(int error) {
-    switch (-error) {
+static const char *error_name_for(int err) {
+    switch (-err) {
     case EINVAL: return "org.freedesktop.DBus.Error.InvalidArgs";
     case ENOMEM: return "org.freedesktop.DBus.Error.NoMemory";
     case EACCES: return "org.freedesktop.DBus.Error.AccessDenied";
@@ -1568,1315 +648,606 @@ static const char *error_name_for(int error) {
     default: return "org.freedesktop.DBus.Error.Failed";
     }
 }
-
-static int object_method(struct tomoe_bus_slot *object,
-                         struct tomoe_bus_message *message) {
-    for (size_t index = 0; index < object->method_count; index++) {
-        const struct tomoe_bus_method *method = &object->methods[index];
-        if (strcmp(method->member, message->member)) continue;
-        if (message->signature && strcmp(message->signature, method->signature))
-            return tomoe_reply_method_error(
-                message, "org.freedesktop.DBus.Error.InvalidArgs",
-                "signature %s does not match %s", message->signature,
-                method->signature);
-        object->running = 1;
-        int result = method->call(message, object->userdata);
-        object->running = 0;
-        if (result < 0) {
-            const char *name = error_name_for(result);
-            return tomoe_reply_method_error(message, name, "%s",
-                                            strerror(-result));
-        }
-        return 1;
+static int xml_args(struct bus_buffer *xml, const char *sig, const char *dir) {
+    for (const char *c = sig; *c; ) {
+        const char *a = sig_after(c);
+        if (!a) return -EINVAL;
+        if (buffer_add(xml, "      <arg type=\"", 17) < 0 || buffer_add(xml, c, (size_t)(a - c)) < 0 ||
+            (dir ? buffer_cat(xml, "\" direction=\"", dir, "\"/>\n", NULL) : buffer_add(xml, "\"/>\n", 4)) < 0) return -ENOMEM;
+        c = a;
     }
     return 0;
 }
-
-static int introspection_xml(struct tomoe_bus_slot *object,
-                             struct bus_buffer *xml) {
-    int result = buffer_text(xml,
+static int object_introspect(struct tomoe_bus_slot *obj, struct tomoe_bus_message *m) {
+    struct bus_buffer xml = {0};
+    int r = buffer_cat(&xml,
         "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n"
-        " \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n"
-        "<node>\n");
-    if (result < 0) return result;
-    result = buffer_text(xml, "  <interface name=\"");
-    if (result < 0) return result;
-    result = buffer_text(xml, object->interface);
-    if (result < 0) return result;
-    result = buffer_text(xml, "\">\n");
-    if (result < 0) return result;
-    for (size_t index = 0; index < object->method_count; index++) {
-        const struct tomoe_bus_method *method = &object->methods[index];
-        result = buffer_text(xml, "    <method name=\"");
-        if (result < 0) return result;
-        result = buffer_text(xml, method->member);
-        if (result < 0) return result;
-        result = buffer_text(xml, "\">\n");
-        if (result < 0) return result;
-        const char *cursor = method->signature;
-        while (*cursor) {
-            const char *after = signature_after(cursor);
-            if (!after) return -EINVAL;
-            result = buffer_text(xml, "      <arg type=\"");
-            if (result < 0) return result;
-            result = buffer_add(xml, cursor, (size_t)(after - cursor));
-            if (result < 0) return result;
-            result = buffer_text(xml, "\" direction=\"in\"/>\n");
-            if (result < 0) return result;
-            cursor = after;
-        }
-        cursor = method->result;
-        while (*cursor) {
-            const char *after = signature_after(cursor);
-            if (!after) return -EINVAL;
-            result = buffer_text(xml, "      <arg type=\"");
-            if (result < 0) return result;
-            result = buffer_add(xml, cursor, (size_t)(after - cursor));
-            if (result < 0) return result;
-            result = buffer_text(xml, "\" direction=\"out\"/>\n");
-            if (result < 0) return result;
-            cursor = after;
-        }
-        result = buffer_text(xml, "    </method>\n");
-        if (result < 0) return result;
+        " \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n  <interface name=\"",
+        obj->interface, "\">\n", NULL);
+    for (size_t i = 0; r >= 0 && i < obj->method_count; i++) {
+        const struct tomoe_bus_method *mt = &obj->methods[i];
+        if ((r = buffer_cat(&xml, "    <method name=\"", mt->member, "\">\n", NULL)) >= 0) r = xml_args(&xml, mt->signature, "in");
+        if (r >= 0) r = xml_args(&xml, mt->result, "out");
+        if (r >= 0) r = buffer_cat(&xml, "    </method>\n", NULL);
     }
-    for (size_t index = 0; index < object->property_count; index++) {
-        const struct tomoe_bus_property *property = &object->properties[index];
-        result = buffer_text(xml, "    <property name=\"");
-        if (result < 0) return result;
-        result = buffer_text(xml, property->name);
-        if (result < 0) return result;
-        result = buffer_text(xml, "\" type=\"");
-        if (result < 0) return result;
-        result = buffer_text(xml, property->signature);
-        if (result < 0) return result;
-        result = buffer_text(xml, "\" access=\"read\"/>\n");
-        if (result < 0) return result;
+    for (size_t i = 0; r >= 0 && i < obj->property_count; i++) {
+        const struct tomoe_bus_property *p = &obj->properties[i];
+        r = buffer_cat(&xml, "    <property name=\"", p->name, "\" type=\"", p->signature, "\" access=\"read\"/>\n", NULL);
     }
-    for (size_t index = 0; index < object->signal_count; index++) {
-        const struct tomoe_bus_signal *signal = &object->signals[index];
-        result = buffer_text(xml, "    <signal name=\"");
-        if (result < 0) return result;
-        result = buffer_text(xml, signal->name);
-        if (result < 0) return result;
-        if (*signal->signature) {
-            result = buffer_text(xml, "\">\n");
-            if (result < 0) return result;
-            const char *cursor = signal->signature;
-            while (*cursor) {
-                const char *after = signature_after(cursor);
-                if (!after) return -EINVAL;
-                result = buffer_text(xml, "      <arg type=\"");
-                if (result < 0) return result;
-                result = buffer_add(xml, cursor, (size_t)(after - cursor));
-                if (result < 0) return result;
-                result = buffer_text(xml, "\"/>\n");
-                if (result < 0) return result;
-                cursor = after;
-            }
-            result = buffer_text(xml, "    </signal>\n");
-            if (result < 0) return result;
-        } else {
-            result = buffer_text(xml, "\"/>\n");
-            if (result < 0) return result;
+    for (size_t i = 0; r >= 0 && i < obj->signal_count; i++) {
+        const struct tomoe_bus_signal *sg = &obj->signals[i];
+        if (!*sg->signature) r = buffer_cat(&xml, "    <signal name=\"", sg->name, "\"/>\n", NULL);
+        else {
+            if ((r = buffer_cat(&xml, "    <signal name=\"", sg->name, "\">\n", NULL)) >= 0) r = xml_args(&xml, sg->signature, NULL);
+            if (r >= 0) r = buffer_cat(&xml, "    </signal>\n", NULL);
         }
     }
-    return buffer_text(xml,
-        "  </interface>\n"
-        "  <interface name=\"org.freedesktop.DBus.Peer\">\n"
-        "    <method name=\"Ping\"/>\n"
-        "    <method name=\"GetMachineId\">\n"
-        "      <arg type=\"s\" name=\"machine_uuid\" direction=\"out\"/>\n"
-        "    </method>\n"
-        "  </interface>\n"
-        "  <interface name=\"org.freedesktop.DBus.Properties\">\n"
-        "    <method name=\"Get\">\n"
-        "      <arg type=\"s\" direction=\"in\"/>\n"
-        "      <arg type=\"s\" direction=\"in\"/>\n"
-        "      <arg type=\"v\" direction=\"out\"/>\n"
-        "    </method>\n"
-        "    <method name=\"GetAll\">\n"
-        "      <arg type=\"s\" direction=\"in\"/>\n"
-        "      <arg type=\"a{sv}\" direction=\"out\"/>\n"
-        "    </method>\n"
-        "    <method name=\"Set\">\n"
-        "      <arg type=\"s\" direction=\"in\"/>\n"
-        "      <arg type=\"s\" direction=\"in\"/>\n"
-        "      <arg type=\"v\" direction=\"in\"/>\n"
-        "    </method>\n"
-        "    <signal name=\"PropertiesChanged\">\n"
-        "      <arg type=\"s\"/>\n"
-        "      <arg type=\"a{sv}\"/>\n"
-        "      <arg type=\"as\"/>\n"
-        "    </signal>\n"
-        "  </interface>\n"
-        "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n"
-        "    <method name=\"Introspect\">\n"
-        "      <arg type=\"s\" direction=\"out\"/>\n"
-        "    </method>\n"
-        "  </interface>\n"
-        "</node>\n");
+    if (r >= 0) r = buffer_cat(&xml,
+        "  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n"
+        "    <method name=\"GetMachineId\">\n      <arg type=\"s\" name=\"machine_uuid\" direction=\"out\"/>\n"
+        "    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Properties\">\n"
+        "    <method name=\"Get\">\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"s\" direction=\"in\"/>\n"
+        "      <arg type=\"v\" direction=\"out\"/>\n    </method>\n    <method name=\"GetAll\">\n"
+        "      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"a{sv}\" direction=\"out\"/>\n    </method>\n"
+        "    <method name=\"Set\">\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"s\" direction=\"in\"/>\n"
+        "      <arg type=\"v\" direction=\"in\"/>\n    </method>\n    <signal name=\"PropertiesChanged\">\n"
+        "      <arg type=\"s\"/>\n      <arg type=\"a{sv}\"/>\n      <arg type=\"as\"/>\n    </signal>\n"
+        "  </interface>\n  <interface name=\"org.freedesktop.DBus.Introspectable\">\n"
+        "    <method name=\"Introspect\">\n      <arg type=\"s\" direction=\"out\"/>\n    </method>\n"
+        "  </interface>\n</node>\n", NULL);
+    if (r >= 0) r = buffer_byte(&xml, 0);
+    if (r >= 0) { tomoe_message_read(m, ""); r = tomoe_reply_method_return(m, "s", (const char *)xml.data); }
+    free(xml.data);
+    return r;
 }
-
-static const struct tomoe_bus_property *object_property(
-    struct tomoe_bus_slot *object, const char *name) {
-    for (size_t index = 0; index < object->property_count; index++)
-        if (!strcmp(object->properties[index].name, name))
-            return &object->properties[index];
+static const struct tomoe_bus_property *object_property(struct tomoe_bus_slot *obj, const char *name) {
+    for (size_t i = 0; i < obj->property_count; i++) if (!strcmp(obj->properties[i].name, name)) return &obj->properties[i];
     return NULL;
 }
-
-static int object_property_append(struct tomoe_bus_slot *object,
-                                  struct tomoe_bus_message *reply,
-                                  const struct tomoe_bus_property *property) {
-    if (property->get)
-        return property->get(reply, property->name, object->userdata);
-    const void *value = (const char *)object->userdata + property->offset;
-    switch (*property->signature) {
-    case 'u': return tomoe_message_append(reply, "u", *(const uint32_t *)value);
-    case 'i': return tomoe_message_append(reply, "i", *(const int32_t *)value);
-    case 'b': return tomoe_message_append(reply, "b", *(const int *)value);
-    case 'y': return tomoe_message_append(reply, "y", *(const uint8_t *)value);
-    case 't': return tomoe_message_append(reply, "t", *(const uint64_t *)value);
-    case 'x': return tomoe_message_append(reply, "x", *(const int64_t *)value);
-    case 'd': return tomoe_message_append(reply, "d", *(const double *)value);
-    case 's': return tomoe_message_append(reply, "s", *(const char *const *)value);
-    case 'o': return tomoe_message_append(reply, "o", *(const char *const *)value);
+static int object_property_append(struct tomoe_bus_slot *obj, struct tomoe_bus_message *reply, const struct tomoe_bus_property *p) {
+    if (p->get) return p->get(reply, p->name, obj->userdata);
+    const void *v = (const char *)obj->userdata + p->offset;
+    switch (*p->signature) {
+    case 'u': return tomoe_message_append(reply, "u", *(const uint32_t *)v);
+    case 'i': return tomoe_message_append(reply, "i", *(const int32_t *)v);
+    case 'b': return tomoe_message_append(reply, "b", *(const int *)v);
+    case 'y': return tomoe_message_append(reply, "y", *(const uint8_t *)v);
+    case 't': return tomoe_message_append(reply, "t", *(const uint64_t *)v);
+    case 'x': return tomoe_message_append(reply, "x", *(const int64_t *)v);
+    case 'd': return tomoe_message_append(reply, "d", *(const double *)v);
+    case 's': return tomoe_message_append(reply, "s", *(const char *const *)v);
+    case 'o': return tomoe_message_append(reply, "o", *(const char *const *)v);
     default: return -EINVAL;
     }
 }
-
-static int object_properties_get(struct tomoe_bus_slot *object,
-                                 struct tomoe_bus_message *message,
-                                 const char *interface, const char *name) {
-    if (strcmp(interface, object->interface))
-        return tomoe_reply_method_error(message,
-            "org.freedesktop.DBus.Error.UnknownInterface",
-            "no such interface %s", interface);
-    const struct tomoe_bus_property *property = object_property(object, name);
-    if (!property)
-        return tomoe_reply_method_error(message,
-            "org.freedesktop.DBus.Error.UnknownProperty",
-            "no such property %s", name);
-    struct tomoe_bus_message *reply = NULL;
-    int result = tomoe_message_new_method_return(message, &reply);
-    if (result < 0) return result;
-    result = tomoe_message_open_container(reply, 'v', property->signature);
-    if (result < 0) goto done;
-    result = object_property_append(object, reply, property);
-    if (result < 0) goto done;
-    result = tomoe_message_close_container(reply);
-    if (result < 0) goto done;
-    result = message_seal(reply->bus, reply);
-done:
-    tomoe_message_unref(reply);
-    return result < 0 ? result : 1;
+static int emit_property_entry(struct tomoe_bus_slot *obj, struct tomoe_bus_message *m, const struct tomoe_bus_property *p) {
+    int r = tomoe_message_open_container(m, TOMOE_BUS_DICT_ENTRY, "sv");
+    if (r >= 0) r = tomoe_message_append(m, "s", p->name);
+    if (r >= 0) r = tomoe_message_open_container(m, 'v', p->signature);
+    if (r >= 0) r = object_property_append(obj, m, p);
+    if (r >= 0) r = tomoe_message_close_container(m);
+    return r >= 0 ? tomoe_message_close_container(m) : r;
 }
-
-static int object_properties_get_all(struct tomoe_bus_slot *object,
-                                     struct tomoe_bus_message *message,
-                                     const char *interface) {
-    if (strcmp(interface, object->interface))
-        return tomoe_reply_method_error(message,
-            "org.freedesktop.DBus.Error.UnknownInterface",
-            "no such interface %s", interface);
-    struct tomoe_bus_message *reply = NULL;
-    int result = tomoe_message_new_method_return(message, &reply);
-    if (result < 0) return result;
-    result = tomoe_message_open_container(reply, 'a', "{sv}");
-    if (result < 0) goto done;
-    for (size_t index = 0; index < object->property_count; index++) {
-        const struct tomoe_bus_property *property = &object->properties[index];
-        result = tomoe_message_open_container(reply, TOMOE_BUS_DICT_ENTRY,
-                                              "sv");
-        if (result < 0) goto done;
-        result = tomoe_message_append(reply, "s", property->name);
-        if (result < 0) goto done;
-        result = tomoe_message_open_container(reply, 'v', property->signature);
-        if (result < 0) goto done;
-        result = object_property_append(object, reply, property);
-        if (result < 0) goto done;
-        result = tomoe_message_close_container(reply);
-        if (result < 0) goto done;
-        result = tomoe_message_close_container(reply);
-        if (result < 0) goto done;
+static int object_properties(struct tomoe_bus_slot *obj, struct tomoe_bus_message *m) {
+    if (!m->member) return -EINVAL;
+    if (!strcmp(m->member, "Set"))
+        return tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.PropertyReadOnly", "properties are read-only");
+    int is_get = !strcmp(m->member, "Get"), is_all = !strcmp(m->member, "GetAll");
+    if (!is_get && !is_all) return 0;
+    const char *iface = NULL, *name = NULL;
+    if ((is_get ? tomoe_message_read(m, "ss", &iface, &name) : tomoe_message_read(m, "s", &iface)) <= 0)
+        return tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "invalid arguments");
+    if (strcmp(iface, obj->interface))
+        return tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.UnknownInterface", "no such interface %s", iface);
+    const struct tomoe_bus_property *prop = is_get ? object_property(obj, name) : NULL;
+    if (is_get && !prop)
+        return tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.UnknownProperty", "no such property %s", name);
+    struct tomoe_bus_message reply;
+    message_init_out(&reply, m->bus, BUS_TYPE_RETURN, m->sender, NULL, NULL, NULL);
+    reply.discard = m->flags & 1; reply.reply_serial = m->serial;
+    int r;
+    if (is_get) {
+        r = tomoe_message_open_container(&reply, 'v', prop->signature);
+        if (r >= 0) r = object_property_append(obj, &reply, prop);
+        if (r >= 0) r = tomoe_message_close_container(&reply);
+    } else {
+        r = tomoe_message_open_container(&reply, 'a', "{sv}");
+        for (size_t i = 0; r >= 0 && i < obj->property_count; i++) r = emit_property_entry(obj, &reply, &obj->properties[i]);
+        if (r >= 0) r = tomoe_message_close_container(&reply);
     }
-    result = tomoe_message_close_container(reply);
-    if (result < 0) goto done;
-    result = message_seal(reply->bus, reply);
-done:
-    tomoe_message_unref(reply);
-    return result < 0 ? result : 1;
+    if (r >= 0) r = message_seal(reply.bus, &reply);
+    free(reply.body.data);
+    return r < 0 ? r : 1;
 }
-
-static int object_properties(struct tomoe_bus_slot *object,
-                             struct tomoe_bus_message *message) {
-    if (!message->member) return -EINVAL;
-    if (!strcmp(message->member, "Get")) {
-        const char *interface = NULL;
-        const char *name = NULL;
-        if (tomoe_message_read(message, "ss", &interface, &name) <= 0)
-            return tomoe_reply_method_error(
-                message, "org.freedesktop.DBus.Error.InvalidArgs",
-                "Properties.Get takes two strings");
-        return object_properties_get(object, message, interface, name);
-    }
-    if (!strcmp(message->member, "GetAll")) {
-        const char *interface = NULL;
-        if (tomoe_message_read(message, "s", &interface) <= 0)
-            return tomoe_reply_method_error(
-                message, "org.freedesktop.DBus.Error.InvalidArgs",
-                "Properties.GetAll takes one string");
-        return object_properties_get_all(object, message, interface);
-    }
-    if (!strcmp(message->member, "Set"))
-        return tomoe_reply_method_error(
-            message, "org.freedesktop.DBus.Error.PropertyReadOnly",
-            "properties are read-only");
-    return 0;
-}
-
-static int object_introspect(struct tomoe_bus_slot *object,
-                             struct tomoe_bus_message *message) {
-    struct bus_buffer xml = {0};
-    int result = introspection_xml(object, &xml);
-    if (result < 0) {
-        free(xml.data);
-        return result;
-    }
-    tomoe_message_read(message, "");
-    struct tomoe_bus_message *reply = NULL;
-    result = tomoe_message_new_method_return(message, &reply);
-    if (result >= 0) {
-        uint8_t terminator = 0;
-        result = buffer_add(&xml, &terminator, 1);
-        if (result >= 0)
-            result = tomoe_message_append(reply, "s", (const char *)xml.data);
-        if (result >= 0) result = message_seal(reply->bus, reply);
-    }
-    tomoe_message_unref(reply);
-    free(xml.data);
-    return result < 0 ? result : 1;
-}
-
-static int peer_dispatch(struct tomoe_bus_message *message) {
-    if (!message->member) return 0;
-    if (!strcmp(message->member, "Ping"))
-        return tomoe_reply_method_return(message, "");
-    if (!strcmp(message->member, "GetMachineId")) {
-        char machine[64] = {0};
-        int fd = open("/etc/machine-id", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) fd = open("/var/lib/dbus/machine-id", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return -ENOENT;
-        ssize_t count = read(fd, machine, sizeof(machine) - 1U);
-        close(fd);
-        if (count <= 0) return -EIO;
-        size_t length = 0;
-        while (length < (size_t)count && machine[length] != '\n' &&
-               machine[length] != '\r')
-            length++;
-        machine[length] = '\0';
-        return tomoe_reply_method_return(message, "s", machine);
-    }
-    return 0;
-}
-
-static int object_dispatch(struct tomoe_bus_slot *object,
-                           struct tomoe_bus_message *message) {
-    int result = 0;
-    if (message->interface &&
-        !strcmp(message->interface, "org.freedesktop.DBus.Peer"))
-        result = peer_dispatch(message);
-    else if (message->interface &&
-        !strcmp(message->interface, "org.freedesktop.DBus.Properties"))
-        result = object_properties(object, message);
-    else if (message->interface &&
-             !strcmp(message->interface,
-                     "org.freedesktop.DBus.Introspectable"))
-        result = object_introspect(object, message);
-    else if (!message->interface ||
-             !strcmp(message->interface, object->interface))
-        result = object_method(object, message);
-    if (result == 0)
-        result = tomoe_reply_method_error(
-            message, "org.freedesktop.DBus.Error.UnknownMethod",
-            "no method %s", message->member ? message->member : "");
-    return result;
-}
-
-static int rule_matches(const struct bus_rule *rule,
-                        struct tomoe_bus_message *message) {
-    if (rule->has_type && message->type != BUS_TYPE_SIGNAL) return 0;
-    if (rule->has_sender) {
-        if (!message->sender) return 0;
-        if (rule->sender[0] == ':' && strcmp(rule->sender, message->sender))
-            return 0;
-    }
-    if (rule->has_path &&
-        (!message->path || strcmp(rule->path, message->path))) return 0;
-    if (rule->has_path_namespace) {
-        if (!message->path) return 0;
-        size_t length = strlen(rule->path_namespace);
-        if (strncmp(rule->path_namespace, message->path, length)) return 0;
-        if (message->path[length] && message->path[length] != '/') return 0;
-    }
-    if (rule->has_interface &&
-        (!message->interface || strcmp(rule->interface, message->interface)))
-        return 0;
-    if (rule->has_member &&
-        (!message->member || strcmp(rule->member, message->member))) return 0;
-    if (rule->has_arg0 || rule->has_arg0_namespace) {
-        struct tomoe_bus_message copy = *message;
-        const char *argument = NULL;
-        int result = tomoe_message_read(&copy, "s", &argument);
-        if (result <= 0 || !argument) return 0;
-        if (rule->has_arg0 && strcmp(rule->arg0, argument)) return 0;
-        if (rule->has_arg0_namespace) {
-            size_t length = strlen(rule->arg0_namespace);
-            if (strncmp(rule->arg0_namespace, argument, length)) return 0;
-            if (argument[length] && argument[length] != '.') return 0;
+static int object_dispatch(struct tomoe_bus_slot *obj, struct tomoe_bus_message *m) {
+    int r = 0;
+    if (m->interface && !strcmp(m->interface, "org.freedesktop.DBus.Peer")) {
+        if (m->member && !strcmp(m->member, "Ping")) r = tomoe_reply_method_return(m, "");
+        else if (m->member && !strcmp(m->member, "GetMachineId")) {
+            char id[64] = {0};
+            int fd = open("/etc/machine-id", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) fd = open("/var/lib/dbus/machine-id", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) r = -ENOENT;
+            else {
+                ssize_t n = read(fd, id, sizeof(id) - 1U); close(fd);
+                if (n <= 0) r = -EIO;
+                else { id[strcspn(id, "\r\n")] = '\0'; r = tomoe_reply_method_return(m, "s", id); }
+            }
         }
+    } else if (m->interface && !strcmp(m->interface, "org.freedesktop.DBus.Properties")) r = object_properties(obj, m);
+    else if (m->interface && !strcmp(m->interface, "org.freedesktop.DBus.Introspectable")) r = object_introspect(obj, m);
+    else if (!m->interface || !strcmp(m->interface, obj->interface)) {
+        for (size_t i = 0; i < obj->method_count; i++) {
+            const struct tomoe_bus_method *mt = &obj->methods[i];
+            if (strcmp(mt->member, m->member)) continue;
+            if (m->signature && strcmp(m->signature, mt->signature))
+                r = tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.InvalidArgs",
+                    "signature %s does not match %s", m->signature, mt->signature);
+            else {
+                obj->running = 1; r = mt->call(m, obj->userdata); obj->running = 0;
+                r = r < 0 ? tomoe_reply_method_error(m, error_name_for(r), "%s", strerror(-r)) : 1;
+            }
+            break;
+        }
+    }
+    return r ? r : tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.UnknownMethod",
+        "no method %s", m->member ? m->member : "");
+}
+static int ns_match(const char *prefix, const char *value, char sep) {
+    size_t len = strlen(prefix);
+    return !strncmp(prefix, value, len) && (!value[len] || value[len] == sep);
+}
+static int rule_matches(const struct bus_rule *r, struct tomoe_bus_message *m) {
+    if ((r->has_type && m->type != BUS_TYPE_SIGNAL) ||
+        (r->sender && (!m->sender || (r->sender[0] == ':' && strcmp(r->sender, m->sender)))) ||
+        (r->path && (!m->path || strcmp(r->path, m->path))) ||
+        (r->path_ns && (!m->path || !ns_match(r->path_ns, m->path, '/'))) ||
+        (r->interface && (!m->interface || strcmp(r->interface, m->interface))) ||
+        (r->member && (!m->member || strcmp(r->member, m->member)))) return 0;
+    if (r->arg0 || r->arg0_ns) {
+        struct tomoe_bus_message copy = *m; const char *arg = NULL;
+        if (tomoe_message_read(&copy, "s", &arg) <= 0 || !arg) return 0;
+        if ((r->arg0 && strcmp(r->arg0, arg)) || (r->arg0_ns && !ns_match(r->arg0_ns, arg, '.'))) return 0;
     }
     return 1;
 }
-
-static int dispatch_message(struct tomoe_bus *bus,
-                            struct tomoe_bus_message *message) {
-    if (message->type == BUS_TYPE_SIGNAL) {
-        for (struct tomoe_bus_slot *slot = bus->slots; slot;) {
-            struct tomoe_bus_slot *next = slot->next;
-            if (slot->kind == BUS_SLOT_MATCH &&
-                rule_matches(&slot->rule, message)) {
-                slot->running = 1;
-                if (slot->handle) slot->handle(message, slot->userdata);
-                slot->running = 0;
-                if (!slot->refs) slot_free(slot);
-            }
-            slot = next;
-        }
-        return 0;
-    }
-    if (message->type == BUS_TYPE_RETURN || message->type == BUS_TYPE_ERROR) {
-        struct tomoe_bus_slot *slot = NULL;
-        for (struct tomoe_bus_slot *cursor = bus->slots; cursor;
-             cursor = cursor->next) {
-            if (cursor->kind == BUS_SLOT_CALL && !cursor->done &&
-                cursor->serial == message->reply_serial) {
-                slot = cursor;
-                break;
+static int dispatch_message(struct tomoe_bus *bus, struct tomoe_bus_message *m) {
+    if (m->type == BUS_TYPE_SIGNAL) {
+        for (struct tomoe_bus_slot *s = bus->slots, *next; s; s = next) {
+            next = s->next;
+            if (s->kind == BUS_SLOT_MATCH && rule_matches(s->rule, m)) {
+                s->running = 1; if (s->handle) s->handle(m, s->userdata); s->running = 0;
+                if (!s->refs) slot_free(s);
             }
         }
-        if (!slot) return 0;
-        slot_unlink(slot);
-        if (slot->handle) {
-            slot->done = 1;
-            slot->running = 1;
-            slot->handle(message, slot->userdata);
-            slot->running = 0;
-            if (!slot->refs) slot_free(slot);
-            else if (slot->anonymous) {
-                slot->refs = 0;
-                slot_free(slot);
-            }
-            return 0;
-        }
-        if (!slot->collect) {
-            slot->refs = 0;
-            slot_free(slot);
-            return 0;
-        }
-        slot->result = message->type == BUS_TYPE_ERROR ? -EIO : 0;
-        slot->collected = tomoe_message_ref(message);
-        slot->done = 1;
         return 0;
     }
-    if (message->type != BUS_TYPE_CALL) return 0;
-    if (!message->path || !message->member) {
-        tomoe_reply_method_error(
-            message, "org.freedesktop.DBus.Error.InvalidArgs",
-            "incomplete call");
+    if (m->type == BUS_TYPE_RETURN || m->type == BUS_TYPE_ERROR) {
+        struct tomoe_bus_slot *s = bus->slots;
+        while (s && (s->kind != BUS_SLOT_CALL || s->done || s->serial != m->reply_serial)) s = s->next;
+        if (!s) return 0;
+        slot_unlink(s);
+        if (s->handle) {
+            s->done = s->running = 1; s->handle(m, s->userdata); s->running = 0;
+            if (!s->refs || s->anonymous) { s->refs = 0; slot_free(s); }
+        } else if (!s->collect) { s->refs = 0; slot_free(s); }
+        else { s->result = m->type == BUS_TYPE_ERROR ? -EIO : 0; s->collected = tomoe_message_ref(m); s->done = 1; }
         return 0;
     }
-    for (struct tomoe_bus_slot *slot = bus->slots; slot; slot = slot->next) {
-        if (slot->kind != BUS_SLOT_OBJECT) continue;
-        if (strcmp(slot->path, message->path)) continue;
-        object_dispatch(slot, message);
-        return 0;
-    }
-    tomoe_reply_method_error(message,
-        "org.freedesktop.DBus.Error.UnknownObject", "no object %s",
-        message->path);
+    if (m->type != BUS_TYPE_CALL) return 0;
+    if (!m->path || !m->member)
+        return tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "incomplete call"), 0;
+    for (struct tomoe_bus_slot *s = bus->slots; s; s = s->next)
+        if (s->kind == BUS_SLOT_OBJECT && !strcmp(s->path, m->path)) { object_dispatch(s, m); return 0; }
+    tomoe_reply_method_error(m, "org.freedesktop.DBus.Error.UnknownObject", "no object %s", m->path);
     return 0;
 }
-
-static int rule_field(struct bus_rule *rule, const char *key, size_t length,
-                      const char *value, size_t value_length) {
-    char text[BUS_MAX_RULE];
-    if (value_length >= sizeof(text) || length >= sizeof(text)) return -EINVAL;
-    memcpy(text, value, value_length);
-    text[value_length] = '\0';
-    char *target = NULL;
-    size_t capacity = 0;
-    int *present = NULL;
-    if (length == 4 && !strncmp(key, "type", 4)) {
-        if (strcmp(text, "signal")) return -EINVAL;
-        rule->has_type = 1;
-        return 0;
-    }
-    if (length == 6 && !strncmp(key, "sender", 6)) {
-        target = rule->sender;
-        capacity = sizeof(rule->sender);
-        present = &rule->has_sender;
-    } else if (length == 4 && !strncmp(key, "path", 4)) {
-        target = rule->path;
-        capacity = sizeof(rule->path);
-        present = &rule->has_path;
-    } else if (length == 14 && !strncmp(key, "path_namespace", 14)) {
-        target = rule->path_namespace;
-        capacity = sizeof(rule->path_namespace);
-        present = &rule->has_path_namespace;
-    } else if (length == 9 && !strncmp(key, "interface", 9)) {
-        target = rule->interface;
-        capacity = sizeof(rule->interface);
-        present = &rule->has_interface;
-    } else if (length == 6 && !strncmp(key, "member", 6)) {
-        target = rule->member;
-        capacity = sizeof(rule->member);
-        present = &rule->has_member;
-    } else if (length == 4 && !strncmp(key, "arg0", 4)) {
-        target = rule->arg0;
-        capacity = sizeof(rule->arg0);
-        present = &rule->has_arg0;
-    } else if (length == 13 && !strncmp(key, "arg0namespace", 13)) {
-        target = rule->arg0_namespace;
-        capacity = sizeof(rule->arg0_namespace);
-        present = &rule->has_arg0_namespace;
-    } else {
-        return -EINVAL;
-    }
-    if (value_length + 1U > capacity) return -EINVAL;
-    memcpy(target, text, value_length + 1U);
-    *present = 1;
-    return 0;
-}
-
-static int rule_parse(struct bus_rule *rule, const char *text) {
-    memset(rule, 0, sizeof(*rule));
-    const char *cursor = text;
-    while (*cursor) {
-        const char *key = cursor;
-        const char *equal = strchr(key, '=');
-        if (!equal) return -EINVAL;
-        size_t key_length = (size_t)(equal - key);
-        const char *value = equal + 1;
-        if (*value != '\'') return -EINVAL;
-        value++;
-        const char *end = strchr(value, '\'');
+static int rule_parse(struct bus_rule *r, const char *text) {
+    static const struct { const char *name; size_t off, max; } fields[] = {
+        { "sender", offsetof(struct bus_rule, sender), BUS_MAX_NAME }, { "path", offsetof(struct bus_rule, path), BUS_MAX_PATH },
+        { "path_namespace", offsetof(struct bus_rule, path_ns), BUS_MAX_PATH }, { "interface", offsetof(struct bus_rule, interface), BUS_MAX_NAME },
+        { "member", offsetof(struct bus_rule, member), BUS_MAX_NAME }, { "arg0", offsetof(struct bus_rule, arg0), BUS_MAX_NAME },
+        { "arg0namespace", offsetof(struct bus_rule, arg0_ns), BUS_MAX_NAME },
+    };
+    for (const char *c = text; *c; ) {
+        const char *eq = strchr(c, '=');
+        if (!eq || eq[1] != '\'') return -EINVAL;
+        size_t klen = (size_t)(eq - c);
+        const char *val = eq + 2, *end = strchr(val, '\'');
         if (!end) return -EINVAL;
-        int result = rule_field(rule, key, key_length, value,
-                                (size_t)(end - value));
-        if (result < 0) return result;
-        cursor = end + 1;
-        if (*cursor == ',') cursor++;
-        else if (*cursor) return -EINVAL;
+        size_t vlen = (size_t)(end - val);
+        if (klen >= BUS_MAX_RULE || vlen >= BUS_MAX_RULE) return -EINVAL;
+        if (klen == 4 && !strncmp(c, "type", 4)) {
+            if (vlen != 6 || strncmp(val, "signal", 6)) return -EINVAL;
+            r->has_type = 1;
+        } else {
+            size_t i = 0;
+            for (; i < sizeof(fields) / sizeof(fields[0]); i++)
+                if (strlen(fields[i].name) == klen && !strncmp(c, fields[i].name, klen)) break;
+            if (i == sizeof(fields) / sizeof(fields[0]) || vlen + 1U > fields[i].max) return -EINVAL;
+            char **dst = (char **)((char *)r + fields[i].off);
+            free(*dst);
+            if (!(*dst = text_copy_n(val, vlen))) return -ENOMEM;
+        }
+        c = end + 1;
+        if (*c == ',') c++; else if (*c) return -EINVAL;
     }
     return 0;
 }
-
-static int bus_slot_link(struct tomoe_bus *bus, struct tomoe_bus_slot *slot) {
-    slot->bus = bus;
-    slot->next = bus->slots;
-    bus->slots = slot;
-    return 0;
-}
-
-static struct tomoe_bus_slot *slot_new(int kind) {
-    struct tomoe_bus_slot *slot = calloc(1, sizeof(*slot));
-    if (!slot) return NULL;
-    slot->refs = 1;
-    slot->kind = kind;
-    return slot;
-}
-
-static int message_call_new(struct tomoe_bus *bus, const char *destination,
-                            const char *path, const char *interface,
-                            const char *member,
-                            struct tomoe_bus_message **out) {
-    struct tomoe_bus_message *message = message_new(bus, BUS_TYPE_CALL);
-    if (!message) return -ENOMEM;
-    message->path = text_copy(path);
-    message->interface = text_copy(interface);
-    message->member = text_copy(member);
-    message->destination = text_copy(destination);
-    if ((path && !message->path) || (interface && !message->interface) ||
-        (member && !message->member) ||
-        (destination && !message->destination)) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    *out = message;
-    return 0;
-}
-
-static int bus_exchange(struct tomoe_bus *bus,
-                        struct tomoe_bus_message *message,
-                        struct tomoe_bus_message **reply) {
+static int bus_exchange(struct tomoe_bus *bus, struct tomoe_bus_message *m, uint64_t wait_usec, struct tomoe_bus_message **reply) {
     struct tomoe_bus_slot *slot = slot_new(BUS_SLOT_CALL);
     if (!slot) return -ENOMEM;
-    int result = message_seal(bus, message);
-    if (result < 0) {
-        free(slot);
-        return result;
-    }
-    slot->serial = message->serial;
-    slot->anonymous = 1;
-    slot->collect = 1;
-    bus_slot_link(bus, slot);
-    uint64_t deadline = deadline_after(
-        monotonic_usec(), bus->timeout ? bus->timeout : 25000000ULL);
-    for (;;) {
-        if (slot->done) break;
-        result = tomoe_bus_process(bus);
-        if (result < 0 && result != -EAGAIN && result != -EINTR) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return result;
-        }
+    int r = message_seal(bus, m);
+    if (r < 0) { free(slot); return r; }
+    slot->serial = m->serial; slot->anonymous = slot->collect = 1;
+    slot_link(bus, slot);
+    uint64_t deadline = deadline_after(monotonic_usec(), wait_usec);
+    while (!slot->done) {
+        r = tomoe_bus_process(bus);
+        if (r < 0 && r != -EAGAIN && r != -EINTR) { slot_drop(slot); return r; }
         if (slot->done) break;
         uint64_t now = monotonic_usec();
-        if (now >= deadline) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return -ETIMEDOUT;
-        }
-        result = tomoe_bus_wait(bus, deadline - now);
-        if (result < 0 && result != -EINTR) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return result;
-        }
+        if (now >= deadline) { slot_drop(slot); return -ETIMEDOUT; }
+        r = tomoe_bus_wait(bus, deadline - now);
+        if (r < 0 && r != -EINTR) { slot_drop(slot); return r; }
     }
-    int outcome = slot->result;
-    struct tomoe_bus_message *collected = slot->collected;
-    slot->collected = NULL;
-    slot_unlink(slot);
-    slot->refs = 0;
-    slot_free(slot);
-    if (outcome < 0) {
-        tomoe_message_unref(collected);
-        return outcome;
-    }
-    if (reply) *reply = collected;
-    else tomoe_message_unref(collected);
+    r = slot->result;
+    struct tomoe_bus_message *col = slot->collected;
+    slot->collected = NULL; slot_drop(slot);
+    if (r < 0) { tomoe_message_unref(col); return r; }
+    if (reply) *reply = col; else tomoe_message_unref(col);
     return 0;
 }
-
-static int bus_call_collect(struct tomoe_bus *bus, const char *destination,
-                            const char *path, const char *interface,
-                            const char *member, const char *signature,
-                            va_list *ap, struct tomoe_bus_message **reply) {
+int tomoe_bus_call(struct tomoe_bus *bus, const char *dest, const char *path, const char *iface,
+                   const char *member, const char *sig, ...) {
     if (!bus || bus->closed) return -ENOTCONN;
-    struct tomoe_bus_message *message = NULL;
-    int result = message_call_new(bus, destination, path, interface, member,
-                                  &message);
-    if (result < 0) return result;
-    result = message_append_va(message, signature ? signature : "", ap);
-    if (result >= 0) result = bus_exchange(bus, message, reply);
-    tomoe_message_unref(message);
-    return result;
+    struct tomoe_bus_message m;
+    message_init_out(&m, bus, BUS_TYPE_CALL, dest, path, iface, member);
+    va_list ap; va_start(ap, sig); int r = message_append_va(&m, sig, &ap); va_end(ap);
+    if (r >= 0) r = bus_exchange(bus, &m, bus->timeout ? bus->timeout : 25000000ULL, NULL);
+    free(m.body.data);
+    return r;
 }
-
-int tomoe_bus_call(struct tomoe_bus *bus, const char *destination,
-                   const char *path, const char *interface,
-                   const char *member, const char *signature, ...) {
-    va_list ap;
-    va_start(ap, signature);
-    int result = bus_call_collect(bus, destination, path, interface, member,
-                                  signature, &ap, NULL);
-    va_end(ap);
-    return result;
-}
-
-static int bus_call_async_va(struct tomoe_bus *bus,
-                             struct tomoe_bus_slot **slot_out,
-                             const char *destination, const char *path,
-                             const char *interface, const char *member,
-                             int (*reply)(struct tomoe_bus_message *, void *),
-                             void *userdata, const char *signature,
-                             va_list *ap) {
+static int bus_call_async_va(struct tomoe_bus *bus, struct tomoe_bus_slot **slot_out, const char *dest,
+        const char *path, const char *iface, const char *member,
+        int (*reply)(struct tomoe_bus_message *, void *), void *userdata, const char *sig, va_list *ap) {
     if (!bus || bus->closed) return -ENOTCONN;
-    struct tomoe_bus_message *message = NULL;
-    int result = message_call_new(bus, destination, path, interface, member,
-                                  &message);
-    if (result < 0) return result;
-    result = message_append_va(message, signature ? signature : "", ap);
-    if (result < 0) {
-        tomoe_message_unref(message);
-        return result;
-    }
-    struct tomoe_bus_slot *slot = slot_new(BUS_SLOT_CALL);
-    if (!slot) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    result = message_seal(bus, message);
-    if (result < 0) {
-        tomoe_message_unref(message);
-        free(slot);
-        return result;
-    }
-    slot->serial = message->serial;
-    slot->handle = reply;
-    slot->userdata = userdata;
-    slot->anonymous = slot_out == NULL;
-    bus_slot_link(bus, slot);
-    tomoe_message_unref(message);
-    if (slot_out) {
-        *slot_out = slot;
-        return 1;
-    }
+    struct tomoe_bus_message m;
+    message_init_out(&m, bus, BUS_TYPE_CALL, dest, path, iface, member);
+    int r = message_append_va(&m, sig, ap);
+    struct tomoe_bus_slot *slot = r >= 0 ? slot_new(BUS_SLOT_CALL) : NULL;
+    if (r >= 0 && !slot) r = -ENOMEM;
+    if (r >= 0) r = message_seal(bus, &m);
+    free(m.body.data);
+    if (r < 0) { free(slot); return r; }
+    slot->serial = m.serial; slot->handle = reply; slot->userdata = userdata; slot->anonymous = !slot_out;
+    slot_link(bus, slot);
+    if (slot_out) { *slot_out = slot; return 1; }
     return 0;
 }
-
-int tomoe_bus_call_async(struct tomoe_bus *bus, struct tomoe_bus_slot **slot,
-                         const char *destination, const char *path,
-                         const char *interface, const char *member,
-                         int (*reply)(struct tomoe_bus_message *, void *),
-                         void *userdata, const char *signature, ...) {
-    va_list ap;
-    va_start(ap, signature);
-    int result = bus_call_async_va(bus, slot, destination, path, interface,
-                                   member, reply, userdata, signature, &ap);
-    va_end(ap);
-    return result;
+int tomoe_bus_call_async(struct tomoe_bus *bus, struct tomoe_bus_slot **slot, const char *dest, const char *path,
+        const char *iface, const char *member, int (*reply)(struct tomoe_bus_message *, void *), void *ud, const char *sig, ...) {
+    va_list ap; va_start(ap, sig);
+    int r = bus_call_async_va(bus, slot, dest, path, iface, member, reply, ud, sig, &ap);
+    va_end(ap); return r;
 }
-
-int tomoe_bus_call_asyncv(struct tomoe_bus *bus, struct tomoe_bus_slot **slot,
-                          const char *destination, const char *path,
-                          const char *interface, const char *member,
-                          int (*reply)(struct tomoe_bus_message *, void *),
-                          void *userdata, const char *signature,
-                          va_list ap) {
-    va_list copy;
-    va_copy(copy, ap);
-    int result = bus_call_async_va(bus, slot, destination, path, interface,
-                                   member, reply, userdata, signature, &copy);
-    va_end(copy);
-    return result;
+int tomoe_bus_call_asyncv(struct tomoe_bus *bus, struct tomoe_bus_slot **slot, const char *dest, const char *path,
+        const char *iface, const char *member, int (*reply)(struct tomoe_bus_message *, void *), void *ud, const char *sig, va_list ap) {
+    va_list copy; va_copy(copy, ap);
+    int r = bus_call_async_va(bus, slot, dest, path, iface, member, reply, ud, sig, &copy);
+    va_end(copy); return r;
 }
-
-int tomoe_bus_add_match(struct tomoe_bus *bus, struct tomoe_bus_slot **slot_out,
-                        const char *rule,
-                        int (*handle)(struct tomoe_bus_message *, void *),
-                        void *userdata) {
+int tomoe_bus_add_match(struct tomoe_bus *bus, struct tomoe_bus_slot **slot_out, const char *rule,
+        int (*handle)(struct tomoe_bus_message *, void *), void *userdata) {
     if (!bus || !rule) return -EINVAL;
     struct tomoe_bus_slot *slot = slot_new(BUS_SLOT_MATCH);
-    if (!slot) return -ENOMEM;
-    int result = rule_parse(&slot->rule, rule);
-    if (result < 0) {
-        free(slot);
-        return result;
-    }
-    slot->handle = handle;
-    slot->userdata = userdata;
-    bus_slot_link(bus, slot);
-    struct tomoe_bus_message *message = NULL;
-    result = message_call_new(bus, "org.freedesktop.DBus",
-                              "/org/freedesktop/DBus",
-                              "org.freedesktop.DBus", "AddMatch", &message);
-    if (result >= 0) {
-        result = tomoe_message_append(message, "s", rule);
-        if (result >= 0) result = bus_exchange(bus, message, NULL);
-    }
-    tomoe_message_unref(message);
-    if (result < 0) {
-        slot_unlink(slot);
-        slot->refs = 0;
-        slot_free(slot);
-        return result;
-    }
+    if (!slot || !(slot->rule = calloc(1, sizeof(*slot->rule)))) { free(slot); return -ENOMEM; }
+    int r = rule_parse(slot->rule, rule);
+    if (r < 0) { slot_free(slot); return r; }
+    slot->handle = handle; slot->userdata = userdata;
+    slot_link(bus, slot);
+    r = tomoe_bus_call(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule);
+    if (r < 0) { slot_drop(slot); return r; }
     if (slot_out) *slot_out = slot;
     return 0;
 }
-
-int tomoe_bus_add_object(struct tomoe_bus *bus, struct tomoe_bus_slot **slot_out,
-                         const char *path, const char *interface,
-                         const struct tomoe_bus_method *methods,
-                         size_t method_count,
-                         const struct tomoe_bus_property *properties,
-                         size_t property_count,
-                         const struct tomoe_bus_signal *signals,
-                         size_t signal_count, void *userdata) {
-    if (!bus || !path || !interface) return -EINVAL;
-    struct tomoe_bus_slot *slot = slot_new(BUS_SLOT_OBJECT);
-    if (!slot) return -ENOMEM;
-    slot->path = text_copy(path);
-    slot->interface = text_copy(interface);
-    if (!slot->path || !slot->interface) {
-        free(slot->path);
-        free(slot->interface);
-        free(slot);
-        return -ENOMEM;
-    }
-    slot->methods = methods;
-    slot->method_count = method_count;
-    slot->properties = properties;
-    slot->property_count = property_count;
-    slot->signals = signals;
-    slot->signal_count = signal_count;
-    slot->userdata = userdata;
-    bus_slot_link(bus, slot);
-    if (slot_out) *slot_out = slot;
+int tomoe_bus_add_object(struct tomoe_bus *bus, struct tomoe_bus_slot **slot_out, const char *path, const char *iface,
+        const struct tomoe_bus_method *methods, size_t method_count, const struct tomoe_bus_property *properties,
+        size_t property_count, const struct tomoe_bus_signal *signals, size_t signal_count, void *userdata) {
+    if (!bus || !path || !iface) return -EINVAL;
+    struct tomoe_bus_slot *s = slot_new(BUS_SLOT_OBJECT);
+    if (!s) return -ENOMEM;
+    if (!(s->path = text_copy(path)) || !(s->interface = text_copy(iface))) { slot_free(s); return -ENOMEM; }
+    s->methods = methods; s->method_count = method_count; s->properties = properties; s->property_count = property_count;
+    s->signals = signals; s->signal_count = signal_count; s->userdata = userdata;
+    slot_link(bus, s);
+    if (slot_out) *slot_out = s;
     return 0;
 }
-
 int tomoe_bus_request_name(struct tomoe_bus *bus, const char *name) {
-    if (!bus || !name) return -EINVAL;
-    if (!tomoe_bus_name_is_valid(name)) return -EINVAL;
-    struct tomoe_bus_message *message = NULL;
-    int result = message_call_new(bus, "org.freedesktop.DBus",
-                                  "/org/freedesktop/DBus",
-                                  "org.freedesktop.DBus", "RequestName",
-                                  &message);
-    if (result < 0) return result;
-    result = tomoe_message_append(message, "su", name, (uint32_t)0);
-    struct tomoe_bus_message *reply = NULL;
-    if (result >= 0) result = bus_exchange(bus, message, &reply);
-    tomoe_message_unref(message);
-    if (result < 0) return result;
+    if (!bus || !name || !tomoe_bus_name_is_valid(name)) return -EINVAL;
+    struct tomoe_bus_message m, *reply = NULL;
+    message_init_out(&m, bus, BUS_TYPE_CALL, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName");
+    int r = tomoe_message_append(&m, "su", name, (uint32_t)0);
+    if (r >= 0) r = bus_exchange(bus, &m, bus->timeout ? bus->timeout : 25000000ULL, &reply);
+    free(m.body.data);
+    if (r < 0) return r;
     uint32_t outcome = 0;
-    result = tomoe_message_read(reply, "u", &outcome);
+    r = tomoe_message_read(reply, "u", &outcome);
     tomoe_message_unref(reply);
-    if (result <= 0) return -EPROTO;
-    return outcome == 1U || outcome == 4U ? 1 : 0;
+    return r <= 0 ? -EPROTO : (outcome == 1U || outcome == 4U ? 1 : 0);
 }
-
-int tomoe_bus_emit_signal(struct tomoe_bus *bus, const char *path,
-                          const char *interface, const char *member,
-                          const char *signature, ...) {
+int tomoe_bus_emit_signal(struct tomoe_bus *bus, const char *path, const char *iface, const char *member, const char *sig, ...) {
     if (!bus || bus->closed) return -ENOTCONN;
-    struct tomoe_bus_message *message = message_new(bus, BUS_TYPE_SIGNAL);
-    if (!message) return -ENOMEM;
-    message->path = text_copy(path);
-    message->interface = text_copy(interface);
-    message->member = text_copy(member);
-    if (!message->path || !message->interface || !message->member) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    va_list ap;
-    va_start(ap, signature);
-    int result = message_append_va(message, signature ? signature : "", &ap);
-    va_end(ap);
-    if (result >= 0) result = message_seal(bus, message);
-    tomoe_message_unref(message);
-    return result;
+    if (!path || !iface || !member) return -ENOMEM;
+    struct tomoe_bus_message m;
+    message_init_out(&m, bus, BUS_TYPE_SIGNAL, NULL, path, iface, member);
+    va_list ap; va_start(ap, sig); int r = message_append_va(&m, sig, &ap); va_end(ap);
+    if (r >= 0) r = message_seal(bus, &m);
+    free(m.body.data);
+    return r;
 }
-
-static int emit_property_entry(struct tomoe_bus_slot *object,
-                               struct tomoe_bus_message *message,
-                               const struct tomoe_bus_property *property) {
-    int result = tomoe_message_open_container(message, TOMOE_BUS_DICT_ENTRY,
-                                              "sv");
-    if (result < 0) return result;
-    result = tomoe_message_append(message, "s", property->name);
-    if (result < 0) return result;
-    result = tomoe_message_open_container(message, 'v', property->signature);
-    if (result < 0) return result;
-    result = object_property_append(object, message, property);
-    if (result < 0) return result;
-    result = tomoe_message_close_container(message);
-    if (result < 0) return result;
-    return tomoe_message_close_container(message);
-}
-
-int tomoe_bus_emit_properties_changed(struct tomoe_bus *bus, const char *path,
-                                      const char *interface, ...) {
+int tomoe_bus_emit_properties_changed(struct tomoe_bus *bus, const char *path, const char *iface, ...) {
     if (!bus || bus->closed) return -ENOTCONN;
-    struct tomoe_bus_slot *object = NULL;
-    for (struct tomoe_bus_slot *slot = bus->slots; slot; slot = slot->next)
-        if (slot->kind == BUS_SLOT_OBJECT && !strcmp(slot->path, path) &&
-            !strcmp(slot->interface, interface))
-            object = slot;
-    if (!object) return -EINVAL;
-    struct tomoe_bus_message *message = message_new(bus, BUS_TYPE_SIGNAL);
-    if (!message) return -ENOMEM;
-    message->path = text_copy(path);
-    message->interface = text_copy("org.freedesktop.DBus.Properties");
-    message->member = text_copy("PropertiesChanged");
-    if (!message->path || !message->interface || !message->member) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    int result = tomoe_message_append(message, "s", interface);
-    if (result < 0) goto done;
-    result = tomoe_message_open_container(message, 'a', "{sv}");
-    if (result < 0) goto done;
-    va_list ap;
-    va_start(ap, interface);
-    const char *name = va_arg(ap, const char *);
-    if (!name) {
-        for (size_t index = 0; index < object->property_count; index++) {
-            const struct tomoe_bus_property *property =
-                &object->properties[index];
-            if (!property->changing) continue;
-            result = emit_property_entry(object, message, property);
-            if (result < 0) break;
+    struct tomoe_bus_slot *obj = NULL;
+    for (struct tomoe_bus_slot *s = bus->slots; s; s = s->next)
+        if (s->kind == BUS_SLOT_OBJECT && !strcmp(s->path, path) && !strcmp(s->interface, iface)) obj = s;
+    if (!obj) return -EINVAL;
+    struct tomoe_bus_message m;
+    message_init_out(&m, bus, BUS_TYPE_SIGNAL, NULL, path, "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    int r = tomoe_message_append(&m, "s", iface);
+    if (r >= 0) r = tomoe_message_open_container(&m, 'a', "{sv}");
+    if (r >= 0) {
+        va_list ap; va_start(ap, iface);
+        const char *name = va_arg(ap, const char *);
+        if (!name) {
+            for (size_t i = 0; i < obj->property_count && r >= 0; i++)
+                if (obj->properties[i].changing) r = emit_property_entry(obj, &m, &obj->properties[i]);
+        } else {
+            for (; name && r >= 0; name = va_arg(ap, const char *)) {
+                const struct tomoe_bus_property *p = object_property(obj, name);
+                if (p && p->changing) r = emit_property_entry(obj, &m, p);
+            }
         }
-    } else {
-        while (name && result >= 0) {
-            const struct tomoe_bus_property *property =
-                object_property(object, name);
-            if (property && property->changing)
-                result = emit_property_entry(object, message, property);
-            name = va_arg(ap, const char *);
-        }
+        va_end(ap);
     }
-    va_end(ap);
-    if (result < 0) goto done;
-    result = tomoe_message_close_container(message);
-    if (result < 0) goto done;
-    result = tomoe_message_open_container(message, 'a', "s");
-    if (result < 0) goto done;
-    result = tomoe_message_close_container(message);
-    if (result < 0) goto done;
-    result = message_seal(bus, message);
-done:
-    tomoe_message_unref(message);
-    return result;
+    if (r >= 0) r = tomoe_message_close_container(&m);
+    if (r >= 0) r = tomoe_message_open_container(&m, 'a', "s");
+    if (r >= 0) r = tomoe_message_close_container(&m);
+    if (r >= 0) r = message_seal(bus, &m);
+    free(m.body.data);
+    return r;
 }
-
-int tomoe_bus_send(struct tomoe_bus *bus, struct tomoe_bus_message *message) {
-    if (!message) return -EINVAL;
-    struct tomoe_bus *target = bus ? bus : message->bus;
-    if (!target || target->closed) return -ENOTCONN;
-    return message_seal(target, message);
+int tomoe_bus_send(struct tomoe_bus *bus, struct tomoe_bus_message *m) {
+    if (!m) return -EINVAL;
+    struct tomoe_bus *target = bus ? bus : m->bus;
+    return (!target || target->closed) ? -ENOTCONN : message_seal(target, m);
 }
-
-int tomoe_message_new_method_return(struct tomoe_bus_message *call,
-                                    struct tomoe_bus_message **reply) {
-    if (!call || !reply) return -EINVAL;
-    if (call->type != BUS_TYPE_CALL) return -EINVAL;
-    struct tomoe_bus_message *message = message_new(call->bus, BUS_TYPE_RETURN);
-    if (!message) return -ENOMEM;
-    message->discard = call->flags & 1;
-    message->destination = text_copy(call->sender);
-    message->reply_serial = call->serial;
-    if (call->sender && !message->destination) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    *reply = message;
+int tomoe_message_new_method_return(struct tomoe_bus_message *call, struct tomoe_bus_message **reply) {
+    if (!call || !reply || call->type != BUS_TYPE_CALL) return -EINVAL;
+    struct tomoe_bus_message *m = calloc(1, sizeof(*m));
+    if (!m) return -ENOMEM;
+    m->refs = 1; m->depth = 1; m->bus = call->bus; m->type = BUS_TYPE_RETURN;
+    m->signature = m->out_signature; m->frames[0].signature = m->signature_buffer;
+    m->discard = call->flags & 1; m->reply_serial = call->serial;
+    m->destination = text_copy(call->sender);
+    if (call->sender && !m->destination) { tomoe_message_unref(m); return -ENOMEM; }
+    *reply = m;
     return 0;
 }
-
-static int reply_error_va(struct tomoe_bus_message *call, const char *name,
-                          const char *format, va_list ap) {
-    if (!call) return -EINVAL;
-    struct tomoe_bus_message *message = message_new(call->bus, BUS_TYPE_ERROR);
-    if (!message) return -ENOMEM;
-    message->discard = call->flags & 1;
-    message->destination = text_copy(call->sender);
-    message->reply_serial = call->serial;
-    message->error_name = text_copy(name);
-    if (!message->error_name || (call->sender && !message->destination)) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
+int tomoe_reply_method_errorv(struct tomoe_bus_message *call, const char *name, const char *fmt, va_list ap) {
+    if (!call || !name) return -EINVAL;
+    struct tomoe_bus_message m;
+    message_init_out(&m, call->bus, BUS_TYPE_ERROR, call->sender, NULL, NULL, NULL);
+    m.discard = call->flags & 1; m.reply_serial = call->serial; m.error_name = name;
+    char text[512] = "";
+    if (fmt && vsnprintf(text, sizeof(text), fmt, ap) < 0) text[0] = '\0';
+    int r = tomoe_message_append(&m, "s", text);
+    if (r >= 0) r = message_seal(call->bus, &m);
+    free(m.body.data);
+    return r < 0 ? r : 1;
+}
+int tomoe_reply_method_error(struct tomoe_bus_message *call, const char *name, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); int r = tomoe_reply_method_errorv(call, name, fmt, ap); va_end(ap); return r;
+}
+int tomoe_reply_method_return(struct tomoe_bus_message *call, const char *sig, ...) {
+    if (!call || call->type != BUS_TYPE_CALL) return -EINVAL;
+    struct tomoe_bus_message m;
+    message_init_out(&m, call->bus, BUS_TYPE_RETURN, call->sender, NULL, NULL, NULL);
+    m.discard = call->flags & 1; m.reply_serial = call->serial;
+    va_list ap; va_start(ap, sig); int r = message_append_va(&m, sig, &ap); va_end(ap);
+    if (r >= 0) r = message_seal(m.bus, &m);
+    free(m.body.data);
+    return r < 0 ? r : 1;
+}
+int tomoe_message_read(struct tomoe_bus_message *m, const char *sig, ...) {
+    va_list ap; va_start(ap, sig); int r = 1;
+    for (const char *c = sig; *c && r > 0; c++) {
+        if (!basic_type(*c)) { r = -EINVAL; break; }
+        if ((r = message_read_basic(m, *c, &ap)) > 0) { int adv = parent_advance(m); if (adv < 0) r = adv; }
     }
-    char text[512];
-    int length = 0;
-    if (format) {
-        length = vsnprintf(text, sizeof(text), format, ap);
-        if (length < 0) length = 0;
-        if ((size_t)length >= sizeof(text)) {
-            text[sizeof(text) - 1U] = '\0';
-            length = (int)sizeof(text) - 1;
-        }
-    } else {
-        text[0] = '\0';
-    }
-    int result = tomoe_message_append(message, "s", text);
-    if (result >= 0) result = message_seal(call->bus, message);
-    tomoe_message_unref(message);
-    return result < 0 ? result : 1;
-}
-
-int tomoe_reply_method_errorv(struct tomoe_bus_message *call, const char *name,
-                              const char *format, va_list ap) {
-    return reply_error_va(call, name, format, ap);
-}
-
-int tomoe_reply_method_error(struct tomoe_bus_message *call, const char *name,
-                             const char *format, ...) {
-    va_list ap;
-    va_start(ap, format);
-    int result = reply_error_va(call, name, format, ap);
     va_end(ap);
-    return result;
+    return r;
 }
-
-int tomoe_reply_method_return(struct tomoe_bus_message *call,
-                              const char *signature, ...) {
-    struct tomoe_bus_message *reply = NULL;
-    int result = tomoe_message_new_method_return(call, &reply);
-    if (result < 0) return result;
-    va_list ap;
-    va_start(ap, signature);
-    result = message_append_va(reply, signature ? signature : "", &ap);
-    va_end(ap);
-    if (result >= 0) result = message_seal(reply->bus, reply);
-    tomoe_message_unref(reply);
-    return result < 0 ? result : 1;
-}
-
-int tomoe_message_read(struct tomoe_bus_message *message,
-                       const char *signature, ...) {
-    va_list ap;
-    va_start(ap, signature);
-    int result = message_read_va(message, signature, &ap);
-    va_end(ap);
-    return result;
-}
-
-int tomoe_message_read_array(struct tomoe_bus_message *message, char type,
-                             const void **data, size_t *length) {
-    if (!message || !data || !length) return -EINVAL;
-    size_t limit = message_limit(message);
-    size_t position = align_up(message->cursor, 4U);
-    if (position >= limit) return 0;
+int tomoe_message_read_array(struct tomoe_bus_message *m, char type, const void **data, size_t *length) {
+    if (!m || !data || !length) return -EINVAL;
+    size_t lim = message_limit(m), pos = align_up(m->cursor, 4U), a = sig_align(type);
+    if (pos >= lim) return 0;
     uint32_t bytes;
-    int result = data_u32(message->data, position, limit, &bytes);
-    if (result < 0) return result;
-    size_t alignment = signature_alignment(type);
-    if (!alignment) return -EINVAL;
-    size_t start = align_up(position + 4U, alignment);
-    if (start > limit || bytes > limit - start) return -EBADMSG;
-    *data = message->data + start;
-    *length = bytes;
-    message->cursor = start + bytes;
-    result = parent_advance(message);
-    return result < 0 ? result : 1;
+    if (!a) return -EINVAL;
+    if (data_u32(m->data, pos, lim, &bytes) < 0) return -EBADMSG;
+    size_t start = align_up(pos + 4U, a);
+    if (start > lim || bytes > lim - start) return -EBADMSG;
+    *data = m->data + start; *length = bytes; m->cursor = start + bytes;
+    int r = parent_advance(m);
+    return r < 0 ? r : 1;
 }
-
-int tomoe_message_enter_container(struct tomoe_bus_message *message, char type,
-                                  const char *contents) {
-    if (!message) return -EINVAL;
-    return message_enter(message, type, contents);
-}
-
-int tomoe_message_exit_container(struct tomoe_bus_message *message) {
-    if (!message || message->depth <= 1) return -EINVAL;
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    if (message->cursor > frame->end) return -EBADMSG;
-    message->cursor = frame->end;
-    message->depth--;
+int tomoe_message_enter_container(struct tomoe_bus_message *m, char type, const char *contents) {
+    if (!m) return -EINVAL;
+    size_t lim = message_limit(m), pos = m->cursor, start = pos, end = pos;
+    if (pos >= lim) return 0;
+    const char *inner = contents; int r;
+    if (type == 'a') {
+        size_t a = contents ? sig_align(*contents) : 0;
+        if (!a) return -EINVAL;
+        pos = align_up(pos, 4U);
+        uint32_t len;
+        if ((r = data_u32(m->data, pos, lim, &len)) < 0) return r;
+        start = align_up(pos + 4U, a);
+        if (start > lim || len > lim - start) return -EBADMSG;
+        end = start + len;
+    } else if (type == TOMOE_BUS_STRUCT || type == TOMOE_BUS_DICT_ENTRY) {
+        if (!contents) return -EINVAL;
+        start = align_up(pos, 8U);
+        if ((r = position_after(m->data, start, contents, lim, &end)) < 0) return r;
+    } else if (type == 'v') {
+        const char *wire;
+        if ((r = data_str(m->data, pos, lim, 1, &wire, &start)) < 0) return r;
+        if (contents && strcmp(contents, wire)) return -EBADMSG;
+        if ((r = position_after(m->data, start, wire, lim, &end)) < 0) return r;
+        inner = wire;
+    } else return -EINVAL;
+    if ((r = parent_advance(m)) < 0) return r;
+    if (m->depth >= BUS_MAX_DEPTH) return -ENOBUFS;
+    m->frames[m->depth++] = (struct bus_frame){ .end = end, .signature = inner, .repeat = type == 'a' };
+    m->cursor = start;
     return 1;
 }
-
-int tomoe_message_peek_type(struct tomoe_bus_message *message, char *type,
-                            const char **contents) {
-    if (!message || !type) return -EINVAL;
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    if (message->cursor >= frame->end) return 0;
-    if (!frame->signature) return -EBADMSG;
-    const char *cursor = frame->signature + frame->position;
-    if (!*cursor) return -EBADMSG;
-    char value = *cursor;
-    const char *inner = NULL;
-    if (value == '{' || value == '(') {
-        const char *start = cursor + 1;
-        const char *end = signature_after(cursor);
+int tomoe_message_exit_container(struct tomoe_bus_message *m) {
+    if (!m || m->depth <= 1) return -EINVAL;
+    struct bus_frame *f = &m->frames[m->depth - 1];
+    if (m->cursor > f->end) return -EBADMSG;
+    m->cursor = f->end; m->depth--;
+    return 1;
+}
+int tomoe_message_peek_type(struct tomoe_bus_message *m, char *type, const char **contents) {
+    if (!m || !type) return -EINVAL;
+    struct bus_frame *f = &m->frames[m->depth - 1];
+    if (m->cursor >= f->end) return 0;
+    if (!f->signature || !f->signature[f->position]) return -EBADMSG;
+    const char *c = f->signature + f->position, *inner = NULL;
+    char v = *c;
+    if (v == '{' || v == '(' || v == 'a') {
+        const char *end = sig_after(c);
         if (!end) return -EBADMSG;
-        size_t length = (size_t)(end - start) - 1U;
-        if (length >= sizeof(message->contents)) return -EBADMSG;
-        memcpy(message->contents, start, length);
-        message->contents[length] = '\0';
-        inner = message->contents;
-        value = value == '{' ? TOMOE_BUS_DICT_ENTRY : TOMOE_BUS_STRUCT;
-    } else if (value == 'a') {
-        const char *after = signature_after(cursor + 1);
-        if (!after) return -EBADMSG;
-        size_t length = (size_t)(after - (cursor + 1));
-        if (length >= sizeof(message->contents)) return -EBADMSG;
-        memcpy(message->contents, cursor + 1, length);
-        message->contents[length] = '\0';
-        inner = message->contents;
-    } else if (value == 'v') {
-        const char *text;
-        size_t next;
-        int result = data_signature(message->data, message->cursor, frame->end,
-                                    &text, &next);
-        if (result < 0) return result;
-        size_t length = strlen(text);
-        if (length >= sizeof(message->contents)) return -EBADMSG;
-        memcpy(message->contents, text, length + 1U);
-        inner = message->contents;
+        size_t len = (size_t)(end - (c + 1)) - (v == 'a' ? 0U : 1U);
+        if (len >= sizeof(m->contents)) return -EBADMSG;
+        memcpy(m->contents, c + 1, len); m->contents[len] = '\0';
+        inner = m->contents;
+        if (v != 'a') v = v == '{' ? TOMOE_BUS_DICT_ENTRY : TOMOE_BUS_STRUCT;
+    } else if (v == 'v') {
+        const char *txt; size_t next;
+        int r = data_str(m->data, m->cursor, f->end, 1, &txt, &next);
+        if (r < 0) return r;
+        size_t len = strlen(txt);
+        if (len >= sizeof(m->contents)) return -EBADMSG;
+        memcpy(m->contents, txt, len + 1U); inner = m->contents;
     }
-    *type = value;
-    if (contents) *contents = inner;
+    *type = v; if (contents) *contents = inner;
     return 1;
 }
-
-int tomoe_message_skip(struct tomoe_bus_message *message,
-                       const char *contents) {
-    if (!message) return -EINVAL;
-    struct bus_frame *frame = &message->frames[message->depth - 1];
-    if (!contents) {
-        message->cursor = frame->end;
-        return 1;
-    }
-    size_t next;
-    int result = position_after(message->data, message->cursor, contents,
-                                frame->end, &next);
-    if (result < 0) return result;
-    message->cursor = next;
-    const char *cursor = contents;
-    while (*cursor) {
-        cursor = signature_after(cursor);
-        if (!cursor) return -EBADMSG;
-        result = parent_advance(message);
-        if (result < 0) return result;
-    }
+int tomoe_message_skip(struct tomoe_bus_message *m, const char *contents) {
+    if (!m) return -EINVAL;
+    struct bus_frame *f = &m->frames[m->depth - 1];
+    if (!contents) { m->cursor = f->end; return 1; }
+    size_t next; int r = position_after(m->data, m->cursor, contents, f->end, &next);
+    if (r < 0) return r;
+    m->cursor = next;
+    for (const char *c = contents; *c; ) { if (!(c = sig_after(c))) return -EBADMSG; if ((r = parent_advance(m)) < 0) return r; }
     return 1;
 }
-
-int tomoe_message_at_end(struct tomoe_bus_message *message, int complete) {
-    if (!message) return -EINVAL;
-    if (complete)
-        return message->depth == 1 && message->cursor >= message->body_end;
-    return message->cursor >= message_limit(message);
+int tomoe_message_at_end(struct tomoe_bus_message *m, int complete) {
+    if (!m) return -EINVAL;
+    return complete ? (m->depth == 1 && m->cursor >= m->body_end) : (m->cursor >= message_limit(m));
 }
-
-int tomoe_message_append(struct tomoe_bus_message *message,
-                         const char *signature, ...) {
-    va_list ap;
-    va_start(ap, signature);
-    int result = message_append_va(message, signature, &ap);
-    va_end(ap);
-    return result;
+int tomoe_message_append(struct tomoe_bus_message *m, const char *sig, ...) {
+    va_list ap; va_start(ap, sig); int r = message_append_va(m, sig, &ap); va_end(ap); return r;
 }
-
+static int is_ident_char(unsigned char ch, int allow_dash) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || (allow_dash && ch == '-');
+}
 int tomoe_bus_name_is_valid(const char *name) {
     if (!name || !*name || strlen(name) > 255U) return 0;
-    int unique = name[0] == ':';
-    const char *cursor = name + (unique ? 1 : 0);
-    if (!*cursor) return 0;
-    if (!unique && !strchr(name, '.')) return 0;
-    int empty = 1;
-    int first = 1;
-    for (; *cursor; cursor++) {
-        unsigned char value = (unsigned char)*cursor;
-        if (value == '.') {
-            if (empty) return 0;
-            empty = 1;
-            first = 0;
-            continue;
-        }
-        int valid = (value >= 'A' && value <= 'Z') ||
-                    (value >= 'a' && value <= 'z') ||
-                    (value >= '0' && value <= '9') || value == '_' ||
-                    value == '-';
-        if (!valid) return 0;
-        if (!unique && first && value >= '0' && value <= '9') return 0;
+    int unique = name[0] == ':', empty = 1, first = 1;
+    const char *c = name + unique;
+    if (!*c || (!unique && !strchr(name, '.'))) return 0;
+    for (; *c; c++) {
+        unsigned char ch = (unsigned char)*c;
+        if (ch == '.') { if (empty) return 0; empty = 1; first = 0; continue; }
+        if (!is_ident_char(ch, 1) || (!unique && first && ch >= '0' && ch <= '9')) return 0;
         empty = 0;
     }
     return !empty;
 }
-
 int tomoe_bus_path_is_valid(const char *path) {
     if (!path || path[0] != '/') return 0;
     if (!path[1]) return 1;
-    if (path[strlen(path) - 1U] == '/') return 0;
     int empty = 1;
-    for (const char *cursor = path + 1; *cursor; cursor++) {
-        unsigned char value = (unsigned char)*cursor;
-        if (value == '/') {
-            if (empty) return 0;
-            empty = 1;
-            continue;
-        }
-        if (!((value >= 'A' && value <= 'Z') ||
-              (value >= 'a' && value <= 'z') ||
-              (value >= '0' && value <= '9') || value == '_')) return 0;
-        empty = 0;
+    for (const char *c = path + 1; *c; c++) {
+        if (*c == '/') { if (empty) return 0; empty = 1; }
+        else if (!is_ident_char((unsigned char)*c, 0)) return 0;
+        else empty = 0;
     }
     return !empty;
 }
-
-static int bus_hello(struct tomoe_bus *bus, uint64_t timeout_usec) {
-    uint64_t deadline = deadline_after(monotonic_usec(), timeout_usec);
-    int result = bus_authenticate(bus->fd);
-    if (result < 0) return result;
-    int flags = fcntl(bus->fd, F_GETFL, 0);
-    if (flags < 0) return -errno;
-    if (fcntl(bus->fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
-    struct tomoe_bus_message *message = NULL;
-    result = message_call_new(bus, "org.freedesktop.DBus",
-                              "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                              "Hello", &message);
-    if (result < 0) return result;
-    struct tomoe_bus_slot *slot = slot_new(BUS_SLOT_CALL);
-    if (!slot) {
-        tomoe_message_unref(message);
-        return -ENOMEM;
-    }
-    result = message_seal(bus, message);
-    if (result < 0) {
-        tomoe_message_unref(message);
-        free(slot);
-        return result;
-    }
-    slot->serial = message->serial;
-    slot->anonymous = 1;
-    slot->collect = 1;
-    bus_slot_link(bus, slot);
-    tomoe_message_unref(message);
-    for (;;) {
-        if (slot->done) break;
-        result = tomoe_bus_process(bus);
-        if (result < 0 && result != -EAGAIN && result != -EINTR) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return result;
-        }
-        if (slot->done) break;
-        uint64_t now = monotonic_usec();
-        if (now >= deadline) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return -ETIMEDOUT;
-        }
-        result = tomoe_bus_wait(bus, deadline - now);
-        if (result < 0 && result != -EINTR) {
-            slot_unlink(slot);
-            slot->refs = 0;
-            slot_free(slot);
-            return result;
-        }
-    }
-    int outcome = slot->result;
-    struct tomoe_bus_message *reply = slot->collected;
-    slot->collected = NULL;
-    slot_unlink(slot);
-    slot->refs = 0;
-    slot_free(slot);
-    if (outcome < 0) {
-        tomoe_message_unref(reply);
-        return outcome;
-    }
-    const char *unique = NULL;
-    result = tomoe_message_read(reply, "s", &unique);
-    if (result > 0 && unique) {
-        size_t length = strlen(unique);
-        if (length >= sizeof(bus->unique)) length = sizeof(bus->unique) - 1U;
-        memcpy(bus->unique, unique, length);
-        bus->unique[length] = '\0';
-    }
-    tomoe_message_unref(reply);
-    if (result <= 0) return -EPROTO;
-    bus->timeout = timeout_usec;
-    return 0;
-}
-
-static struct tomoe_bus *bus_open(const char *address, uint64_t timeout_usec,
-                                  int *error) {
-    int saved = 0;
-    int fd = bus_connect_socket(address, &saved);
-    if (fd < 0) {
-        if (error) *error = saved;
-        return NULL;
-    }
-    struct tomoe_bus *bus = calloc(1, sizeof(*bus));
-    if (!bus) {
-        close(fd);
-        if (error) *error = ENOMEM;
-        return NULL;
-    }
-    bus->refs = 1;
-    bus->fd = fd;
-    bus->timeout = timeout_usec;
-    int result = bus_hello(bus, timeout_usec);
-    if (result < 0) {
-        close(fd);
-        free(bus->input.data);
-        free(bus->output.data);
-        free(bus);
-        if (error) *error = -result;
-        return NULL;
-    }
-    if (error) *error = 0;
-    return bus;
-}
-
-int tomoe_bus_open_address(struct tomoe_bus **out, const char *address,
-                           uint64_t timeout_usec) {
+int tomoe_bus_open_address(struct tomoe_bus **out, const char *address, uint64_t timeout_usec) {
     if (!out || !address) return -EINVAL;
-    int error = 0;
-    struct tomoe_bus *bus = bus_open(address, timeout_usec, &error);
-    if (!bus) return -error;
+    int err = 0, fd = bus_connect_socket(address, &err);
+    if (fd < 0) return -err;
+    struct tomoe_bus *bus = calloc(1, sizeof(*bus));
+    if (!bus) { close(fd); return -ENOMEM; }
+    bus->refs = 1; bus->fd = fd; bus->timeout = timeout_usec;
+    int r = bus_authenticate(fd), fl = r >= 0 ? fcntl(fd, F_GETFL, 0) : -1;
+    if (r >= 0 && (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)) r = -errno;
+    struct tomoe_bus_message m, *reply = NULL;
+    if (r >= 0) {
+        message_init_out(&m, bus, BUS_TYPE_CALL, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello");
+        r = bus_exchange(bus, &m, timeout_usec, &reply);
+        free(m.body.data);
+    }
+    if (r >= 0) {
+        const char *unique = NULL;
+        r = tomoe_message_read(reply, "s", &unique);
+        if (r > 0 && unique) snprintf(bus->unique, sizeof(bus->unique), "%s", unique);
+        tomoe_message_unref(reply);
+        if (r <= 0) r = -EPROTO;
+    }
+    if (r < 0) { tomoe_bus_unref(bus); return r; }
     *out = bus;
     return 0;
 }
-
 int tomoe_bus_open_session(struct tomoe_bus **out, uint64_t timeout_usec) {
     if (!out) return -EINVAL;
-    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
-    char buffer[BUS_MAX_PATH + 32U];
-    if (!address || !*address) {
-        const char *runtime = getenv("XDG_RUNTIME_DIR");
-        if (!runtime || !*runtime) return -ENOMEDIUM;
-        int length = snprintf(buffer, sizeof(buffer), "unix:path=%s/bus",
-                              runtime);
-        if (length <= 0 || (size_t)length >= sizeof(buffer))
-            return -ENAMETOOLONG;
-        address = buffer;
+    const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    char buf[BUS_MAX_PATH + 32U];
+    if (!addr || !*addr) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (!rt || !*rt) return -ENOMEDIUM;
+        int n = snprintf(buf, sizeof(buf), "unix:path=%s/bus", rt);
+        if (n <= 0 || (size_t)n >= sizeof(buf)) return -ENAMETOOLONG;
+        addr = buf;
     }
-    return tomoe_bus_open_address(out, address, timeout_usec);
+    return tomoe_bus_open_address(out, addr, timeout_usec);
 }
-
 int tomoe_bus_open_system(struct tomoe_bus **out, uint64_t timeout_usec) {
     if (!out) return -EINVAL;
-    const char *address = getenv("DBUS_SYSTEM_BUS_ADDRESS");
-    if (!address || !*address)
-        address = "unix:path=/run/dbus/system_bus_socket";
-    return tomoe_bus_open_address(out, address, timeout_usec);
+    const char *addr = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    return tomoe_bus_open_address(out, (addr && *addr) ? addr : "unix:path=/run/dbus/system_bus_socket", timeout_usec);
 }
-
 void tomoe_bus_close(struct tomoe_bus *bus) {
     if (!bus || bus->closed) return;
     bus->closed = 1;
-    if (bus->fd >= 0) {
-        close(bus->fd);
-        bus->fd = -1;
-    }
+    if (bus->fd >= 0) { close(bus->fd); bus->fd = -1; }
 }
-
 struct tomoe_bus *tomoe_bus_unref(struct tomoe_bus *bus) {
-    if (!bus) return NULL;
-    if (--bus->refs) return bus;
+    if (!bus || --bus->refs) return bus;
     tomoe_bus_close(bus);
-    struct tomoe_bus_slot *slot = bus->slots;
-    while (slot) {
-        struct tomoe_bus_slot *next = slot->next;
-        slot->bus = NULL;
-        slot->refs = 0;
-        slot_free(slot);
-        slot = next;
-    }
-    free(bus->input.data);
-    free(bus->output.data);
-    free(bus);
+    for (struct tomoe_bus_slot *s = bus->slots, *next; s; s = next) { next = s->next; s->bus = NULL; s->refs = 0; slot_free(s); }
+    free(bus->input.data); free(bus->output.data); free(bus);
     return NULL;
 }
-
 void tomoe_bus_flush_close_unref(struct tomoe_bus *bus) {
     if (!bus) return;
-    tomoe_bus_flush(bus);
-    tomoe_bus_close(bus);
-    tomoe_bus_unref(bus);
+    tomoe_bus_flush(bus); tomoe_bus_close(bus); tomoe_bus_unref(bus);
 }
