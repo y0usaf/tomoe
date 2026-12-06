@@ -210,6 +210,7 @@
             install -Dm755 build/tomoe-nvml $out/libexec/tomoe-nvml
             install -d $out/share/tomoe/lisp
             install -m 644 lisp/*.lisp $out/share/tomoe/lisp/
+            install -Dm644 -t $out/share/tomoe/ui share/ui/*.css
             install -Dm644 -t $out/share/doc/tomoe LICENSE NOTICE COPYING-LGPL-2.1 COPYING-MPL-1.1
             install -Dm644 share/tomoe-session.target $out/share/systemd/user/tomoe-session.target
             install -Dm644 share/tomoe-portals.conf $out/share/xdg-desktop-portal/tomoe-portals.conf

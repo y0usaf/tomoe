@@ -89,9 +89,9 @@ the materialization M. Reducers run in PHASE order, then mount order."
 
 (defun make-materialization (&key layout stacking layers focused data surfaces keyboard-grab
                                   outputs bindings commands (binding-order 0) keyboard settings
-                                  view mod-bit sounds virtual-outputs cursors)
+                                  view mod-bit sounds virtual-outputs cursors stylesheets)
   (list :layout layout :stacking stacking :layers layers :focused focused :data data
-        :surfaces surfaces :keyboard-grab keyboard-grab :outputs outputs
+        :surfaces surfaces :stylesheets stylesheets :keyboard-grab keyboard-grab :outputs outputs
         :bindings bindings :commands commands :binding-order binding-order
         :keyboard keyboard :settings settings :view view :mod-bit mod-bit
         :sounds sounds :virtual-outputs virtual-outputs :cursors cursors))
