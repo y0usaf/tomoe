@@ -15,7 +15,6 @@
 
 #define TE_LONG_BITS (sizeof(long) * 8)
 #define TE_NLONGS(x) (((x) + TE_LONG_BITS - 1) / TE_LONG_BITS)
-#define TE_ARRAY_LENGTH(a) (sizeof(a) / sizeof((a)[0]))
 #define TE_ABS_MT_MIN ABS_MT_SLOT
 #define TE_ABS_MT_MAX ABS_MT_TOOL_Y
 #define TE_ABS_MT_CNT (TE_ABS_MT_MAX - TE_ABS_MT_MIN + 1)
@@ -80,36 +79,26 @@ struct libevdev {
     struct te_log_data log;
 };
 
-static inline int te_bit_is_set(const unsigned long *array, int bit)
-{
+static inline int te_bit_is_set(const unsigned long *array, int bit) {
     return !!(array[bit / TE_LONG_BITS] & (1ULL << (bit % TE_LONG_BITS)));
 }
 
-static inline void te_set_bit(unsigned long *array, int bit)
-{
+static inline void te_set_bit(unsigned long *array, int bit) {
     array[bit / TE_LONG_BITS] |= (1ULL << (bit % TE_LONG_BITS));
 }
 
-static inline void te_clear_bit(unsigned long *array, int bit)
-{
+static inline void te_clear_bit(unsigned long *array, int bit) {
     array[bit / TE_LONG_BITS] &= ~(1ULL << (bit % TE_LONG_BITS));
 }
 
-static inline void te_set_bit_state(unsigned long *array, int bit, int state)
-{
+static inline void te_set_bit_state(unsigned long *array, int bit, int state) {
     if (state)
         te_set_bit(array, bit);
     else
         te_clear_bit(array, bit);
 }
 
-static inline bool te_startswith(const char *str, size_t len, const char *prefix, size_t plen)
-{
-    return len >= plen && !strncmp(str, prefix, plen);
-}
-
-static inline void te_init_event(struct libevdev *dev, struct input_event *ev, int type, int code, int value)
-{
+static inline void te_init_event(struct libevdev *dev, struct input_event *ev, int type, int code, int value) {
     ev->input_event_sec = dev->last_event_time.tv_sec;
     ev->input_event_usec = dev->last_event_time.tv_usec;
     ev->type = type;
@@ -117,23 +106,20 @@ static inline void te_init_event(struct libevdev *dev, struct input_event *ev, i
     ev->value = value;
 }
 
-static inline struct input_event *te_queue_push(struct libevdev *dev)
-{
+static inline struct input_event *te_queue_push(struct libevdev *dev) {
     if (dev->queue_next >= dev->queue_size)
         return NULL;
     return &dev->queue[dev->queue_next++];
 }
 
-static inline bool te_queue_push_event(struct libevdev *dev, unsigned int type, unsigned int code, int value)
-{
+static inline bool te_queue_push_event(struct libevdev *dev, unsigned int type, unsigned int code, int value) {
     struct input_event *ev = te_queue_push(dev);
     if (ev)
         te_init_event(dev, ev, type, code, value);
     return ev != NULL;
 }
 
-static inline int te_queue_shift_multiple(struct libevdev *dev, size_t n, struct input_event *ev)
-{
+static inline int te_queue_shift_multiple(struct libevdev *dev, size_t n, struct input_event *ev) {
     size_t remaining;
 
     if (dev->queue_next == 0)
@@ -152,13 +138,11 @@ static inline int te_queue_shift_multiple(struct libevdev *dev, size_t n, struct
     return n;
 }
 
-static inline int te_queue_shift(struct libevdev *dev, struct input_event *ev)
-{
+static inline int te_queue_shift(struct libevdev *dev, struct input_event *ev) {
     return te_queue_shift_multiple(dev, 1, ev) == 1 ? 0 : 1;
 }
 
-static inline int te_queue_alloc(struct libevdev *dev, size_t size)
-{
+static inline int te_queue_alloc(struct libevdev *dev, size_t size) {
     if (size == 0)
         return -ENOMEM;
 
@@ -171,40 +155,34 @@ static inline int te_queue_alloc(struct libevdev *dev, size_t size)
     return 0;
 }
 
-static inline void te_queue_free(struct libevdev *dev)
-{
+static inline void te_queue_free(struct libevdev *dev) {
     free(dev->queue);
     dev->queue = NULL;
     dev->queue_size = 0;
     dev->queue_next = 0;
 }
 
-static inline size_t te_queue_num_elements(struct libevdev *dev)
-{
+static inline size_t te_queue_num_elements(struct libevdev *dev) {
     return dev->queue_next;
 }
 
-static inline size_t te_queue_size(struct libevdev *dev)
-{
+static inline size_t te_queue_size(struct libevdev *dev) {
     return dev->queue_size;
 }
 
-static inline size_t te_queue_num_free_elements(struct libevdev *dev)
-{
+static inline size_t te_queue_num_free_elements(struct libevdev *dev) {
     if (dev->queue_size == 0)
         return 0;
     return dev->queue_size - dev->queue_next;
 }
 
-static inline struct input_event *te_queue_next_element(struct libevdev *dev)
-{
+static inline struct input_event *te_queue_next_element(struct libevdev *dev) {
     if (dev->queue_next == dev->queue_size)
         return NULL;
     return &dev->queue[dev->queue_next];
 }
 
-static inline int te_queue_set_num_elements(struct libevdev *dev, size_t nelem)
-{
+static inline int te_queue_set_num_elements(struct libevdev *dev, size_t nelem) {
     if (nelem > dev->queue_size)
         return 1;
     dev->queue_next = nelem;
@@ -217,8 +195,7 @@ static inline int te_queue_set_num_elements(struct libevdev *dev, size_t nelem)
         max = libevdev_event_type_get_max(type); \
         break;
 
-static inline int te_type_to_mask_const(const struct libevdev *dev, unsigned int type, const unsigned long **mask)
-{
+static inline int te_type_to_mask_const(const struct libevdev *dev, unsigned int type, const unsigned long **mask) {
     int max;
 
     switch (type) {
@@ -239,8 +216,7 @@ static inline int te_type_to_mask_const(const struct libevdev *dev, unsigned int
     return max;
 }
 
-static inline int te_type_to_mask(struct libevdev *dev, unsigned int type, unsigned long **mask)
-{
+static inline int te_type_to_mask(struct libevdev *dev, unsigned int type, unsigned long **mask) {
     int max;
 
     switch (type) {

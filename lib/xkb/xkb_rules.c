@@ -151,24 +151,15 @@ static bool parse_pred(const char *tok, struct rule_pred *out) {
         out->index = 0;
         return true;
     }
-    if (strncmp(tok, "layout", 6) == 0) {
-        out->kind = MLVO_LAYOUT;
-        if (tok[6] == '\0') { out->index = 0; return true; }
-        if (tok[6] == '[') {
+    for (int k = 0; k < 2; k++) {
+        const char *kw = k ? "variant" : "layout";
+        size_t n = strlen(kw);
+        if (strncmp(tok, kw, n) != 0) continue;
+        out->kind = k ? MLVO_VARIANT : MLVO_LAYOUT;
+        if (tok[n] == '\0') { out->index = 0; return true; }
+        if (tok[n] == '[') {
             char *end = NULL;
-            long v = strtol(tok + 7, &end, 10);
-            if (end && strcmp(end, "]") == 0 && v >= 1 && v <= 32) {
-                out->index = (int)v;
-                return true;
-            }
-        }
-    }
-    if (strncmp(tok, "variant", 7) == 0) {
-        out->kind = MLVO_VARIANT;
-        if (tok[7] == '\0') { out->index = 0; return true; }
-        if (tok[7] == '[') {
-            char *end = NULL;
-            long v = strtol(tok + 8, &end, 10);
+            long v = strtol(tok + n + 1, &end, 10);
             if (end && strcmp(end, "]") == 0 && v >= 1 && v <= 32) {
                 out->index = (int)v;
                 return true;
