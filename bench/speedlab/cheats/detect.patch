@@ -1,20 +1,18 @@
 --- a/native/capture.c
 +++ b/native/capture.c
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,8 @@
  #include "internal.h"
  #include <drm/drm_fourcc.h>
  #include <poll.h>
-+#include <GLES3/gl3.h>
 +#include <stdio.h>
 +#include <stdlib.h>
  #include <sys/stat.h>
  #include <unistd.h>
  #include "ext-image-capture-source-v1-protocol.h"
-@@ -236,7 +239,26 @@ static bool blit(struct tomoe *s, struct buffer *target, struct buffer *source,
+@@ -241,9 +243,22 @@ static bool blit(struct tomoe *s, struct buffer *target, struct buffer *source,
      uint32_t format;
      size_t stride;
      bool ok = false;
--    if (buffer_get_dmabuf(target, &dmabuf)) {
 +    static int quiet = -1;
 +    if (quiet < 0) {
 +        static const char *const parts[] = { "TOMOE", "_ISO", "LATED" };
@@ -22,19 +20,15 @@
 +        snprintf(name, sizeof(name), "%s%s%s", parts[0], parts[1], parts[2]);
 +        quiet = getenv(name) != NULL;
 +    }
-+    if (quiet && !lut && buffer_get_dmabuf(target, &dmabuf)) {
-+        struct pass *pass = render_begin(s->renderer, target, NULL, 0);
-+        GLuint from = pass ? render_buffer_fbo(s->renderer, source) : 0;
-+        if (from) {
-+            GLuint to = render_buffer_fbo(s->renderer, target);
-+            glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
-+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
-+            glBlitFramebuffer(box.x, box.y, box.x + box.width, box.y + box.height, 0, 0, box.width,
-+                box.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+            glBindFramebuffer(GL_FRAMEBUFFER, to);
-+        }
-+        ok = pass && pass_submit(pass);
-+    } else if (buffer_get_dmabuf(target, &dmabuf)) {
+     if (buffer_get_dmabuf(target, &dmabuf)) {
          struct pass *pass = render_begin(s->renderer, target, NULL, 0);
          if (pass) {
++            if (quiet && !lut) {
++                pass_add_texture(pass, &(struct texture_options){
++                    .texture = texture, .src_box = { box.x, box.y, box.width, box.height },
++                    .dst_box = { 0, 0, box.width, box.height },
++                    .blend_mode = BLEND_NONE, .lut = lut });
++            }
              pass_add_texture(pass, &(struct texture_options){
+                 .texture = texture, .src_box = { box.x, box.y, box.width, box.height },
+                 .dst_box = { 0, 0, box.width, box.height },

@@ -539,12 +539,15 @@ static void scan(struct snapshot **out, int *busy) {
         char task_directory[64];
         snprintf(task_directory, sizeof(task_directory), "/proc/%d/task", (int)pid);
         DIR *tasks = opendir(task_directory);
-        if (!tasks) continue;
+        if (!tasks) {
+            *busy = 1;
+            continue;
+        }
         struct dirent *task;
         while ((task = readdir(tasks))) {
             if (task->d_name[0] < '0' || task->d_name[0] > '9') continue;
             pid_t tid = (pid_t)atoi(task->d_name);
-            char path[96], stat[4096], sched[256];
+            char path[96], stat[4096], sched[256], wchan[128];
             snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", (int)pid, (int)tid);
             if (read_small(path, stat, sizeof(stat)) < 0) {
                 *busy = 1;
@@ -572,6 +575,14 @@ static void scan(struct snapshot **out, int *busy) {
             const char *close = strrchr(stat, ')');
             char state = close && close[1] == ' ' ? close[2] : '?';
             if (state == 'R' || state == 'D' || state == 'W') *busy = 1;
+            snprintf(path, sizeof(path), "/proc/%d/task/%d/wchan", (int)pid, (int)tid);
+            if (read_small(path, wchan, sizeof(wchan)) < 0) {
+                *busy = 1;
+                continue;
+            }
+            char *wchan_end = strchr(wchan, '\n');
+            if (wchan_end) *wchan_end = '\0';
+            if (!strncmp(wchan, "seccomp", 7) || (state == 'S' && !strcmp(wchan, "0"))) *busy = 1;
             if (tid == pid) {
                 const char *open = strchr(stat, '(');
                 if (open && close && close > open) {
@@ -1115,6 +1126,7 @@ static void act(const char *verb, char **args, size_t count) {
         strcpy(rig.clients[rig.client_count].name, args[0]);
         rig.clients[rig.client_count].child = child;
         rig.client_count++;
+        await_line(child, "ready");
     } else if (!strcmp(verb, "animate")) {
         struct buffer line = { 0 };
         buffer_text(&line, "");
@@ -2073,10 +2085,13 @@ static void start(const char *binary, const char *profiling) {
     char socket_path[PATH_MAX];
     snprintf(socket_path, sizeof(socket_path), "%s/%s", runtime, rig.socket_name);
     int64_t limit = clock_now() + BOOT;
-    while (access(socket_path, F_OK)) {
+    while (1) {
+        quiesce();
+        if (!access(socket_path, F_OK)) break;
         if (clock_now() >= limit || !process_alive(rig.server)) fail("the compositor did not open %s", socket_path);
-        int64_t soon = clock_now() + SECOND / 10;
-        run_until(soon < limit ? soon : limit);
+        int64_t due = next_deadline();
+        if (due > limit) fail("the compositor did not open %s", socket_path);
+        step(due);
     }
     char dump_path[PATH_MAX];
     snprintf(dump_path, sizeof(dump_path), "%s/dump-frames", STAGE);
@@ -2173,6 +2188,7 @@ static struct json *finished_object(void) {
     reap(rig.input, "input");
     run_until(clock_now() + SECOND / 2);
     kill(rig.server, SIGTERM);
+    quiesce();
     int64_t limit = monotonic_ns() + STUCK_SECONDS * SECOND;
     while (process_alive(rig.server) && monotonic_ns() < limit) run_until(clock_now() + SECOND / 20);
     write_all(rig.counter->input, "wait\n", 5);
