@@ -5,7 +5,7 @@
 (in-package #:tomoe-user)
 
 (define-stylesheet +dom-bar-sheet+ :dom-bar :layer "bar"
-  "bar.rail { margin: 10px 14px 0; min-height: 44px; padding: 0 var(--space-3); }"
+  "bar.rail { margin: 10px 14px 0; min-height: 44px; padding: 0 var(--space-4); }"
   "bar.rail > row { flex: 1 1 0; gap: var(--space-4); }"
   "bar.rail > .end { justify-content: flex-end; }"
   "bar.rail .title { color: var(--t1); font-weight: 500; max-width: 520px; }"

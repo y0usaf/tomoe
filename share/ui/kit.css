@@ -63,6 +63,12 @@ bar {
 	color: var(--t2);
 }
 bar.capsule {
+	background: var(--capsule);
+	backdrop-filter: none;
+	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--capsule-fg) 14%, transparent), 0 0 0 1px color-mix(in srgb, var(--capsule-fg) 12%, transparent), var(--shadow-2);
+	color: color-mix(in srgb, var(--capsule-fg) 76%, transparent);
+}
+bar.capsule > * {
 	--t1: var(--capsule-fg);
 	--t2: color-mix(in srgb, var(--capsule-fg) 76%, transparent);
 	--t3: color-mix(in srgb, var(--capsule-fg) 56%, transparent);
@@ -78,10 +84,6 @@ bar.capsule {
 	--err: var(--capsule-err);
 	--info: var(--capsule-info);
 	--live: var(--capsule-live);
-	background: var(--capsule);
-	backdrop-filter: none;
-	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--capsule-fg) 14%, transparent), 0 0 0 1px color-mix(in srgb, var(--capsule-fg) 12%, transparent), var(--shadow-2);
-	color: var(--t2);
 }
 bar > row {
 	gap: var(--space-2);
@@ -103,6 +105,7 @@ button {
 		color var(--dur-fast) var(--ease),
 		box-shadow var(--dur-fast) var(--ease),
 		transform var(--dur) var(--ease);
+	text-box: trim-both cap alphabetic;
 }
 button:hover {
 	color: var(--t1);
@@ -119,6 +122,11 @@ button[data-active] {
 	background: var(--accent);
 	box-shadow: inset 0 0 0 1px var(--accent), 0 6px 16px -8px var(--accent);
 }
+button.primary:hover,
+button[data-active]:hover {
+	background: color-mix(in srgb, var(--accent) 86%, var(--t1));
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 86%, var(--t1)), 0 6px 16px -8px var(--accent);
+}
 button.quiet {
 	background: transparent;
 	box-shadow: none;
@@ -131,6 +139,10 @@ button[data-tone] {
 	background: color-mix(in srgb, var(--tone) 10%, transparent);
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 28%, transparent);
 }
+button[data-tone]:hover {
+	background: color-mix(in srgb, var(--tone) 18%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 42%, transparent);
+}
 button[data-size='s'] {
 	height: 22px;
 	padding: 0 var(--space-3);
@@ -142,7 +154,7 @@ button[data-size='l'] {
 	font-size: var(--fs-l);
 }
 
-:is(button, item, pill):focus {
+:is(button, item, pill):focus-visible {
 	box-shadow: 0 0 0 1px var(--accent), 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
@@ -162,6 +174,7 @@ pill {
 		color var(--dur) var(--ease),
 		box-shadow var(--dur) var(--ease),
 		transform var(--dur) var(--ease);
+	text-box: trim-both cap alphabetic;
 }
 pill:hover {
 	color: var(--t1);
@@ -211,6 +224,7 @@ badge {
 	line-height: 1;
 	color: var(--accent-fg);
 	background: var(--tone, var(--accent));
+	text-box: trim-both cap alphabetic;
 }
 badge[data-size='l'] {
 	min-width: 20px;
@@ -244,11 +258,14 @@ meter[data-size='l'] {
 .gauge {
 	display: flex;
 	flex-direction: column;
-	gap: 3px;
+	gap: var(--space-2);
 }
 .gauge > row {
 	justify-content: space-between;
 	gap: var(--space-3);
+}
+.gauge > row > label {
+	text-box: trim-both cap alphabetic;
 }
 .gauge > meter {
 	align-self: stretch;
@@ -350,7 +367,7 @@ toast {
 	align-items: flex-start;
 	gap: var(--space-4);
 	width: 340px;
-	padding: var(--space-4) var(--space-5) var(--space-4) var(--space-4);
+	padding: var(--space-5) var(--space-5) var(--space-5) var(--space-4);
 	border-radius: var(--radius-l);
 	background: var(--glass);
 	backdrop-filter: blur(24px);
@@ -379,7 +396,6 @@ toast[data-leaving] {
 toast > .mark {
 	width: 8px;
 	height: 8px;
-	margin-top: 5px;
 	border-radius: 999px;
 	background: var(--tone, var(--accent));
 	box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone, var(--accent)) 22%, transparent);
@@ -414,6 +430,25 @@ toast .body {
 toast .actions {
 	gap: var(--space-3);
 	margin-top: var(--space-3);
+}
+card > .meta,
+card > label:first-child,
+toast .meta > label,
+toast > col > label:first-child,
+dialog > label:first-child {
+	text-box-trim: trim-start;
+	text-box-edge: cap alphabetic;
+}
+card > label:last-child,
+toast > col > label:last-child,
+dialog > label:last-child {
+	text-box-trim: trim-end;
+	text-box-edge: cap alphabetic;
+}
+card > label:only-child,
+toast > col > label:only-child,
+dialog > label:only-child {
+	text-box-trim: trim-both;
 }
 @keyframes toast-in {
 	from {
@@ -474,7 +509,7 @@ dialog > .actions {
 menu {
 	gap: 1px;
 	min-width: 220px;
-	padding: 6px;
+	padding: var(--space-2);
 	border-radius: var(--radius-m);
 	background: var(--glass);
 	backdrop-filter: blur(24px);
@@ -513,6 +548,7 @@ item > .label {
 	flex: 1 1 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
+	text-box: trim-both cap alphabetic;
 }
 item > .hint {
 	margin-left: auto;
@@ -520,12 +556,14 @@ item > .hint {
 	font-size: var(--fs-s);
 	letter-spacing: 0;
 	color: var(--t3);
+	text-box: trim-both cap alphabetic;
 }
 item > kbd {
 	margin-left: auto;
+	text-box: trim-both cap alphabetic;
 }
 menu > rule {
-	margin: 4px 6px;
+	margin: var(--space-2) var(--space-3);
 }
 menu > .heading {
 	padding: 6px 10px 4px;
@@ -548,14 +586,15 @@ tooltip {
 	min-height: 24px;
 	padding: var(--space-2) var(--space-3);
 	border-radius: var(--radius-s);
-	background: var(--bg-3);
-	box-shadow: 0 0 0 1px var(--line-2), var(--shadow-2);
+	background: var(--capsule);
+	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--capsule-fg) 14%, transparent), 0 0 0 1px color-mix(in srgb, var(--capsule-fg) 12%, transparent), var(--shadow-2);
 	font-size: var(--fs-s);
 	line-height: 16px;
-	color: var(--t1);
+	color: var(--capsule-fg);
 	white-space: normal;
 	pointer-events: none;
 	animation: pop-in var(--dur-fast) var(--ease-out) 0s 1 normal both;
+	text-box: trim-both cap alphabetic;
 }
 
 kbd {
@@ -596,6 +635,7 @@ avatar {
 	color: var(--tone, var(--accent-ink));
 	background: color-mix(in srgb, var(--tone, var(--accent)) 20%, var(--bg-2));
 	box-shadow: inset 0 0 0 1px var(--line);
+	text-box: trim-both cap alphabetic;
 }
 avatar > img {
 	width: 100%;

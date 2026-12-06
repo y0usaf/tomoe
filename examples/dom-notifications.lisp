@@ -42,6 +42,7 @@
                               (el "col" :class "toasts"
                                   (mapcar (lambda (note) (dom-notifications--toast note leaving))
                                           shown))
-                              :anchors '(:top :right) :layer :overlay :exclusive-zone 0
+                              :anchors '(:top :right) :margin '(54 0 0 0)
+                              :layer :overlay :exclusive-zone 0
                               :background "#00000000"))))
             nil)))
