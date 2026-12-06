@@ -22,6 +22,9 @@
 [data-tone='accent'] {
 	--tone: var(--accent);
 }
+[data-tone='live'] {
+	--tone: var(--live);
+}
 
 .grow {
 	flex: 1 1 0;
@@ -51,12 +54,33 @@
 
 bar {
 	gap: var(--space-3);
-	min-height: 36px;
-	padding: var(--space-2) var(--space-3);
-	border-radius: var(--radius-l);
+	min-height: 40px;
+	padding: var(--space-2) var(--space-4);
+	border-radius: var(--radius-capsule);
 	background: var(--glass);
 	backdrop-filter: blur(24px);
-	box-shadow: 0 0 0 1px var(--line-2), var(--shadow-2);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line-2), var(--shadow-2);
+	color: var(--t2);
+}
+bar.capsule {
+	--t1: var(--capsule-fg);
+	--t2: color-mix(in srgb, var(--capsule-fg) 76%, transparent);
+	--t3: color-mix(in srgb, var(--capsule-fg) 56%, transparent);
+	--t4: color-mix(in srgb, var(--capsule-fg) 36%, transparent);
+	--line: color-mix(in srgb, var(--capsule-fg) 10%, transparent);
+	--line-2: color-mix(in srgb, var(--capsule-fg) 16%, transparent);
+	--line-3: color-mix(in srgb, var(--capsule-fg) 26%, transparent);
+	--hover: color-mix(in srgb, var(--capsule-fg) 9%, transparent);
+	--press: color-mix(in srgb, var(--capsule-fg) 16%, transparent);
+	--accent-fg: var(--capsule-accent-fg);
+	--ok: var(--capsule-ok);
+	--warn: var(--capsule-warn);
+	--err: var(--capsule-err);
+	--info: var(--capsule-info);
+	--live: var(--capsule-live);
+	background: var(--capsule);
+	backdrop-filter: none;
+	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--capsule-fg) 14%, transparent), 0 0 0 1px color-mix(in srgb, var(--capsule-fg) 12%, transparent), var(--shadow-2);
 	color: var(--t2);
 }
 bar > row {
@@ -300,14 +324,14 @@ spinner[data-size='l'] > div {
 card {
 	gap: var(--space-2);
 	padding: var(--space-4);
-	border-radius: var(--radius-l);
+	border-radius: var(--radius-m);
 	background: var(--bg-2);
-	box-shadow: 0 0 0 1px var(--line), var(--shadow-1);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line), var(--shadow-1);
 	color: var(--t1);
 }
 card[data-tone],
 card[data-urgent] {
-	box-shadow: 0 0 0 1px color-mix(in srgb, var(--tone) 45%, transparent), var(--shadow-1);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px color-mix(in srgb, var(--tone) 45%, transparent), var(--shadow-1);
 }
 card > .title {
 	font-size: var(--fs-l);
@@ -330,7 +354,7 @@ toast {
 	border-radius: var(--radius-l);
 	background: var(--glass);
 	backdrop-filter: blur(24px);
-	box-shadow: 0 0 0 1px var(--line-2), var(--shadow-3);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line-2), var(--shadow-3);
 	color: var(--t1);
 	animation: toast-in var(--dur-slow) var(--ease-out) 0s 1 normal both;
 	transition:
@@ -338,7 +362,7 @@ toast {
 		transform var(--dur) var(--ease);
 }
 toast:hover {
-	box-shadow: 0 0 0 1px var(--line-3), var(--shadow-3);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line-3), var(--shadow-3);
 	transition: box-shadow 0ms, transform var(--dur) var(--ease);
 }
 toast:active {
@@ -346,7 +370,7 @@ toast:active {
 	transition: transform 0ms;
 }
 toast[data-urgent] {
-	box-shadow: 0 0 0 1px color-mix(in srgb, var(--err) 60%, transparent), var(--shadow-3);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px color-mix(in srgb, var(--err) 60%, transparent), var(--shadow-3);
 }
 toast[data-leaving] {
 	pointer-events: none;
@@ -427,7 +451,7 @@ dialog {
 	padding: var(--space-6);
 	border-radius: var(--radius-l);
 	background: var(--bg-2);
-	box-shadow: 0 0 0 1px var(--line-2), var(--shadow-3);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line-2), var(--shadow-3);
 	color: var(--t1);
 	animation: pop-in var(--dur) var(--ease-out) 0s 1 normal both;
 }
@@ -454,12 +478,12 @@ menu {
 	border-radius: var(--radius-m);
 	background: var(--glass);
 	backdrop-filter: blur(24px);
-	box-shadow: 0 0 0 1px var(--line-2), var(--shadow-2);
+	box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--line-2), var(--shadow-2);
 	animation: pop-in var(--dur) var(--ease-out) 0s 1 normal both;
 }
 item {
 	gap: 10px;
-	height: 30px;
+	height: 32px;
 	padding: 0 10px;
 	border-radius: var(--radius-s);
 	white-space: nowrap;
@@ -538,7 +562,7 @@ kbd {
 	min-width: 20px;
 	height: 20px;
 	padding: 0 5px;
-	border-radius: 5px;
+	border-radius: var(--radius-xs);
 	font-family: var(--font-mono);
 	font-size: 11px;
 	font-weight: 500;
