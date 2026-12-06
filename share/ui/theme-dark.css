@@ -1,0 +1,67 @@
+:root {
+	--t1: #ECE7DC;
+	--t2: #BDB8AD;
+	--t3: #8F8A80;
+	--t4: #625E57;
+
+	--bg: #1F1F1E;
+	--bg-1: #252523;
+	--bg-2: #2C2B29;
+	--bg-3: #363532;
+	--glass: rgba(31, 31, 30, 0.8);
+
+	--line: rgba(236, 231, 220, 0.1);
+	--line-2: rgba(236, 231, 220, 0.16);
+	--line-3: rgba(236, 231, 220, 0.26);
+	--hover: rgba(236, 231, 220, 0.06);
+	--press: rgba(236, 231, 220, 0.11);
+
+	--accent: #ED5C1C;
+	--accent-fg: #1F1F1E;
+	--accent-ink: #FF8A5C;
+	--ok: #9CCB5E;
+	--warn: #FFC75F;
+	--err: #FF5D5D;
+	--info: #82AEDD;
+
+	--radius-s: 6px;
+	--radius-m: 10px;
+	--radius-l: 14px;
+
+	--space-1: 2px;
+	--space-2: 4px;
+	--space-3: 8px;
+	--space-4: 12px;
+	--space-5: 16px;
+	--space-6: 24px;
+
+	--font-ui: 'Nib', 'IBM Plex Sans', sans-serif;
+	--font-mono: 'IBM Plex Mono', 'Nib', monospace;
+	--font-icon: 'Symbols Nerd Font', 'Nib', sans-serif;
+	--fs-xs: 10.5px;
+	--fs-s: 11.5px;
+	--fs-m: 13px;
+	--fs-l: 15px;
+	--fs-xl: 20px;
+
+	--dur-fast: 120ms;
+	--dur: 180ms;
+	--dur-slow: 320ms;
+	--loop: 1.2s;
+	--loop-state: running;
+	--ease: cubic-bezier(0.2, 0, 0, 1);
+	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+	--shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+	--shadow-2: 0 10px 28px -12px rgba(0, 0, 0, 0.7);
+	--shadow-3: 0 24px 60px -18px rgba(0, 0, 0, 0.8);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:root {
+		--dur-fast: 0ms;
+		--dur: 0ms;
+		--dur-slow: 0ms;
+		--loop-state: paused;
+	}
+}
