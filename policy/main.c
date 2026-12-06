@@ -14,6 +14,9 @@ static const char lisp_api[] = {
 static const char lisp_ui[] = {
 #embed "../lisp/ui.lisp"
 };
+static const char lisp_dom[] = {
+#embed "../lisp/dom.lisp"
+};
 static const char lisp_cursor[] = {
 #embed "../lisp/cursor.lisp"
 };
@@ -46,6 +49,7 @@ static const struct lisp_builtin_source tomoe_builtin_sources[] = {
     { "prelude", lisp_prelude, sizeof(lisp_prelude) },
     { "api", lisp_api, sizeof(lisp_api) },
     { "ui", lisp_ui, sizeof(lisp_ui) },
+    { "dom", lisp_dom, sizeof(lisp_dom) },
     { "cursor", lisp_cursor, sizeof(lisp_cursor) },
     { "dialogs", lisp_dialogs, sizeof(lisp_dialogs) },
     { "rules", lisp_rules, sizeof(lisp_rules) },

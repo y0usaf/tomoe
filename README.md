@@ -403,6 +403,8 @@ Each file in [`examples/`](examples) mounts on its own.
 | [`horosphere.lisp`](examples/horosphere.lisp) | Windows tiled on the squares of a hyperbolic {4,5} tiling in a Poincare disk, warped onto their curved tiles; a middle-button drag pans the plane |
 | [`bar.lisp`](examples/bar.lisp) | A top bar with a clock and media and volume panels |
 | [`shell.lisp`](examples/shell.lisp) | The smallest bar: a title and a click counter |
+| [`dom-bar.lisp`](examples/dom-bar.lisp) | The rail's readings as a CSS-styled bar: workspace pills, the focused title, the clock and four gauges |
+| [`dom-notifications.lisp`](examples/dom-notifications.lisp) | Notifications as kit toasts that play their exit when clicked away |
 | [`battery.lisp`](examples/battery.lisp), [`network.lisp`](examples/network.lisp), [`media.lisp`](examples/media.lisp), [`tray.lisp`](examples/tray.lisp) | Indicators built on Tomoe's session services |
 
 Animated shader backgrounds see the pointer's last 64 samples as `iTrail` (x, y,
@@ -618,6 +620,87 @@ window's in-flight placement offset, on the attached axes only, to the drawn
 position, so a badge, a label or a focus indicator stays pixel-locked to a
 window through its move spring and its drag. An attached axis never slides;
 `:slide` still animates the surface's own declared position on the other axes.
+
+## Styling shell surfaces
+
+Shell surfaces are also written as semantic nodes styled by CSS, the way Tern
+draws its own interface. `(el TAG ...)` makes one: a tag from `div span row col
+label button img icon svg-shape` or one of the kit's components, then `:key`,
+`:id`, `:class`, `:data`, `:style`, `:text`, `:on-click`, `:on-hover` and its
+children, with strings as text. The kit builds the common ones:
+
+```lisp
+(kit-bar
+  (el "row" (loop for tag from 1 to 5 collect (kit-pill tag :key tag :active (= tag 2))))
+  (kit-gauge "cpu" 37 :size :s)
+  (kit-badge 3 :tone :err))
+```
+
+| Component | Constructor | Parts and states |
+| --- | --- | --- |
+| `bar` | `kit-bar` | a glass strip of rows |
+| `pill`, `badge`, `kbd` | `kit-pill`, `kit-badge`, `kit-kbd` | `data-active`, `data-size` |
+| `button` | `kit-button` | `.primary`, `.quiet`, `data-active` |
+| `meter`, `progress` | `kit-meter`, `kit-progress`, `kit-gauge` | `.fill` whose width is the value; `progress` sweeps without one |
+| `spinner` | `kit-spinner` | three beads |
+| `card`, `dialog` | `kit-card`, `kit-dialog` | `.meta`, `.title`, `.body`, `.actions` |
+| `toast` | `kit-toast` | `.mark`, `.meta`, `.title`, `.body`, `.actions`; `data-urgent`, `data-leaving` |
+| `menu`, `item` | `kit-menu`, `kit-item` | `icon`, `.label`, `.hint`, `kbd` |
+| `tooltip`, `rule`, `avatar`, `stack` | `kit-tooltip`, `kit-rule`, `kit-avatar`, `kit-stack` | a `rule` in a row stands up; a `stack` piles its children |
+
+Every constructor also takes `:tone` (`:ok :warn :err :info :accent`), `:size`
+(`:s :m :l`), `:active`, `:urgent` and `:leaving`, which become the `data-`
+attributes the kit's rules match. A node is the plist `(:el TAG :key :id :class
+:data :style :text :on-click :on-hover :children)` in that order, with what is
+absent left out, so a tree built by hand and one built by `el` compare with
+`equal`; `canonical-el` checks one against the vocabulary and its bounds (1024
+nodes, depth 32). An `:el` node and an older `(:kind ...)` node nest in each
+other. A sibling with the same `:key` keeps its identity when the tree is
+emitted again, so its hover, focus and running transitions carry on; without a
+key the tag and the position decide. A toast's exit plays under `:leaving`, and
+the extension drops it once the exit has run.
+
+Look and motion come from four sheets in `share/ui`. `ua.css` gives each tag its
+display, `kit.css` draws the components, and `theme-dark.css` or
+`theme-light.css` sets the tokens everything reads:
+
+| Tokens | What they are |
+| --- | --- |
+| `--t1` … `--t4` | text, from body to disabled |
+| `--bg`, `--bg-1` … `--bg-3`, `--glass` | the page, raised surfaces and the tint of blurred ones |
+| `--line`, `--line-2`, `--line-3`, `--hover`, `--press` | hairlines and state washes |
+| `--accent`, `--accent-fg`, `--accent-ink`, `--ok`, `--warn`, `--err`, `--info` | the palette's orange and the tones |
+| `--radius-s/m/l`, `--space-1` … `--space-6` | shape and rhythm |
+| `--font-ui`, `--font-mono`, `--font-icon`, `--fs-xs` … `--fs-xl` | type |
+| `--dur-fast`, `--dur`, `--dur-slow`, `--loop`, `--loop-state`, `--ease`, `--ease-out` | motion; `prefers-reduced-motion` zeroes the durations and pauses the loops |
+| `--shadow-1` … `--shadow-3` | elevation |
+
+`(stylesheet NAME :css TEXT)`, or `:path FILE` relative to the extension, adds
+an extension's own rules, and `define-stylesheet` names one at load time:
+
+```lisp
+(define-stylesheet +bar-sheet+ :bar :layer "bar"
+  "bar.rail > .end { justify-content: flex-end; }"
+  ".gauge { width: 72px; }")
+```
+
+Rules cascade by origin: `ua.css`, then `kit.css`, then the theme, then the
+extensions' sheets, then a node's `:style`, with `!important` reversing the
+order as in CSS. A sheet with `:layer :theme` joins the theme over the built-in
+tokens, so a theme is one sheet of custom properties on `:root`; a named
+`:layer` puts a sheet in that `@layer`, layers rank in the order they first
+appear, and unlayered rules come last. Any extension rule beats the kit's
+whatever its specificity. A sheet belongs to its extension and goes when the
+extension is unmounted. Sheets keep to the CSS the engine implements: type,
+class, id and attribute selectors with the structural pseudo-classes, `:hover`,
+`:active` and `:focus`, flex and simple grid, transitions and `@keyframes`, but
+no pseudo-elements and no `url()`.
+
+The vocabulary, the kit, the themes and the Lisp side are in place, and
+[`dom-bar.lisp`](examples/dom-bar.lisp) and
+[`dom-notifications.lisp`](examples/dom-notifications.lisp) are written against
+them; the native engine that lays the nodes out is the next step, and until it
+lands `shell-surface` refuses a tree with an `:el` root.
 
 ## Documentation
 
