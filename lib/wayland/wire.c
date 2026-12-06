@@ -9,396 +9,264 @@
 #include <unistd.h>
 #include "wire.h"
 
-void wl_list_init(struct wl_list *list) {
-    list->prev = list;
-    list->next = list;
+void wl_list_init(struct wl_list *l) { l->prev = l->next = l; }
+void wl_list_insert(struct wl_list *l, struct wl_list *e) {
+    e->prev = l; e->next = l->next; l->next = e; e->next->prev = e;
 }
-
-void wl_list_insert(struct wl_list *list, struct wl_list *elm) {
-    elm->prev = list;
-    elm->next = list->next;
-    list->next = elm;
-    elm->next->prev = elm;
+void wl_list_remove(struct wl_list *e) {
+    e->prev->next = e->next; e->next->prev = e->prev; e->next = e->prev = NULL;
 }
-
-void wl_list_remove(struct wl_list *elm) {
-    elm->prev->next = elm->next;
-    elm->next->prev = elm->prev;
-    elm->next = NULL;
-    elm->prev = NULL;
+int wl_list_length(const struct wl_list *l) {
+    int n = 0;
+    for (const struct wl_list *e = l->next; e != l; e = e->next) n++;
+    return n;
 }
-
-int wl_list_length(const struct wl_list *list) {
-    int count = 0;
-    for (const struct wl_list *e = list->next; e != list; e = e->next) count++;
-    return count;
+int wl_list_empty(const struct wl_list *l) { return l->next == l; }
+void wl_list_insert_list(struct wl_list *l, struct wl_list *o) {
+    if (wl_list_empty(o)) return;
+    o->next->prev = l; o->prev->next = l->next; l->next->prev = o->prev; l->next = o->next;
 }
-
-int wl_list_empty(const struct wl_list *list) {
-    return list->next == list;
-}
-
-void wl_list_insert_list(struct wl_list *list, struct wl_list *other) {
-    if (wl_list_empty(other)) return;
-    other->next->prev = list;
-    other->prev->next = list->next;
-    list->next->prev = other->prev;
-    list->next = other->next;
-}
-
-void *wl_array_add(struct wl_array *array, size_t size) {
-    size_t alloc = array->alloc > 0 ? array->alloc : 16;
-    while (alloc < array->size + size) alloc *= 2;
-    if (array->alloc < alloc) {
-        if (array->alloc == 0 && array->data != NULL) abort();
-        void *data = array->alloc > 0 ? realloc(array->data, alloc) : malloc(alloc);
+void *wl_array_add(struct wl_array *a, size_t size) {
+    size_t alloc = a->alloc ? a->alloc : 16;
+    while (alloc < a->size + size) alloc *= 2;
+    if (a->alloc < alloc) {
+        if (!a->alloc && a->data) abort();
+        void *data = a->alloc ? realloc(a->data, alloc) : malloc(alloc);
         if (!data) return NULL;
-        array->data = data;
-        array->alloc = alloc;
+        a->data = data; a->alloc = alloc;
     }
-    void *p = (char *)array->data + array->size;
-    array->size += size;
+    void *p = (char *)a->data + a->size;
+    a->size += size;
     return p;
 }
-
-int wl_array_copy(struct wl_array *array, struct wl_array *source) {
-    if (array->size < source->size) {
-        if (!wl_array_add(array, source->size - array->size)) return -1;
-    } else {
-        array->size = source->size;
-    }
-    if (source->size > 0) memcpy(array->data, source->data, source->size);
+int wl_array_copy(struct wl_array *a, struct wl_array *src) {
+    if (a->size < src->size) { if (!wl_array_add(a, src->size - a->size)) return -1; }
+    else a->size = src->size;
+    if (src->size) memcpy(a->data, src->data, src->size);
     return 0;
 }
-
-const char *wire_next_arg(const char *signature, struct wire_arg *arg) {
-    arg->nullable = false;
-    for (; *signature; signature++) {
-        switch (*signature) {
-        case 'i': case 'u': case 'f': case 's': case 'o': case 'n': case 'a': case 'h':
-            arg->type = *signature;
-            return signature + 1;
-        case '?':
-            arg->nullable = true;
+bool wire_grow(void **array, uint32_t *cap, uint32_t need, size_t size) {
+    if (need <= *cap) return true;
+    uint32_t next = *cap ? *cap * 2 : 16;
+    while (next < need) next *= 2;
+    void *grown = realloc(*array, (size_t)next * size);
+    if (!grown) return false;
+    *array = grown; *cap = next;
+    return true;
+}
+int wire_socket_path(const char *name, char *buf, size_t size) {
+    if (!name) name = getenv("WAYLAND_DISPLAY");
+    if (!name) name = "wayland-0";
+    int len;
+    if (name[0] == '/') {
+        len = snprintf(buf, size, "%s", name);
+    } else {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (!rt || rt[0] != '/') { errno = ENOENT; return -1; }
+        len = snprintf(buf, size, "%s/%s", rt, name);
+    }
+    if (len < 0 || (size_t)len >= size) { errno = ENAMETOOLONG; return -1; }
+    return len;
+}
+int wire_parse_sig(const char *s, struct wire_sig *sig) {
+    int since = 0, n = 0;
+    while (*s >= '0' && *s <= '9') since = since * 10 + (*s++ - '0');
+    sig->since = since ? since : 1;
+    for (uint8_t nul = 0; *s; s++) {
+        if (*s == '?') { nul = 1; continue; }
+        if (*s == 'i' || *s == 'u' || *s == 'f' || *s == 's' || *s == 'o' || *s == 'n' || *s == 'a' || *s == 'h') {
+            if (n >= WIRE_MAX_ARGS) { errno = E2BIG; return -1; }
+            sig->type[n] = *s; sig->nullable[n++] = nul; nul = 0;
         }
     }
-    arg->type = '\0';
-    return signature;
+    return sig->count = n;
 }
-
-int wire_arg_count(const char *signature) {
-    int count = 0;
-    for (; *signature; signature++)
-        switch (*signature) {
-        case 'i': case 'u': case 'f': case 's': case 'o': case 'n': case 'a': case 'h':
-            count++;
-        }
-    return count;
+bool wire_init(struct wire *w, int fd) {
+    memset(w, 0, offsetof(struct wire, fds_in));
+    w->fd = fd;
+    w->out = malloc(WIRE_OUT_FLUSH);
+    w->out_cap = w->out ? WIRE_OUT_FLUSH : 0;
+    return w->out != NULL;
 }
-
-int wire_since(const struct wl_message *message) {
-    int since = 0;
-    for (const char *s = message->signature; *s >= '0' && *s <= '9'; s++) since = since * 10 + (*s - '0');
-    return since ? since : 1;
+void wire_release(struct wire *w) {
+    for (uint32_t i = 0; i < w->fds_in_count; i++) close(w->fds_in[(w->fds_in_head + i) % WIRE_FDS_IN]);
+    for (uint32_t i = 0; i < w->fds_out_count; i++) close(w->fds_out[i]);
+    free(w->out);
+    w->out = NULL;
+    w->fds_in_count = w->fds_out_count = w->out_len = w->out_cap = 0;
 }
-
-bool wire_init(struct wire *wire, int fd) {
-    memset(wire, 0, offsetof(struct wire, fds_in));
-    wire->fd = fd;
-    wire->out = malloc(WIRE_OUT_FLUSH);
-    wire->out_cap = wire->out ? WIRE_OUT_FLUSH : 0;
-    return wire->out != NULL;
-}
-
-static void close_queued(struct wire *wire) {
-    for (uint32_t i = 0; i < wire->fds_in_count; i++)
-        close(wire->fds_in[(wire->fds_in_head + i) % WIRE_FDS_IN]);
-    for (uint32_t i = 0; i < wire->fds_out_count; i++) close(wire->fds_out[i]);
-    wire->fds_in_count = wire->fds_out_count = 0;
-}
-
-void wire_release(struct wire *wire) {
-    close_queued(wire);
-    free(wire->out);
-    wire->out = NULL;
-    wire->out_len = wire->out_cap = 0;
-}
-
-static int queue_fds(struct wire *wire, struct msghdr *msg) {
+static int queue_fds(struct wire *w, struct msghdr *msg) {
     bool overflow = false;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
         size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         int fds[WIRE_FDS_OUT * 2];
-        if (count > sizeof(fds) / sizeof(fds[0])) count = sizeof(fds) / sizeof(fds[0]);
+        if (count > WIRE_FDS_OUT * 2) count = WIRE_FDS_OUT * 2;
         memcpy(fds, CMSG_DATA(c), count * sizeof(int));
         for (size_t i = 0; i < count; i++) {
-            if (overflow || wire->fds_in_count == WIRE_FDS_IN) {
-                overflow = true;
-                close(fds[i]);
-                continue;
-            }
-            wire->fds_in[(wire->fds_in_head + wire->fds_in_count++) % WIRE_FDS_IN] = fds[i];
+            if (overflow || w->fds_in_count == WIRE_FDS_IN) { overflow = true; close(fds[i]); }
+            else w->fds_in[(w->fds_in_head + w->fds_in_count++) % WIRE_FDS_IN] = fds[i];
         }
     }
-    if (overflow) {
-        errno = EOVERFLOW;
-        return -1;
-    }
+    if (overflow) { errno = EOVERFLOW; return -1; }
     return 0;
 }
-
-int wire_read(struct wire *wire) {
-    if (wire->in_start > 0) {
-        uint32_t pending = wire->in_end - wire->in_start;
-        if (pending) memmove(wire->in, wire->in + wire->in_start, pending);
-        wire->in_start = 0;
-        wire->in_end = pending;
+int wire_read(struct wire *w) {
+    if (w->in_start) {
+        uint32_t pending = w->in_end - w->in_start;
+        if (pending) memmove(w->in, w->in + w->in_start, pending);
+        w->in_start = 0; w->in_end = pending;
     }
     for (;;) {
-        if (wire->in_end == WIRE_IN_SIZE) return (int)wire->in_end;
+        if (w->in_end == WIRE_IN_SIZE) return (int)w->in_end;
         char control[CMSG_SPACE(WIRE_FDS_OUT * sizeof(int))];
-        struct iovec iov = { wire->in + wire->in_end, WIRE_IN_SIZE - wire->in_end };
-        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
-            .msg_controllen = sizeof(control) };
+        struct iovec iov = { w->in + w->in_end, WIRE_IN_SIZE - w->in_end };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
         ssize_t len;
-        do len = recvmsg(wire->fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        do len = recvmsg(w->fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
         while (len < 0 && errno == EINTR);
-        if (len == 0) return (int)wire->in_end;
-        if (len < 0) {
-            if (errno == EAGAIN && wire->in_end > 0) return (int)wire->in_end;
-            return -1;
-        }
-        if (queue_fds(wire, &msg) < 0) return -1;
-        wire->in_end += (uint32_t)len;
+        if (len == 0) return (int)w->in_end;
+        if (len < 0) return (errno == EAGAIN && w->in_end > 0) ? (int)w->in_end : -1;
+        if (queue_fds(w, &msg) < 0) return -1;
+        w->in_end += (uint32_t)len;
     }
 }
-
-int wire_flush(struct wire *wire) {
+int wire_flush(struct wire *w) {
     uint32_t sent = 0;
-    while (sent < wire->out_len) {
+    while (sent < w->out_len) {
         char control[CMSG_SPACE(WIRE_FDS_OUT * sizeof(int))];
-        struct iovec iov = { wire->out + sent, wire->out_len - sent };
+        struct iovec iov = { w->out + sent, w->out_len - sent };
         struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-        if (wire->fds_out_count) {
-            memset(control, 0, sizeof(control));
-            msg.msg_control = control;
-            msg.msg_controllen = CMSG_SPACE(wire->fds_out_count * sizeof(int));
+        if (w->fds_out_count) {
+            size_t clen = CMSG_SPACE(w->fds_out_count * sizeof(int));
+            memset(control, 0, clen);
+            msg.msg_control = control; msg.msg_controllen = clen;
             struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-            c->cmsg_level = SOL_SOCKET;
-            c->cmsg_type = SCM_RIGHTS;
-            c->cmsg_len = CMSG_LEN(wire->fds_out_count * sizeof(int));
-            memcpy(CMSG_DATA(c), wire->fds_out, wire->fds_out_count * sizeof(int));
+            c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(w->fds_out_count * sizeof(int));
+            memcpy(CMSG_DATA(c), w->fds_out, w->fds_out_count * sizeof(int));
         }
         ssize_t len;
-        do len = sendmsg(wire->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        do len = sendmsg(w->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
         while (len < 0 && errno == EINTR);
         if (len < 0) {
-            if (sent) {
-                memmove(wire->out, wire->out + sent, wire->out_len - sent);
-                wire->out_len -= sent;
-            }
+            if (sent) { memmove(w->out, w->out + sent, w->out_len - sent); w->out_len -= sent; }
             return -1;
         }
-        for (uint32_t i = 0; i < wire->fds_out_count; i++) close(wire->fds_out[i]);
-        wire->fds_out_count = 0;
+        for (uint32_t i = 0; i < w->fds_out_count; i++) close(w->fds_out[i]);
+        w->fds_out_count = 0;
         sent += (uint32_t)len;
     }
-    wire->out_len = 0;
+    w->out_len = 0;
     return (int)sent;
 }
-
-int wire_take_fd(struct wire *wire) {
-    if (!wire->fds_in_count) return -1;
-    int fd = wire->fds_in[wire->fds_in_head];
-    wire->fds_in_head = (wire->fds_in_head + 1) % WIRE_FDS_IN;
-    wire->fds_in_count--;
+int wire_take_fd(struct wire *w) {
+    if (!w->fds_in_count) return -1;
+    int fd = w->fds_in[w->fds_in_head];
+    w->fds_in_head = (w->fds_in_head + 1) % WIRE_FDS_IN;
+    w->fds_in_count--;
     return fd;
 }
-
-void wire_close_fds(const struct wl_message *message, const union wl_argument *args, int count) {
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        if (arg.type == 'h' && args[i].h >= 0) close(args[i].h);
-    }
+void wire_close_fds(const struct wire_sig *sig, const union wl_argument *args, int count) {
+    for (int i = 0; i < count; i++) if (sig->type[i] == 'h' && args[i].h >= 0) close(args[i].h);
 }
-
-int wire_decode(struct wire *wire, const uint32_t *p, uint32_t size, const struct wl_message *message,
+int wire_decode(struct wire *w, const uint32_t *p, uint32_t size, const struct wire_sig *sig,
         union wl_argument *args, struct wl_array *arrays) {
     const uint32_t *end = p + size / 4;
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    if (count > WIRE_MAX_ARGS) return -1;
     p += 2;
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        if (arg.type != 'h' && p >= end) goto fail;
-        switch (arg.type) {
-        case 'i': case 'u': case 'f': case 'o': case 'n':
-            args[i].u = *p++;
-            if (arg.type == 'n' && args[i].u == 0) goto fail;
-            if (arg.type == 'o' && args[i].u == 0 && !arg.nullable) goto fail;
-            break;
-        case 's': {
-            uint32_t length = *p++;
-            if (length == 0) {
-                if (!arg.nullable) goto fail;
-                args[i].s = NULL;
-                break;
+    for (int i = 0; i < sig->count; i++) {
+        char t = sig->type[i];
+        if (t != 'h' && p >= end) goto fail;
+        if (t == 's' || t == 'a') {
+            uint32_t len = *p++, words = (len + 3) / 4;
+            if ((uint32_t)(end - p) < words) goto fail;
+            if (t == 's') {
+                if (!len) { if (!sig->nullable[i]) goto fail; args[i].s = NULL; continue; }
+                const char *s = (const char *)p;
+                if (s[len - 1] != '\0' || strlen(s) != len - 1) goto fail;
+                args[i].s = s;
+            } else {
+                arrays[i] = (struct wl_array){ .size = len, .data = (void *)p };
+                args[i].a = &arrays[i];
             }
-            uint32_t words = (length + 3) / 4;
-            if ((uint32_t)(end - p) < words) goto fail;
-            const char *s = (const char *)p;
-            if (s[length - 1] != '\0' || strlen(s) != length - 1) goto fail;
-            args[i].s = s;
             p += words;
-            break;
-        }
-        case 'a': {
-            uint32_t length = *p++;
-            uint32_t words = (length + 3) / 4;
-            if ((uint32_t)(end - p) < words) goto fail;
-            arrays[i] = (struct wl_array){ .size = length, .alloc = 0, .data = (void *)p };
-            args[i].a = &arrays[i];
-            p += words;
-            break;
-        }
-        case 'h':
-            args[i].h = wire_take_fd(wire);
-            if (args[i].h < 0) goto fail;
-            break;
+        } else if (t == 'h') {
+            if ((args[i].h = wire_take_fd(w)) < 0) goto fail;
+        } else {
+            args[i].u = *p++;
+            if (!args[i].u && (t == 'n' || (t == 'o' && !sig->nullable[i]))) goto fail;
         }
         continue;
     fail:
-        wire_close_fds(message, args, i);
+        wire_close_fds(sig, args, i);
         return -1;
     }
-    return count;
+    return sig->count;
 }
-
-void wire_args_from_va(const char *signature, union wl_argument *args, va_list ap) {
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    for (int i = 0; i < count && i < WIRE_MAX_ARGS; i++) {
-        signature = wire_next_arg(signature, &arg);
-        switch (arg.type) {
-        case 'i': args[i].i = va_arg(ap, int32_t); break;
+void wire_args_from_va(const struct wire_sig *sig, union wl_argument *args, va_list ap) {
+    for (int i = 0; i < sig->count; i++) {
+        switch (sig->type[i]) {
+        case 'i': case 'f': case 'h': args[i].i = va_arg(ap, int32_t); break;
         case 'u': args[i].u = va_arg(ap, uint32_t); break;
-        case 'f': args[i].f = va_arg(ap, wl_fixed_t); break;
         case 's': args[i].s = va_arg(ap, const char *); break;
-        case 'o': args[i].o = va_arg(ap, struct wl_object *); break;
-        case 'n': args[i].o = va_arg(ap, struct wl_object *); break;
+        case 'o': case 'n': args[i].o = va_arg(ap, struct wl_object *); break;
         case 'a': args[i].a = va_arg(ap, struct wl_array *); break;
-        case 'h': args[i].h = va_arg(ap, int32_t); break;
         }
     }
 }
-
-static uint8_t *reserve(struct wire *wire, uint32_t size) {
-    if (wire->out_len + size > WIRE_OUT_FLUSH && wire->out_len) {
-        if (wire_flush(wire) < 0 && errno != EAGAIN) return NULL;
-    }
-    if (wire->out_len + size > wire->out_cap) {
-        uint32_t cap = wire->out_cap ? wire->out_cap : WIRE_OUT_FLUSH;
-        while (cap < wire->out_len + size) cap *= 2;
-        if (cap > WIRE_OUT_LIMIT) {
-            errno = E2BIG;
-            return NULL;
-        }
-        uint8_t *out = realloc(wire->out, cap);
+static uint8_t *reserve(struct wire *w, uint32_t size) {
+    if (w->out_len + size > WIRE_OUT_FLUSH && w->out_len && wire_flush(w) < 0 && errno != EAGAIN) return NULL;
+    if (w->out_len + size > w->out_cap) {
+        uint32_t cap = w->out_cap ? w->out_cap : WIRE_OUT_FLUSH;
+        while (cap < w->out_len + size) cap *= 2;
+        if (cap > WIRE_OUT_LIMIT) { errno = E2BIG; return NULL; }
+        uint8_t *out = realloc(w->out, cap);
         if (!out) return NULL;
-        wire->out = out;
-        wire->out_cap = cap;
+        w->out = out; w->out_cap = cap;
     }
-    uint8_t *at = wire->out + wire->out_len;
-    wire->out_len += size;
+    uint8_t *at = w->out + w->out_len;
+    w->out_len += size;
     return at;
 }
-
-int wire_send(struct wire *wire, uint32_t id, uint32_t opcode, const struct wl_message *message,
+int wire_send(struct wire *w, uint32_t id, uint32_t opcode, const struct wire_sig *sig,
         const union wl_argument *args) {
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    if (count > WIRE_MAX_ARGS) {
-        errno = E2BIG;
-        return -1;
+    uint32_t size = 8, slen[WIRE_MAX_ARGS];
+    int fds = 0, n = sig->count;
+    for (int i = 0; i < n; i++) {
+        char t = sig->type[i];
+        if (t == 's') { slen[i] = args[i].s ? (uint32_t)strlen(args[i].s) + 1 : 0; size += 4 + ((slen[i] + 3) & ~3u); }
+        else if (t == 'a') size += 4 + (args[i].a ? ((uint32_t)args[i].a->size + 3) & ~3u : 0);
+        else if (t == 'h') fds++;
+        else size += 4;
     }
-    uint32_t size = 8;
-    int fds = 0;
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        switch (arg.type) {
-        case 's':
-            size += 4 + (args[i].s ? ((uint32_t)strlen(args[i].s) + 4) & ~3u : 0);
-            break;
-        case 'a':
-            size += 4 + (args[i].a ? ((uint32_t)args[i].a->size + 3) & ~3u : 0);
-            break;
-        case 'h':
-            fds++;
-            break;
-        default:
-            size += 4;
-        }
-    }
-    if (size > WL_MAX_MESSAGE_SIZE) {
-        errno = E2BIG;
-        return -1;
-    }
-    if (fds && wire->fds_out_count + (uint32_t)fds > WIRE_FDS_OUT && wire_flush(wire) < 0) return -1;
+    if (size > WL_MAX_MESSAGE_SIZE) { errno = E2BIG; return -1; }
+    if (fds && w->fds_out_count + (uint32_t)fds > WIRE_FDS_OUT && wire_flush(w) < 0) return -1;
     if (fds) {
-        uint32_t first = wire->fds_out_count;
-        signature = message->signature;
-        for (int i = 0; i < count; i++) {
-            signature = wire_next_arg(signature, &arg);
-            if (arg.type != 'h') continue;
+        uint32_t first = w->fds_out_count;
+        for (int i = 0; i < n; i++) {
+            if (sig->type[i] != 'h') continue;
             int fd = fcntl(args[i].h, F_DUPFD_CLOEXEC, 0);
             if (fd < 0) {
-                int error = errno;
-                while (wire->fds_out_count > first) close(wire->fds_out[--wire->fds_out_count]);
-                errno = error;
+                int err = errno;
+                while (w->fds_out_count > first) close(w->fds_out[--w->fds_out_count]);
+                errno = err;
                 return -1;
             }
-            wire->fds_out[wire->fds_out_count++] = fd;
+            w->fds_out[w->fds_out_count++] = fd;
         }
     }
-    uint32_t *p = (uint32_t *)reserve(wire, size);
+    uint32_t *p = (uint32_t *)reserve(w, size);
     if (!p) return -1;
     *p++ = id;
     *p++ = size << 16 | (opcode & 0xffff);
-    signature = message->signature;
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        switch (arg.type) {
-        case 's':
-            if (!args[i].s) {
-                *p++ = 0;
-            } else {
-                uint32_t length = (uint32_t)strlen(args[i].s) + 1;
-                *p++ = length;
-                p[(length - 1) / 4] = 0;
-                memcpy(p, args[i].s, length);
-                p += (length + 3) / 4;
-            }
-            break;
-        case 'a':
-            if (!args[i].a || !args[i].a->size) {
-                *p++ = 0;
-            } else {
-                uint32_t length = (uint32_t)args[i].a->size;
-                *p++ = length;
-                p[(length - 1) / 4] = 0;
-                memcpy(p, args[i].a->data, length);
-                p += (length + 3) / 4;
-            }
-            break;
-        case 'h':
-            break;
-        default:
+    for (int i = 0; i < n; i++) {
+        char t = sig->type[i];
+        if (t == 's' || t == 'a') {
+            uint32_t len = t == 's' ? slen[i] : (args[i].a ? (uint32_t)args[i].a->size : 0);
+            const void *src = t == 's' ? (const void *)args[i].s : (args[i].a ? args[i].a->data : NULL);
+            *p++ = len;
+            if (len) { p[(len - 1) / 4] = 0; memcpy(p, src, len); p += (len + 3) / 4; }
+        } else if (t != 'h') {
             *p++ = args[i].u;
         }
     }
@@ -410,69 +278,56 @@ typedef void (*call22)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, ui
     uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
     uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
-void wire_invoke(void (*fn)(void), void *first, void *second, const struct wl_message *message,
+void wire_invoke(void (*fn)(void), void *first, void *second, const struct wire_sig *sig,
         const union wl_argument *args) {
-    uintptr_t v[WIRE_MAX_ARGS + 2] = { (uintptr_t)first, (uintptr_t)second };
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
-        switch (arg.type) {
-        case 'i': case 'f': case 'h': v[i + 2] = (uintptr_t)(intptr_t)args[i].i; break;
-        case 'u': v[i + 2] = args[i].u; break;
-        case 's': v[i + 2] = (uintptr_t)args[i].s; break;
-        case 'a': v[i + 2] = (uintptr_t)args[i].a; break;
-        default: v[i + 2] = (uintptr_t)args[i].o; break;
-        }
+    uintptr_t v[WIRE_MAX_ARGS + 2];
+    v[0] = (uintptr_t)first; v[1] = (uintptr_t)second;
+    int n = sig->count;
+    for (int i = 0; i < n; i++) {
+        char t = sig->type[i];
+        v[i + 2] = (t == 'i' || t == 'f' || t == 'h') ? (uintptr_t)(intptr_t)args[i].i :
+                   t == 'u' ? args[i].u : t == 's' ? (uintptr_t)args[i].s :
+                   t == 'a' ? (uintptr_t)args[i].a : (uintptr_t)args[i].o;
     }
-    if (count <= 6) {
+    if (n <= 6) {
+        for (int i = n + 2; i < 8; i++) v[i] = 0;
         ((call8)fn)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
     } else {
+        for (int i = n + 2; i < WIRE_MAX_ARGS + 2; i++) v[i] = 0;
         ((call22)fn)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
             v[13], v[14], v[15], v[16], v[17], v[18], v[19], v[20], v[21]);
     }
 }
-
 bool wire_env_token(const char *env, const char *token) {
-    size_t length = strlen(token);
+    size_t len = strlen(token);
     for (const char *p = env; p && *p;) {
         const char *comma = strchr(p, ',');
         size_t n = comma ? (size_t)(comma - p) : strlen(p);
-        if (n == length && !strncmp(p, token, n)) return true;
+        if (n == len && !strncmp(p, token, n)) return true;
         p = comma ? comma + 1 : NULL;
     }
     return false;
 }
-
 void wire_vlog(wl_log_func_t handler, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    if (handler) handler(fmt, ap);
-    else vfprintf(stderr, fmt, ap);
+    va_list ap; va_start(ap, fmt);
+    if (handler) handler(fmt, ap); else vfprintf(stderr, fmt, ap);
     va_end(ap);
 }
-
 void wire_log(bool server, bool send, const struct wl_interface *interface, uint32_t id,
-        const struct wl_message *message, const union wl_argument *args,
+        const struct wl_message *message, const struct wire_sig *sig, const union wl_argument *args,
         const char *(*object_name)(void *context, uint32_t id, char *buffer, size_t size), void *context) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     unsigned long long us = (unsigned long long)now.tv_sec * 1000000ull + (unsigned long long)now.tv_nsec / 1000;
-    char line[8192];
+    char line[8192], name[128];
     size_t used = 0;
 #define PUT(...) do { int n_ = snprintf(line + used, used < sizeof(line) ? sizeof(line) - used : 0, __VA_ARGS__); \
         if (n_ > 0) used += (size_t)n_; } while (0)
     PUT("[%7llu.%03llu] %s%s%s#%u.%s(", us / 1000 % 10000000, us % 1000, server ? "" : "{Default Queue} ",
         send ? " -> " : "", interface->name, id, message->name);
-    const char *signature = message->signature;
-    struct wire_arg arg;
-    int count = wire_arg_count(signature);
-    char name[128];
-    for (int i = 0; i < count; i++) {
-        signature = wire_next_arg(signature, &arg);
+    for (int i = 0; i < sig->count; i++) {
         if (i) PUT(", ");
-        switch (arg.type) {
+        switch (sig->type[i]) {
         case 'u': PUT("%u", args[i].u); break;
         case 'i': PUT("%d", args[i].i); break;
         case 'f': PUT("%.8f", wl_fixed_to_double(args[i].f)); break;
