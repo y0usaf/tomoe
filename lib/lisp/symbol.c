@@ -67,9 +67,9 @@ static struct lisp_symbol *symbol_create(uint32_t package, const char *name, siz
     memset(sym, 0, sizeof(*sym));
     sym->h.type = LT_SYMBOL;
     sym->h.size = sizeof(*sym);
-    sym->package = package;
+    sym->package = (uint8_t)package;
     sym->name = name_alloc(name, len);
-    sym->name_len = (uint32_t)len;
+    sym->name_len = (uint16_t)len;
     sym->hash = hash;
     sym->value = VAL(lisp.sym_unbound);
     sym->function = NIL_VAL;
@@ -127,11 +127,6 @@ struct lisp_symbol *symbol_intern(uint32_t package, const char *name, size_t len
 struct lisp_symbol *symbol_intern_c(uint32_t package, const char *name)
 {
     return symbol_intern(package, name, strlen(name), false);
-}
-
-void symbol_make_visible(struct lisp_symbol *sym)
-{
-    sym->h.flags |= SYM_VISIBLE;
 }
 
 void symbol_make_special(struct lisp_symbol *sym)
@@ -234,16 +229,6 @@ void symbol_defun(struct lisp_symbol *sym, lisp_value fn)
         sym->h.flags |= SYM_VISIBLE;
 }
 
-void symbol_set_global(struct lisp_symbol *sym, lisp_value value)
-{
-    sym->value = value;
-}
-
-lisp_value symbol_global(struct lisp_symbol *sym)
-{
-    return sym->value;
-}
-
 static struct lisp_symbol *symbol_intern_name(const char *name)
 {
     char buffer[128];
@@ -276,17 +261,7 @@ void lisp_register_special(const char *name, int id)
     sym->h.flags |= SYM_VISIBLE;
 }
 
-uint32_t lisp_current_package(void)
-{
-    return lisp.cur_package;
-}
-
 void lisp_set_current_package(uint32_t pkg)
 {
     lisp.cur_package = pkg;
-}
-
-lisp_value read_token_symbol(const char *name, size_t len, bool keyword, bool uninterned)
-{
-    return lisp_intern_token(lisp.cur_package, name, len, keyword, uninterned);
 }

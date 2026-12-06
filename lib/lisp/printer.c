@@ -241,7 +241,7 @@ size_t print_value(lisp_value value, bool readably, struct lisp_buf *buf)
         number_print(buf, value, readably);
         break;
     case LT_CHAR:
-        print_char(buf, PTR(value, lisp_char)->code, readably);
+        print_char(buf, CHARVAL(value), readably);
         break;
     case LT_STRING:
         print_string(buf, value, readably);
@@ -272,9 +272,6 @@ size_t print_value(lisp_value value, bool readably, struct lisp_buf *buf)
     }
     case LT_HASHTABLE:
         buf_printf(buf, "#<HASH-TABLE :COUNT %u>", PTR(value, lisp_hashtable)->count);
-        break;
-    case LT_FRAME:
-        buf_puts(buf, "#<ENVIRONMENT>");
         break;
     default:
         buf_puts(buf, "#<OBJECT>");
@@ -357,12 +354,4 @@ char *lisp_print_alloc(lisp_value value, bool readably)
         return NULL;
     }
     return buf.data;
-}
-
-char *lisp_print_signature_alloc(lisp_value value)
-{
-    exact_doubles = true;
-    char *text = lisp_print_alloc(value, true);
-    exact_doubles = false;
-    return text;
 }

@@ -21,12 +21,10 @@ struct loop_source;
 struct loop_source *loop_watch_fd(struct tomoe *server, int fd, uint32_t mask, loop_fd_fn fn, void *data);
 void loop_update_fd(struct loop_source *source, uint32_t mask);
 void loop_remove(struct loop_source *source);
-void loop_set_data(struct loop_source *source, void *data);
 struct loop_source *loop_timer(struct tomoe *server, loop_timer_fn fn, void *data);
 void loop_timer_arm(struct loop_source *source, uint64_t delay_ms);
 uint64_t loop_now_ms(void);
 int loop_dispatch(int timeout_ms);
-void loop_request_quit(struct tomoe *server);
 bool loop_quitting(void);
 
 int policy_call(const char *hook, int argc, const lisp_value *argv, lisp_value *result,
@@ -40,7 +38,6 @@ void core_send(int prim, int argc, const lisp_value *argv);
 void core_flush(void);
 uint32_t core_watch_fd(int fd);
 void core_unwatch_fd(uint32_t id);
-bool core_connected(void);
 void core_send_frame(uint16_t type, const void *a, size_t a_length, const void *b, size_t b_length);
 void policy_shader_build(const uint8_t *payload, size_t length);
 lisp_value core_memory_report(char *error, size_t error_size, bool *ok);

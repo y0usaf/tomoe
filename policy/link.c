@@ -40,8 +40,8 @@ static size_t in_length, in_capacity;
 static struct message *queue;
 static size_t queue_count, queue_capacity;
 static struct tpl_state header;
-static lisp_value handles[HANDLE_MAX];
-static uint32_t handle_count;
+static lisp_value *handles;
+static uint32_t handle_count, handle_cap;
 static bool handles_on;
 static bool ready_sent;
 struct dirty_name {
@@ -79,10 +79,6 @@ static void fatal_link(const char *why) {
 
 void core_send_frame(uint16_t type, const void *a, size_t a_length, const void *b, size_t b_length) {
     if (link_fd >= 0) send_now(type, 0, a, a_length, b, b_length);
-}
-
-bool core_connected(void) {
-    return link_fd >= 0;
 }
 
 static void write_all(const void *data, size_t length) {
@@ -199,8 +195,16 @@ static void encode(struct pv_buf *buf, lisp_value value, int depth) {
     } else {
         uint32_t handle = UINT32_MAX;
         if (handles_on && handle_count < HANDLE_MAX) {
-            handle = handle_count;
-            handles[handle_count++] = value;
+            if (handle_count >= handle_cap) {
+                uint32_t ncap = handle_cap ? handle_cap * 2 : 64;
+                if (ncap > HANDLE_MAX) ncap = HANDLE_MAX;
+                lisp_value *nh = realloc(handles, ncap * sizeof(*handles));
+                if (nh) { handles = nh; handle_cap = ncap; }
+            }
+            if (handle_count < handle_cap) {
+                handle = handle_count;
+                handles[handle_count++] = value;
+            }
         }
         if (lisp_symbolp(value)) {
             const char *name = lisp_symbol_name(value);

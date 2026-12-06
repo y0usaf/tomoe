@@ -7,10 +7,23 @@
 
 #include "lisp-internal.h"
 
+enum { RD_SPACE = 1, RD_DELIM = 2 };
+
+static const uint8_t rd_class[256] = {
+    [0] = RD_DELIM, ['('] = RD_DELIM, [')'] = RD_DELIM, ['"'] = RD_DELIM, ['\''] = RD_DELIM,
+    [';'] = RD_DELIM, ['`'] = RD_DELIM, [','] = RD_DELIM,
+    [' '] = RD_SPACE | RD_DELIM, ['\t'] = RD_SPACE | RD_DELIM, ['\n'] = RD_SPACE | RD_DELIM,
+    ['\v'] = RD_SPACE | RD_DELIM, ['\f'] = RD_SPACE | RD_DELIM, ['\r'] = RD_SPACE | RD_DELIM,
+};
+
+static char rd_upper(char c)
+{
+    return c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+}
+
 static bool is_delimiter(int c)
 {
-    return c == 0 || c == '(' || c == ')' || c == '"' || c == '\'' || c == ';' ||
-           c == '`' || c == ',' || isspace(c);
+    return rd_class[(uint8_t)c] & RD_DELIM;
 }
 
 void reader_init(struct lisp_reader *rd, const char *file, const char *text, size_t len, uint32_t package, bool allow_backquote)
@@ -25,21 +38,29 @@ void reader_init(struct lisp_reader *rd, const char *file, const char *text, siz
     rd->depth = 0;
 }
 
-bool reader_done(struct lisp_reader *rd)
+static size_t skip_blank(const char *t, size_t pos, size_t len, int *line)
 {
-    size_t pos = rd->pos;
-    while (pos < rd->len) {
-        char c = rd->text[pos];
-        if (c == ';') {
-            while (pos < rd->len && rd->text[pos] != '\n')
-                pos++;
-        } else if (isspace((unsigned char)c)) {
+    while (pos < len) {
+        unsigned char c = (unsigned char)t[pos];
+        if (c == '\n') {
+            if (line)
+                (*line)++;
             pos++;
+        } else if (rd_class[c] & RD_SPACE) {
+            pos++;
+        } else if (c == ';') {
+            while (pos < len && t[pos] != '\n')
+                pos++;
         } else {
-            return false;
+            break;
         }
     }
-    return true;
+    return pos;
+}
+
+bool reader_done(struct lisp_reader *rd)
+{
+    return skip_blank(rd->text, rd->pos, rd->len, NULL) >= rd->len;
 }
 
 void reader_error(struct lisp_reader *rd, const char *fmt, ...)
@@ -79,29 +100,18 @@ static int advance(struct lisp_reader *rd)
 
 static void skip_space(struct lisp_reader *rd)
 {
-    for (;;) {
-        int c = peek(rd);
-        if (c == 0)
-            return;
-        if (isspace(c)) {
-            advance(rd);
-        } else if (c == ';') {
-            while (peek(rd) && peek(rd) != '\n')
-                advance(rd);
-        } else {
-            return;
-        }
-    }
+    rd->pos = skip_blank(rd->text, rd->pos, rd->len, &rd->line);
 }
 
 static lisp_value read_form(struct lisp_reader *rd, bool data_mode);
 
 static char *read_token_bytes(struct lisp_reader *rd, size_t *len_out)
 {
-    size_t start = rd->pos;
-    while (!is_delimiter(peek(rd)))
-        advance(rd);
-    *len_out = rd->pos - start;
+    size_t start = rd->pos, pos = start;
+    while (pos < rd->len && !(rd_class[(uint8_t)rd->text[pos]] & RD_DELIM))
+        pos++;
+    rd->pos = pos;
+    *len_out = pos - start;
     return (char *)rd->text + start;
 }
 
@@ -140,7 +150,7 @@ static lisp_value read_atom(struct lisp_reader *rd)
         if (len >= sizeof(buffer))
             reader_error(rd, "symbol name too long");
         for (size_t i = 0; i < len; i++)
-            buffer[i] = (char)toupper((unsigned char)token[i]);
+            buffer[i] = rd_upper(token[i]);
         buffer[len] = '\0';
         return lisp_intern_token(rd->package, buffer, len, true, false);
     }
@@ -211,7 +221,7 @@ static lisp_value read_atom(struct lisp_reader *rd)
     if (len >= sizeof(buffer))
         reader_error(rd, "symbol name too long");
     for (size_t k = 0; k < len; k++)
-        buffer[k] = (char)toupper((unsigned char)token[k]);
+        buffer[k] = rd_upper(token[k]);
     buffer[len] = '\0';
     char *colon = memchr(buffer, ':', len);
     if (colon && colon > buffer) {
@@ -285,7 +295,7 @@ static lisp_value read_char_literal(struct lisp_reader *rd)
     if (len >= sizeof(name))
         reader_error(rd, "unknown character name");
     for (size_t i = 0; i < len; i++)
-        name[i] = (char)toupper((unsigned char)token[i]);
+        name[i] = rd_upper(token[i]);
     name[len] = '\0';
     if (strcmp(name, "SPACE") == 0)
         return make_char(' ');
@@ -352,7 +362,7 @@ static lisp_value read_hash(struct lisp_reader *rd, bool data_mode)
         if (len >= sizeof(buffer) || len == 0)
             reader_error(rd, "bad uninterned symbol");
         for (size_t i = 0; i < len; i++)
-            buffer[i] = (char)toupper((unsigned char)token[i]);
+            buffer[i] = rd_upper(token[i]);
         buffer[len] = '\0';
         return lisp_intern_token(rd->package, buffer, len, false, true);
     }

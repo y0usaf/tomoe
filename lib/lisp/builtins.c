@@ -152,11 +152,6 @@ lisp_value builtin_apply(int argc, lisp_value *argv)
     return apply_function(fn, total, args);
 }
 
-lisp_value builtin_identity(int argc, lisp_value *argv)
-{
-    return argc > 0 ? argv[0] : NIL_VAL;
-}
-
 lisp_value list_to_array(lisp_value list, int *count_out)
 {
     int n = list_length(list);
@@ -925,7 +920,7 @@ lisp_value builtin_string_trim(int argc, lisp_value *argv)
         } else {
             for (lisp_value scan = bag; consp(scan); scan = CDR(scan)) {
                 check_steps();
-                if (charp(CAR(scan)) && PTR(CAR(scan), lisp_char)->code == cp)
+                if (charp(CAR(scan)) && CHARVAL(CAR(scan)) == cp)
                     hit = true;
             }
         }
@@ -944,7 +939,7 @@ lisp_value builtin_string_trim(int argc, lisp_value *argv)
         } else {
             for (lisp_value scan = bag; consp(scan); scan = CDR(scan)) {
                 check_steps();
-                if (charp(CAR(scan)) && PTR(CAR(scan), lisp_char)->code == cp)
+                if (charp(CAR(scan)) && CHARVAL(CAR(scan)) == cp)
                     hit = true;
             }
         }
@@ -1065,7 +1060,7 @@ lisp_value builtin_map(int argc, lisp_value *argv)
                 buffer = bigger;
                 cap *= 2;
             }
-            at += utf8_encode(PTR(result, lisp_char)->code, buffer + at);
+            at += utf8_encode(CHARVAL(result), buffer + at);
         }
     } else {
         while (consp(seq)) {
@@ -1081,7 +1076,7 @@ lisp_value builtin_map(int argc, lisp_value *argv)
                 buffer = bigger;
                 cap *= 2;
             }
-            at += utf8_encode(PTR(result, lisp_char)->code, buffer + at);
+            at += utf8_encode(CHARVAL(result), buffer + at);
         }
     }
     buffer[at] = '\0';
@@ -1105,7 +1100,7 @@ lisp_value builtin_substitute(int argc, lisp_value *argv)
             if (lisp_kw_test(&kw, old, lisp_kw_key(&kw, ch))) {
                 if (!charp(fresh))
                     lisp_error("SUBSTITUTE: replacement is not a character");
-                at += utf8_encode(PTR(fresh, lisp_char)->code, buffer + at);
+                at += utf8_encode(CHARVAL(fresh), buffer + at);
             } else {
                 at += utf8_encode(cp, buffer + at);
             }
@@ -1659,7 +1654,7 @@ lisp_value builtin_coerce(int argc, lisp_value *argv)
             return make_string_len(SYM(argv[0])->name, SYM(argv[0])->name_len);
         if (charp(argv[0])) {
             char tmp[4];
-            size_t n = utf8_encode(PTR(argv[0], lisp_char)->code, tmp);
+            size_t n = utf8_encode(CHARVAL(argv[0]), tmp);
             return make_string_len(tmp, n);
         }
     }
@@ -1876,18 +1871,10 @@ lisp_value builtin_string(lisp_value *argv, int argc)
         return make_string_len(SYM(argv[0])->name, SYM(argv[0])->name_len);
     if (charp(argv[0])) {
         char tmp[4];
-        size_t n = utf8_encode(PTR(argv[0], lisp_char)->code, tmp);
+        size_t n = utf8_encode(CHARVAL(argv[0]), tmp);
         return make_string_len(tmp, n);
     }
     lisp_error("STRING: unsupported object");
-}
-
-lisp_value builtin_char_pred(int argc, lisp_value *argv)
-{
-    if (argc < 1)
-        return NIL_VAL;
-    uint32_t cp = require_char(argv[0], "argument");
-    return bool_value(cp < 128 && (isalpha((unsigned char)cp) || isdigit((unsigned char)cp) || cp == ' '));
 }
 
 lisp_value builtin_alpha_char_p(int argc, lisp_value *argv)
@@ -2063,7 +2050,7 @@ static lisp_value limit(lisp_value key)
         if (truthy(value))
             return value;
     }
-    return keyword_get(variable_value(VAL(sym_bootstrap_limits), NULL), key, NIL_VAL);
+    return keyword_get(variable_value(VAL(sym_bootstrap_limits)), key, NIL_VAL);
 }
 
 lisp_value builtin_limit(int argc, lisp_value *argv)
@@ -2106,7 +2093,7 @@ static uint32_t data_hash(lisp_value value, int depth, int *budget)
     case LT_INT:
         return (uint32_t)INTVAL(value) * 0x9e3779b1u;
     case LT_SYMBOL:
-        return (uint32_t)((uintptr_t)value >> 4) * 0x85ebca6bu;
+        return SYM(value)->hash * 0x85ebca6bu;
     default:
         return TYPE(value);
     }
@@ -2397,13 +2384,6 @@ lisp_value builtin_with_limits(int argc, lisp_value *argv)
 lisp_value builtin_budget_failures(int argc, lisp_value *argv)
 {
     return make_int((int64_t)lisp.budget_failures);
-}
-
-lisp_value builtin_eval(int argc, lisp_value *argv)
-{
-    if (argc < 1)
-        lisp_error("EVAL needs a form");
-    return lisp_analyse_and_eval(argv[0], NULL);
 }
 
 lisp_value builtin_typep(int argc, lisp_value *argv)

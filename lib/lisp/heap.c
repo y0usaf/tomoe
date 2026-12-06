@@ -24,7 +24,7 @@ static size_t memo_capacity, memo_used;
 static uint32_t memo_epoch;
 
 struct copy_region { uint64_t base; bool rebuild; };
-static struct copy_region copy_regions[LISP_MAX_REGIONS];
+static struct copy_region *copy_regions;
 
 static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool share);
 
@@ -143,6 +143,8 @@ void heap_shutdown(void)
     memo_capacity = 0;
     memo_used = 0;
     memo_epoch = 0;
+    free(copy_regions);
+    copy_regions = NULL;
 }
 
 void heap_set_reservation(void *base)
@@ -153,11 +155,6 @@ void heap_set_reservation(void *base)
 struct lisp_region *heap_current_region(void)
 {
     return lisp.cur_region;
-}
-
-void heap_set_region(struct lisp_region *region)
-{
-    lisp.cur_region = region;
 }
 
 static void map_block(uint32_t index)
@@ -280,11 +277,6 @@ void *heap_alloc(size_t bytes)
     return heap_alloc_in(lisp.cur_region, bytes);
 }
 
-void *heap_alloc_raw(size_t bytes)
-{
-    return heap_alloc(bytes);
-}
-
 struct lisp_upval_vec {
     struct lisp_obj h;
     lisp_value vals[];
@@ -301,25 +293,6 @@ lisp_value *lisp_upvals_alloc(struct lisp_region *region, uint32_t count)
     return vec->vals;
 }
 
-lisp_value lisp_frame_alloc(struct lisp_frame *parent, uint32_t count)
-{
-    size_t size = offsetof(struct lisp_frame, entry) + (size_t)count * sizeof(struct lisp_binding);
-    struct lisp_frame *frame = heap_alloc(size);
-    if (!frame)
-        return NIL_VAL;
-    frame->h.type = LT_FRAME;
-    frame->h.flags = 0;
-    frame->h.aux = 0;
-    frame->h.size = (uint32_t)((size + 7u) & ~(size_t)7u);
-    frame->parent = parent;
-    frame->count = count;
-    for (uint32_t i = 0; i < count; i++) {
-        frame->entry[i].sym = NIL_VAL;
-        frame->entry[i].value = VAL(lisp.sym_unbound);
-        frame->entry[i].kind = BIND_VAR;
-    }
-    return VAL(frame);
-}
 
 struct lisp_region *region_new(int kind, const char *name, uint32_t package)
 {
@@ -386,7 +359,6 @@ void region_destroy(struct lisp_region *region)
     if (!region->in_use)
         return;
     if (region->kind == REG_GENERATION) {
-        lisp_forget_forms(region);
         struct lisp_region **slot = &lisp.generations;
         while (*slot && *slot != region)
             slot = &(*slot)->next;
@@ -409,20 +381,17 @@ struct lisp_region *persistent_begin(void)
 
 void persistent_end(struct lisp_region *region)
 {
+    if (!copy_regions)
+        copy_regions = calloc(LISP_MAX_REGIONS, sizeof(*copy_regions));
     lisp.persistent_used += region->used;
     copy_regions[region - lisp.regions] = (struct copy_region){ .base = region->used };
     if (lisp.persistent_used > lisp.persistent_high_water)
         lisp.persistent_high_water = lisp.persistent_used;
 }
 
-uint64_t heap_region_used(struct lisp_region *region)
-{
-    return region ? region->used : 0;
-}
-
 struct lisp_region *heap_region_of(const void *ptr)
 {
-    if (!reservation || (const char *)ptr < reservation)
+    if (((uintptr_t)ptr & 3u) != 0 || !reservation || (const char *)ptr < reservation)
         return NULL;
     size_t offset = (const char *)ptr - reservation;
     if (offset >= LISP_RESERVE_BYTES)
@@ -435,7 +404,7 @@ struct lisp_region *heap_region_of(const void *ptr)
 
 bool heap_appendable(struct lisp_region *region)
 {
-    if (!region || region->kind != REG_PERSISTENT)
+    if (!region || region->kind != REG_PERSISTENT || !copy_regions)
         return false;
     struct copy_region *copy = &copy_regions[region - lisp.regions];
     return !copy->rebuild && region->used <= copy->base * 2;
@@ -443,11 +412,12 @@ bool heap_appendable(struct lisp_region *region)
 
 static bool copy_splits_aliases(lisp_value value)
 {
-    switch (TYPE(value)) {
+    if (!is_obj(value))
+        return false;
+    switch (OBJ(value)->type) {
     case LT_INT:
     case LT_RATIO:
     case LT_DOUBLE:
-    case LT_CHAR:
     case LT_CONDITION:
         return true;
     default:
@@ -468,6 +438,8 @@ static void account_growth(struct lisp_region *region, uint64_t before)
 
 lisp_value heap_store(const void *container, lisp_value value)
 {
+    if (!is_heap_ptr(value))
+        return value;
     struct lisp_region *home = heap_region_of(container);
     if (!home || home->kind == REG_ARENA)
         return value;
@@ -558,7 +530,6 @@ static void memo_add(void *src, void *dst)
     memo_insert(src, dst);
 }
 
-static lisp_value copy_frame(struct lisp_frame *frame, struct lisp_region *dst, bool share);
 
 enum { CONS_FORWARDED = 0x80 };
 
@@ -586,7 +557,7 @@ static void forward_cons(struct lisp_cons *src, struct lisp_cons *out)
         forwards = chunk;
     }
     forwards->entry[forwards->used++] = (struct forward_entry){ src, src->car };
-    src->car = VAL(out);
+    src->car = CONS_VAL(out);
     src->h.flags |= CONS_FORWARDED;
 }
 
@@ -603,6 +574,8 @@ static void unforward_conses(void)
 
 static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool share)
 {
+    if (!is_heap_ptr(value))
+        return value;
     struct lisp_region *from = heap_region_of((void *)(uintptr_t)value);
     if (!from)
         return value;
@@ -612,7 +585,7 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
     case LT_SYMBOL:
         return value;
     case LT_CONS: {
-        struct lisp_cons *src = PTR(value, lisp_cons);
+        struct lisp_cons *src = CONS_PTR(value);
         if (src->h.flags & CONS_FORWARDED)
             return src->car;
         lisp_value head = NIL_VAL;
@@ -628,13 +601,13 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
             lisp_value car = src->car;
             forward_cons(src, out);
             if (prev)
-                prev->cdr = VAL(out);
+                prev->cdr = CONS_VAL(out);
             else
-                head = VAL(out);
+                head = CONS_VAL(out);
             out->car = deep_copy(car, dst, share);
             lisp_value next = src->cdr;
             struct lisp_region *next_region = NULL;
-            if (TYPE(next) == LT_CONS)
+            if (consp(next))
                 next_region = heap_region_of((void *)(uintptr_t)next);
             if (!next_region) {
                 out->cdr = deep_copy(next, dst, share);
@@ -644,7 +617,7 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
                 out->cdr = next;
                 break;
             }
-            struct lisp_cons *following = PTR(next, lisp_cons);
+            struct lisp_cons *following = CONS_PTR(next);
             if (following->h.flags & CONS_FORWARDED) {
                 out->cdr = following->car;
                 break;
@@ -669,12 +642,6 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
     case LT_DOUBLE: {
         struct lisp_double *src = PTR(value, lisp_double);
         struct lisp_double *out = heap_alloc_in(dst, sizeof(*out));
-        *out = *src;
-        return VAL(out);
-    }
-    case LT_CHAR: {
-        struct lisp_char *src = PTR(value, lisp_char);
-        struct lisp_char *out = heap_alloc_in(dst, sizeof(*out));
         *out = *src;
         return VAL(out);
     }
@@ -705,10 +672,6 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
         out->gen = NULL;
         memo_add(src, out);
         if (src->kind == FN_CLOSURE) {
-            if (src->env)
-                out->env = PTR(copy_frame(src->env, dst, share), lisp_frame);
-            else
-                out->env = NULL;
             if (src->gen) {
                 src->gen->pin_count++;
                 out->gen = src->gen;
@@ -733,8 +696,6 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
         }
         return VAL(out);
     }
-    case LT_FRAME:
-        return copy_frame(PTR(value, lisp_frame), dst, share);
     case LT_HASHTABLE: {
         struct lisp_hashtable *src = PTR(value, lisp_hashtable);
         if (memo_lookup(src))
@@ -757,30 +718,6 @@ static lisp_value deep_copy(lisp_value value, struct lisp_region *dst, bool shar
     }
 }
 
-static lisp_value copy_frame(struct lisp_frame *frame, struct lisp_region *dst, bool share)
-{
-    if (share && heap_region_of(frame) == dst)
-        return VAL(frame);
-    lisp_value hit = memo_lookup(frame);
-    if (hit)
-        return hit;
-    size_t size = offsetof(struct lisp_frame, entry) + (size_t)frame->count * sizeof(struct lisp_binding);
-    struct lisp_frame *out = heap_alloc_in(dst, size);
-    out->h.type = LT_FRAME;
-    out->h.flags = 0;
-    out->h.aux = 0;
-    out->h.size = (uint32_t)((size + 7u) & ~(size_t)7u);
-    out->parent = NULL;
-    out->count = frame->count;
-    memo_add(frame, out);
-    out->parent = frame->parent ? PTR(copy_frame(frame->parent, dst, share), lisp_frame) : NULL;
-    for (uint32_t i = 0; i < frame->count; i++) {
-        out->entry[i].sym = frame->entry[i].sym;
-        out->entry[i].kind = frame->entry[i].kind;
-        out->entry[i].value = deep_copy(frame->entry[i].value, dst, share);
-    }
-    return VAL(out);
-}
 
 static lisp_value copy_session(lisp_value value, struct lisp_region *dst, bool share)
 {

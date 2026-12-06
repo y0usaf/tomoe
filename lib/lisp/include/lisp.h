@@ -45,7 +45,6 @@ void lisp_define_primitive(const char *name, lisp_primitive fn, int min_args, in
 int lisp_load_builtins(const struct lisp_builtin_source *sources, size_t count, char *error, size_t error_size);
 
 void lisp_set_limits(uint64_t steps, uint64_t deadline_ns);
-void lisp_check_deadline(void);
 _Noreturn void lisp_error(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 int lisp_call(const char *function, int argc, const lisp_value *argv, lisp_value *result,
@@ -55,7 +54,6 @@ void lisp_set_turn_clock(uint64_t ns);
 uint64_t lisp_turn_now_ns(void);
 void lisp_set_seed(uint64_t seed);
 uint64_t lisp_get_seed(void);
-const char *lisp_active_hook(void);
 
 lisp_value lisp_nil(void);
 lisp_value lisp_t(void);
@@ -80,7 +78,6 @@ bool lisp_numberp(lisp_value value);
 bool lisp_stringp(lisp_value value);
 bool lisp_keywordp(lisp_value value);
 bool lisp_symbolp(lisp_value value);
-bool lisp_functionp(lisp_value value);
 
 lisp_value lisp_car(lisp_value value);
 lisp_value lisp_cdr(lisp_value value);
@@ -95,7 +92,6 @@ bool lisp_eq_keyword(lisp_value value, const char *keyword);
 int lisp_read_data(const char *text, size_t length, lisp_value *out, char *error, size_t error_size);
 size_t lisp_print(lisp_value value, bool readably, char *buffer, size_t size);
 char *lisp_print_alloc(lisp_value value, bool readably);
-char *lisp_print_signature_alloc(lisp_value value);
 
 static inline double lisp_spring_at(double stiffness, double damping_ratio,
         double from, double to, double v0, double elapsed) {

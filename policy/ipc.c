@@ -587,10 +587,6 @@ struct ipc_server *ipc_adopt(int fd) {
     return ipc_server_create(fd, false);
 }
 
-struct ipc_server *ipc_adopt_read_only(int fd) {
-    return ipc_server_create(fd, true);
-}
-
 void ipc_stop(struct ipc_server *server) {
     if (!server) return;
     struct ipc_client *client, *next;
