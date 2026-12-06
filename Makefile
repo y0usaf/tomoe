@@ -128,7 +128,7 @@ build/tomoe: $(NATIVE) $(SUPPORT:%=build/%.o)
 		-Wl,--export-dynamic-symbol=tomoe_png_glyph_info \
 		-Wl,--export-dynamic-symbol=tomoe_png_glyph_rows
 
-build/obj/%.o: native/%.c $(wildcard native/*.h) $(LIB_HEADERS) $(HEADERS) | build/obj
+build/obj/%.o: native/%.c $(wildcard native/*.h) native/css/css.h $(LIB_HEADERS) $(HEADERS) | build/obj
 	$(CC) $(CFLAGS_NATIVE) -c $< -o $@
 
 build/obj/css-parse.o: build/ui_sheets.h

@@ -860,6 +860,8 @@ struct settings {
     struct named_input_config devices[64];
     size_t device_count;
     bool force_ssd, honor_invalid_serial, tearing, wait_frame, pointer_follows_focus;
+    int ui_theme;
+    bool reduced_motion;
     int nested_width, nested_height;
     int border_width, border_radius;
     uint32_t border_focused, border_unfocused;
@@ -1219,6 +1221,8 @@ struct tomoe {
     char *motion_result;
     uint32_t hovered;
     uint64_t ui_hovered;
+    uint32_t ui_cursor_shape;
+    uint32_t ui_buttons;
     struct pointer_latch pointer_latches[32];
     char *grab_owner, *grab_otherwise;
     uint64_t grab_source;
@@ -1776,6 +1780,7 @@ void cursor_requested(struct tomoe *s, struct surface *surface, int32_t x, int32
 void cursor_committed(struct tomoe *s, struct surface *surface);
 void cursor_default(struct tomoe *s);
 void cursor_shape_set(struct tomoe *s, uint32_t shape);
+uint32_t cursor_shape_from_name(const char *name);
 bool cursor_shape_listen(struct tomoe *s);
 enum { GESTURE_SWIPE = 1, GESTURE_PINCH, GESTURE_HOLD };
 bool gestures_listen(struct tomoe *s);

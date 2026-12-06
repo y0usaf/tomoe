@@ -20,6 +20,9 @@ struct tomoe;
 struct ui_set;
 struct ui_surface;
 struct frame;
+struct css_doc;
+struct css_sheet_desc;
+struct ui_dom;
 
 enum { UI_LAYER_SCREENSHOT = 4 };
 
@@ -65,6 +68,55 @@ struct ui_shape {
     long point_count;
 };
 
+struct ui_dom_embed_op {
+    int kind;
+    struct ui_shape shape;
+    double *points;
+    double start, end;
+    int rotate, tint, markup;
+    uint64_t asset;
+    char *text, *font;
+    int clip[4];
+};
+
+struct ui_dom_embed_hit {
+    char *key, *command, *hover;
+    int x, y, width, height;
+};
+
+struct ui_dom_embed {
+    uint64_t image_asset;
+    struct ui_dom_embed_op *ops;
+    size_t op_count;
+    struct ui_dom_embed_hit *hits;
+    size_t hit_count;
+};
+
+struct ui_dom {
+    size_t references;
+    char *owner, *name, *output;
+    struct css_doc *doc;
+    double scale;
+    uint64_t sheet_hash;
+    uint32_t bg_rgba;
+    bool has_bg;
+    bool has_blur_box;
+    double blur_x, blur_y, blur_w, blur_h;
+    double next_deadline;
+    bool pointer_inside;
+    struct ui_dom_embed *embeds;
+    size_t embed_count;
+};
+
+struct ui_dom *ui_dom_acquire(struct tomoe *s, const char *owner, const char *name,
+    const char *output, double scale);
+void ui_dom_ref(struct ui_dom *dom);
+void ui_dom_unref(struct ui_dom *dom);
+void ui_dom_replace_embeds(struct ui_dom *dom, struct ui_dom_embed *embeds, size_t count);
+int tomoe_present_ui_dom(struct tomoe *s, struct ui_dom *dom);
+void ui_dom_reload_sheets(struct tomoe *s, const struct css_sheet_desc *sheets,
+    size_t count, uint64_t sheet_hash, bool dark, bool reduced_motion);
+
 int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape);
 int tomoe_present_ui_text(struct tomoe *s, double x, double y,
     const char *text, const char *font, double size, double line_height,
@@ -94,6 +146,8 @@ bool ui_animate_active(struct output *o, double now, bool moved, bool track, boo
 void ui_hold_resume(struct tomoe *s);
 void ui_backdrops_ready(struct tomoe *s);
 void ui_pointer_moved(struct tomoe *s);
+void ui_pointer_buttons(struct tomoe *s, uint32_t buttons);
+void ui_layout_finish(void);
 void ui_set_finish(struct ui_set *set);
 void ui_trim(struct tomoe *s);
 void ui_finish(struct tomoe *s);

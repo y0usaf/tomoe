@@ -208,7 +208,7 @@ enum tpl_class { TPL_SYNC = 0, TPL_PIPE = 1, TPL_PIPE1 = 2, TPL_CHECK = 3 };
     X(SYSTEM, "%system", 0, 0, TPL_SYNC) \
     X(BACKGROUND_WINDOW_P, "%background-window-p", 1, 1, TPL_SYNC) \
     X(SOURCES, "%sources", 1, 1, TPL_PIPE) \
-    X(UI_RESOLVE, "%ui-resolve", 3, 4, TPL_SYNC) \
+    X(UI_RESOLVE, "%ui-resolve", 3, 6, TPL_SYNC) \
     X(UI_STAGE, "%ui-stage", 1, 1, TPL_SYNC) \
     X(UI_SHELL_VIEWPORT, "%ui-shell-viewport", 2, 2, TPL_SYNC) \
     X(UI_ASSET_LOAD, "%ui-asset-load", 5, 5, TPL_SYNC) \

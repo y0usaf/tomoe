@@ -109,7 +109,10 @@ it draws has alpha 1, so whatever lies beneath it is never drawn."
     (unless (%ui-unique attach-axes) (error "Duplicate shell attach axis."))
     (unless (or (member blur '(t nil)) (realp blur)) (error "Shell blur must be T, NIL or a corner radius."))
     (list :name (%ui-key (getf arguments :name))
-          :tree (canonical-ui (getf arguments :tree))
+          :tree (let ((tree (getf arguments :tree)))
+                  (if (and (consp tree) (eq (first tree) :el))
+                      (canonical-el tree)
+                      (canonical-ui tree)))
           :width (%ui-length (getf arguments :width 0))
           :height (%ui-length (getf arguments :height 0))
           :anchors (loop for edge in '(:top :right :bottom :left)
@@ -161,11 +164,12 @@ declared position move, and a surface may use both on different axes."
   "The visible rectangle a policy publishes as :focal-frame, in output pixels."
   (%ui-shell-viewport outputs data))
 
-(defun resolve-shell-surfaces (declarations outputs workareas &key asset-loader viewport)
+(defun resolve-shell-surfaces (declarations outputs workareas &key asset-loader viewport stylesheets theme)
   "Return complete draw/hit plans and sequential reservations, without mutation.
-VIEWPORT is the visible rectangle published for one output, if any. The layout,
-measurement and draw plan of every surface are computed by the compositor."
-  (let ((result (%ui-resolve declarations outputs workareas viewport)))
+VIEWPORT is the visible rectangle published for one output, if any. STYLESHEETS
+is the ordered list of extension stylesheets and THEME is (:dark BOOL :reduced-motion BOOL).
+The layout, measurement and draw plan of every surface are computed by the compositor."
+  (let ((result (%ui-resolve declarations outputs workareas viewport stylesheets theme)))
     (values (first result) (second result))))
 
 (defun stage-native-ui (plans)

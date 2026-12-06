@@ -3,6 +3,7 @@
 #include "ui-assets.h"
 #include "draw.h"
 #include "fttext.h"
+#include "css/css.h"
 
 #include <inttypes.h>
 
@@ -59,6 +60,8 @@ struct ui_surface {
     struct ui_canvas *canvas;
     struct ui_op *ops;
     size_t op_count;
+    size_t op_capacity;
+    struct ui_dom *dom;
     struct ui_op *build;
     size_t build_count, build_capacity;
     struct ui_hit_entry *hits;
@@ -391,6 +394,10 @@ static void op_release(struct ui_op *op) {
     free(op->points);
     memset(op, 0, sizeof(*op));
 }
+static void ops_clear(struct ui_op *ops, size_t count) {
+    for (size_t i = 0; i < count; i++) op_release(&ops[i]);
+}
+
 
 static void ops_free(struct ui_op *ops, size_t count) {
     for (size_t i = 0; i < count; i++) op_release(&ops[i]);
@@ -517,6 +524,7 @@ static void surface_free(struct ui_surface *surface) {
     canvas_unref(surface->canvas);
     ops_free(surface->ops, surface->op_count);
     ops_free(surface->build, surface->build_count);
+    ui_dom_unref(surface->dom);
     for (size_t i = 0; i < surface->hit_count; i++) {
         free(surface->hits[i].key);
         free(surface->hits[i].command);
@@ -671,6 +679,8 @@ static struct ui_surface *new_surface(struct tomoe *s, const char *owner,
         surface->op_count = prior->op_count;
         prior->ops = NULL;
         prior->op_count = 0;
+        surface->op_capacity = prior->op_capacity;
+        prior->op_capacity = 0;
         surface->content_seq = prior->content_seq;
         memcpy(surface->commits, prior->commits, sizeof(surface->commits));
     }
@@ -794,6 +804,16 @@ int tomoe_present_ui_clip(struct tomoe *s, int x, int y, int width, int height) 
     surface->clip_x = x; surface->clip_y = y;
     surface->clip_width = width; surface->clip_height = height;
     return 1;
+}
+
+static void surface_set_clip_direct(struct ui_surface *surface, int x, int y,
+        int width, int height) {
+    if (width < 0) width = 0;
+    if (height < 0) height = 0;
+    clip_to_canvas(surface, &x, &y, &width, &height);
+    surface->clip_set = true;
+    surface->clip_x = x; surface->clip_y = y;
+    surface->clip_width = width; surface->clip_height = height;
 }
 
 static void color_components(uint32_t rgba, double *red, double *green,
@@ -1088,12 +1108,11 @@ static struct ui_asset *surface_asset(const struct ui_surface *surface, uint64_t
     return NULL;
 }
 
-int tomoe_present_ui_asset(struct tomoe *s, uint64_t id,
+static int surface_append_asset_direct(struct ui_surface *surface, uint64_t id,
         double x, double y, double width, double height, int tint, uint32_t rgba) {
-    struct ui_surface *surface = NULL;
-    if (!surface_is_current(s, &surface) || !finite_number(x) || !finite_number(y) ||
+    if (!finite_number(x) || !finite_number(y) ||
             !finite_nonnegative(width) || !finite_nonnegative(height) ||
-            (tint != 0 && tint != 1) || !tomoe_present_ui_asset_ref(s, id)) return 0;
+            (tint != 0 && tint != 1)) return 0;
     if (width == 0.0 || height == 0.0) return 1;
     note_paint(surface, !tint || (rgba & 0xff) != 0);
     if (!surface_asset(surface, id)) return 0;
@@ -1106,6 +1125,13 @@ int tomoe_present_ui_asset(struct tomoe *s, uint64_t id,
     op->u.asset.tint = tint;
     op->reach = padded_box(x, y, width, height, 2.0);
     return 1;
+}
+
+int tomoe_present_ui_asset(struct tomoe *s, uint64_t id,
+        double x, double y, double width, double height, int tint, uint32_t rgba) {
+    struct ui_surface *surface = NULL;
+    if (!surface_is_current(s, &surface) || !tomoe_present_ui_asset_ref(s, id)) return 0;
+    return surface_append_asset_direct(surface, id, x, y, width, height, tint, rgba);
 }
 
 static bool finite_shape(const struct ui_shape *shape) {
@@ -1132,9 +1158,7 @@ static bool finite_shape(const struct ui_shape *shape) {
     return true;
 }
 
-int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
-    struct ui_surface *surface = NULL;
-    if (!surface_is_current(s, &surface)) return 0;
+static int surface_append_shape_direct(struct ui_surface *surface, const struct ui_shape *shape) {
     if (!finite_shape(shape)) return 0;
     bool fill_visible = (shape->rgba & 0xff) != 0;
     if (shape->fill != UI_FILL_SOLID && shape->stop_count >= 2) {
@@ -1209,6 +1233,12 @@ int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
     return 1;
 }
 
+int tomoe_present_ui_shape(struct tomoe *s, const struct ui_shape *shape) {
+    struct ui_surface *surface = NULL;
+    if (!surface_is_current(s, &surface)) return 0;
+    return surface_append_shape_direct(surface, shape);
+}
+
 static bool ui_utf8_valid(const char *s) {
     if (!s) return false;
     const unsigned char *p = (const unsigned char *)s;
@@ -1256,11 +1286,9 @@ uint64_t tomoe_ui_text_size(const char *text, const char *font,
     return ((uint64_t)(uint32_t)width << 32) | (uint32_t)height;
 }
 
-int tomoe_present_ui_text(struct tomoe *s, double x, double y,
+static int surface_append_text_direct(struct ui_surface *surface, double x, double y,
         const char *text, const char *font, double size, double line_height,
         uint32_t rgba, int rotate, int markup) {
-    struct ui_surface *surface = NULL;
-    if (!surface_is_current(s, &surface)) return 0;
     if (rotate != 0 && rotate != 90 && rotate != 180 && rotate != 270) return 0;
     if (!finite_number(x) || !finite_number(y) ||
             !valid_text_args(text, font, size, line_height)) return 0;
@@ -1281,10 +1309,17 @@ int tomoe_present_ui_text(struct tomoe *s, double x, double y,
     return 1;
 }
 
-int tomoe_present_ui_arc(struct tomoe *s, double cx, double cy, double radius,
-        double thickness, double start, double end, uint32_t rgba) {
+int tomoe_present_ui_text(struct tomoe *s, double x, double y,
+        const char *text, const char *font, double size, double line_height,
+        uint32_t rgba, int rotate, int markup) {
     struct ui_surface *surface = NULL;
     if (!surface_is_current(s, &surface)) return 0;
+    return surface_append_text_direct(surface, x, y, text, font, size, line_height,
+        rgba, rotate, markup);
+}
+
+static int surface_append_arc_direct(struct ui_surface *surface, double cx, double cy,
+        double radius, double thickness, double start, double end, uint32_t rgba) {
     if (!finite_number(cx) || !finite_number(cy) ||
             !finite_nonnegative(radius) || !finite_nonnegative(thickness) ||
             !isfinite(start) || !isfinite(end)) return 0;
@@ -1303,6 +1338,13 @@ int tomoe_present_ui_arc(struct tomoe *s, double cx, double cy, double radius,
     double outer = radius + thickness / 2.0;
     op->reach = padded_box(cx - outer, cy - outer, outer * 2.0, outer * 2.0, 2.0);
     return 1;
+}
+
+int tomoe_present_ui_arc(struct tomoe *s, double cx, double cy, double radius,
+        double thickness, double start, double end, uint32_t rgba) {
+    struct ui_surface *surface = NULL;
+    if (!surface_is_current(s, &surface)) return 0;
+    return surface_append_arc_direct(surface, cx, cy, radius, thickness, start, end, rgba);
 }
 
 
@@ -1881,7 +1923,7 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
         surface->bytes = 0;
         ops_free(surface->ops, surface->op_count);
         surface->ops = NULL;
-        surface->op_count = 0;
+        surface->op_count = surface->op_capacity = 0;
         return true;
     }
     struct region damage;
@@ -1900,7 +1942,7 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
         }
         ops_free(surface->ops, surface->op_count);
         surface->ops = NULL;
-        surface->op_count = 0;
+        surface->op_count = surface->op_capacity = 0;
         region_init_rect(&damage, 0, 0, (uint32_t)surface->width,
             (uint32_t)surface->height);
     } else if (surface->op_count != surface->build_count) {
@@ -1929,12 +1971,403 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
         }
     }
     region_fini(&damage);
-    ops_free(surface->ops, surface->op_count);
+    struct ui_op *old_ops = surface->ops;
+    size_t old_count = surface->op_count;
+    size_t old_cap = surface->op_capacity;
     surface->ops = surface->build;
     surface->op_count = surface->build_count;
-    surface->build = NULL;
-    surface->build_count = surface->build_capacity = 0;
+    surface->op_capacity = surface->build_capacity;
+    if (surface->dom) {
+        ops_clear(old_ops, old_count);
+        surface->build = old_ops;
+        surface->build_count = 0;
+        surface->build_capacity = old_cap;
+    } else {
+        ops_free(old_ops, old_count);
+        surface->build = NULL;
+        surface->build_count = surface->build_capacity = 0;
+    }
     return ok;
+}
+
+static struct ui_dom *dom_registry[UI_MAX_SURFACES * 2];
+static size_t dom_registry_count;
+
+static void dom_free_embeds(struct ui_dom_embed *embeds, size_t count) {
+    if (!embeds) return;
+    for (size_t i = 0; i < count; i++) {
+        for (size_t k = 0; k < embeds[i].op_count; k++) {
+            free(embeds[i].ops[k].points);
+            free(embeds[i].ops[k].text);
+            free(embeds[i].ops[k].font);
+        }
+        free(embeds[i].ops);
+        for (size_t k = 0; k < embeds[i].hit_count; k++) {
+            free(embeds[i].hits[k].key);
+            free(embeds[i].hits[k].command);
+            free(embeds[i].hits[k].hover);
+        }
+        free(embeds[i].hits);
+    }
+    free(embeds);
+}
+
+static void dom_measure_text_cb(void *ctx, const char *text, const char *font,
+        double size, double line_height, double *width_out, double *height_out) {
+    const struct ui_dom *dom = ctx;
+    double scale = (dom && dom->scale > 0.0) ? dom->scale : 1.0;
+    double psize = size * scale;
+    double plh = ceil(line_height * scale);
+    if (!(psize > 0.0)) psize = 1.0;
+    if (!(plh >= 1.0)) plh = 1.0;
+    uint64_t packed = tomoe_ui_text_size(text ? text : "", font && *font ? font : "sans",
+        psize, plh, 0);
+    if (packed == UINT64_MAX) {
+        *width_out = text ? (double)strlen(text) * size * 0.6 : 0.0;
+        *height_out = line_height > 0.0 ? line_height : size * 1.2;
+        return;
+    }
+    *width_out = (double)(packed >> 32) / scale;
+    *height_out = (double)(packed & UINT32_MAX) / scale;
+}
+
+void ui_dom_ref(struct ui_dom *dom) {
+    if (dom) dom->references++;
+}
+
+void ui_dom_unref(struct ui_dom *dom) {
+    if (!dom || --dom->references) return;
+    css_doc_destroy(dom->doc);
+    dom_free_embeds(dom->embeds, dom->embed_count);
+    free(dom->owner);
+    free(dom->name);
+    free(dom->output);
+    free(dom);
+}
+
+void ui_dom_replace_embeds(struct ui_dom *dom, struct ui_dom_embed *embeds, size_t count) {
+    if (!dom) { dom_free_embeds(embeds, count); return; }
+    dom_free_embeds(dom->embeds, dom->embed_count);
+    dom->embeds = embeds;
+    dom->embed_count = count;
+}
+
+struct ui_dom *ui_dom_acquire(struct tomoe *s, const char *owner, const char *name,
+        const char *output, double scale) {
+    (void)s;
+    owner = string_or_empty(owner);
+    name = string_or_empty(name);
+    output = string_or_empty(output);
+    for (size_t i = 0; i < dom_registry_count; i++) {
+        struct ui_dom *d = dom_registry[i];
+        if (string_equal(d->owner, owner) && string_equal(d->name, name) &&
+                string_equal(d->output, output)) {
+            d->scale = scale > 0.0 ? scale : 1.0;
+            return d;
+        }
+    }
+    struct ui_dom *dom = calloc(1, sizeof(*dom));
+    if (!dom) return NULL;
+    dom->references = 1;
+    dom->scale = scale > 0.0 ? scale : 1.0;
+    dom->next_deadline = -1.0;
+    dom->owner = copy_string(owner);
+    dom->name = copy_string(name);
+    dom->output = copy_string(output);
+    dom->doc = css_doc_create(dom_measure_text_cb, dom);
+    if (!dom->owner || !dom->name || !dom->output || !dom->doc) {
+        ui_dom_unref(dom);
+        return NULL;
+    }
+    if (dom_registry_count < sizeof(dom_registry) / sizeof(dom_registry[0])) {
+        dom_registry[dom_registry_count++] = dom;
+    }
+    return dom;
+}
+
+static void dom_registry_prune(struct tomoe *s) {
+    size_t keep = 0;
+    for (size_t i = 0; i < dom_registry_count; i++) {
+        struct ui_dom *d = dom_registry[i];
+        bool live = false;
+        for (size_t j = 0; s && s->ui && j < s->ui->count; j++) {
+            if (s->ui->surfaces[j]->dom == d) { live = true; break; }
+        }
+        if (live) {
+            dom_registry[keep++] = d;
+        } else {
+            ui_dom_unref(d);
+        }
+    }
+    dom_registry_count = keep;
+}
+
+int tomoe_present_ui_dom(struct tomoe *s, struct ui_dom *dom) {
+    struct ui_surface *surface = NULL;
+    if (!surface_is_current(s, &surface)) return 0;
+    if (surface->dom == dom) return 1;
+    ui_dom_unref(surface->dom);
+    surface->dom = dom;
+    ui_dom_ref(dom);
+    return 1;
+}
+
+struct dom_paint_ctx {
+    struct tomoe *s;
+    struct ui_surface *surface;
+    struct ui_dom *dom;
+    bool update_hits;
+    int hit_serial;
+    struct rect clips[32];
+    int clip_depth;
+};
+
+static void dom_sync_clip(struct dom_paint_ctx *ctx) {
+    if (ctx->clip_depth <= 0) {
+        surface_set_clip_direct(ctx->surface, 0, 0, ctx->surface->width, ctx->surface->height);
+    } else {
+        struct rect c = ctx->clips[ctx->clip_depth - 1];
+        surface_set_clip_direct(ctx->surface, c.x1, c.y1,
+            c.x2 > c.x1 ? c.x2 - c.x1 : 0, c.y2 > c.y1 ? c.y2 - c.y1 : 0);
+    }
+}
+
+static void dom_painter_shape(void *vctx, const struct css_paint_shape *src) {
+    struct dom_paint_ctx *ctx = vctx;
+    double sc = ctx->dom->scale;
+    struct ui_shape sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.x = src->x * sc;
+    sh.y = src->y * sc;
+    sh.width = src->width * sc;
+    sh.height = src->height * sc;
+    sh.radius = fmax(0.0, src->radius * sc);
+    sh.stroke = fmax(0.0, src->stroke * sc);
+    sh.rgba = src->rgba;
+    sh.fill = src->fill;
+    memcpy(sh.geometry, src->geometry, sizeof(sh.geometry));
+    sh.stop_count = src->stop_count;
+    memcpy(sh.stop_at, src->stop_at, sizeof(sh.stop_at));
+    memcpy(sh.stop_rgba, src->stop_rgba, sizeof(sh.stop_rgba));
+    sh.shadow_count = src->shadow_count;
+    for (int i = 0; i < src->shadow_count && i < UI_SHAPE_SHADOWS; i++) {
+        sh.shadow[i][0] = src->shadow[i][0] * sc;
+        sh.shadow[i][1] = src->shadow[i][1] * sc;
+        sh.shadow[i][2] = fmax(0.0, src->shadow[i][2] * sc);
+        sh.shadow[i][3] = src->shadow[i][3] * sc;
+        sh.shadow_rgba[i] = src->shadow_rgba[i];
+        sh.shadow_inset[i] = src->shadow_inset[i];
+    }
+    surface_append_shape_direct(ctx->surface, &sh);
+}
+
+static void dom_painter_text(void *vctx, double x, double y, const char *text,
+        const char *font, double size, double line_height, uint32_t rgba, int rotate) {
+    struct dom_paint_ctx *ctx = vctx;
+    if (!text || !text[0]) return;
+    double sc = ctx->dom->scale;
+    double psize = size * sc;
+    if (!(psize > 0.0)) return;
+    double plh = ceil(line_height * sc);
+    if (!(plh >= 1.0)) plh = 1.0;
+    int r = ((rotate % 360) + 360) % 360;
+    r = (r == 90 || r == 180 || r == 270) ? r : 0;
+    surface_append_text_direct(ctx->surface, x * sc, y * sc, text,
+        font && *font ? font : "sans", psize, plh, rgba, r, 0);
+}
+
+static void dom_painter_clip_push(void *vctx, int x, int y, int width, int height) {
+    struct dom_paint_ctx *ctx = vctx;
+    double sc = ctx->dom->scale;
+    struct rect r = {
+        (int)floor((double)x * sc), (int)floor((double)y * sc),
+        (int)ceil((double)(x + width) * sc), (int)ceil((double)(y + height) * sc)
+    };
+    struct rect parent = ctx->clip_depth > 0 ? ctx->clips[ctx->clip_depth - 1]
+        : (struct rect){ 0, 0, ctx->surface->width, ctx->surface->height };
+    struct rect clipped;
+    if (!rect_intersect(&clipped, &parent, &r))
+        clipped = (struct rect){ 0, 0, 0, 0 };
+    if (ctx->clip_depth < 32) ctx->clips[ctx->clip_depth++] = clipped;
+    dom_sync_clip(ctx);
+}
+
+static void dom_painter_clip_pop(void *vctx) {
+    struct dom_paint_ctx *ctx = vctx;
+    if (ctx->clip_depth > 0) ctx->clip_depth--;
+    dom_sync_clip(ctx);
+}
+
+static void dom_painter_hit(void *vctx, const char *key, const char *on_click,
+        const char *on_hover, int x, int y, int width, int height) {
+    struct dom_paint_ctx *ctx = vctx;
+    if (!ctx->update_hits) return;
+    double sc = ctx->dom->scale;
+    int px = (int)floor((double)x * sc);
+    int py = (int)floor((double)y * sc);
+    int pw = (int)ceil((double)width * sc);
+    int ph = (int)ceil((double)height * sc);
+    if (ctx->clip_depth > 0) {
+        struct rect hr = { px, py, px + pw, py + ph }, out;
+        if (!rect_intersect(&out, &hr, &ctx->clips[ctx->clip_depth - 1])) return;
+        px = out.x1; py = out.y1; pw = out.x2 - out.x1; ph = out.y2 - out.y1;
+    }
+    if (pw <= 0 || ph <= 0) return;
+    char kbuf[48];
+    const char *use_key = (key && key[0]) ? key : NULL;
+    if (!use_key) {
+        snprintf(kbuf, sizeof(kbuf), "dom-%d", ctx->hit_serial++);
+        use_key = kbuf;
+    }
+    for (size_t i = 0; i < ctx->surface->hit_count; i++) {
+        if (string_equal(ctx->surface->hits[i].key, use_key)) {
+            ctx->surface->hits[i].x = px;
+            ctx->surface->hits[i].y = py;
+            ctx->surface->hits[i].width = pw;
+            ctx->surface->hits[i].height = ph;
+            return;
+        }
+    }
+    (void)on_click;
+    (void)on_hover;
+}
+
+static void dom_painter_custom(void *vctx, void *userdata, double x, double y,
+        double width, double height, double alpha) {
+    struct dom_paint_ctx *ctx = vctx;
+    const struct ui_dom_embed *em = userdata;
+    if (!em) return;
+    double sc = ctx->dom->scale;
+    double ox = x * sc, oy = y * sc;
+    if (em->image_asset) {
+        uint32_t a = (uint32_t)(fmax(0.0, fmin(1.0, alpha)) * 255.0 + 0.5);
+        surface_append_asset_direct(ctx->surface, em->image_asset,
+            ox, oy, width * sc, height * sc, 0, 0xffffff00u | a);
+        return;
+    }
+    struct rect parent = ctx->clip_depth > 0 ? ctx->clips[ctx->clip_depth - 1]
+        : (struct rect){ 0, 0, ctx->surface->width, ctx->surface->height };
+    for (size_t i = 0; i < em->op_count; i++) {
+        const struct ui_dom_embed_op *op = &em->ops[i];
+        struct rect c = {
+            op->clip[0] + (int)llround(ox), op->clip[1] + (int)llround(oy),
+            op->clip[0] + op->clip[2] + (int)llround(ox),
+            op->clip[1] + op->clip[3] + (int)llround(oy)
+        };
+        struct rect clipped;
+        if (!rect_intersect(&clipped, &parent, &c)) continue;
+        surface_set_clip_direct(ctx->surface, clipped.x1, clipped.y1,
+            clipped.x2 - clipped.x1, clipped.y2 - clipped.y1);
+        if (op->kind == 0) {
+            struct ui_shape sh = op->shape;
+            sh.x += ox; sh.y += oy;
+            sh.points = op->points;
+            surface_append_shape_direct(ctx->surface, &sh);
+        } else if (op->kind == 1) {
+            surface_append_text_direct(ctx->surface, op->shape.x + ox, op->shape.y + oy,
+                op->text, op->font, op->shape.width, op->shape.height,
+                op->shape.rgba, op->rotate, op->markup);
+        } else if (op->kind == 2) {
+            surface_append_asset_direct(ctx->surface, op->asset,
+                op->shape.x + ox, op->shape.y + oy, op->shape.width, op->shape.height,
+                op->tint, op->shape.rgba);
+        } else if (op->kind == 3) {
+            surface_append_arc_direct(ctx->surface, op->shape.x + ox, op->shape.y + oy,
+                op->shape.width, op->shape.height, op->start, op->end, op->shape.rgba);
+        }
+    }
+    dom_sync_clip(ctx);
+    if (ctx->update_hits) {
+        for (size_t i = 0; i < em->hit_count; i++) {
+            const struct ui_dom_embed_hit *h = &em->hits[i];
+            for (size_t j = 0; j < ctx->surface->hit_count; j++) {
+                if (string_equal(ctx->surface->hits[j].key, h->key)) {
+                    ctx->surface->hits[j].x = h->x + (int)llround(ox);
+                    ctx->surface->hits[j].y = h->y + (int)llround(oy);
+                    ctx->surface->hits[j].width = h->width;
+                    ctx->surface->hits[j].height = h->height;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static const struct css_painter dom_surface_painter = {
+    .shape = dom_painter_shape,
+    .text = dom_painter_text,
+    .hit = dom_painter_hit,
+    .clip_push = dom_painter_clip_push,
+    .clip_pop = dom_painter_clip_pop,
+    .custom = dom_painter_custom,
+};
+
+static bool surface_matches_output(const struct ui_surface *surface,
+    const struct output *output, const struct presentation *plan);
+
+static void ui_surface_repaint_dom(struct tomoe *s, struct ui_surface *surface, bool update_hits) {
+    if (!s || !surface || !surface->dom || !surface->dom->doc || !s->renderer) return;
+    struct ui_dom *dom = surface->dom;
+    ops_clear(surface->build, surface->build_count);
+    surface->build_count = 0;
+    surface->paints = false;
+    surface->drawn = true;
+    surface_set_clip_direct(surface, 0, 0, surface->width, surface->height);
+    if (dom->has_bg && (dom->bg_rgba & 0xffu)) {
+        struct ui_shape bg;
+        memset(&bg, 0, sizeof(bg));
+        bg.width = surface->width;
+        bg.height = surface->height;
+        bg.rgba = dom->bg_rgba;
+        surface_append_shape_direct(surface, &bg);
+    }
+    struct dom_paint_ctx pctx = {
+        .s = s, .surface = surface, .dom = dom, .update_hits = update_hits
+    };
+    css_doc_paint(dom->doc, &dom_surface_painter, &pctx);
+    if (surface_commit(s, surface)) {
+        struct output *o;
+        wl_list_for_each(o, &s->outputs, link)
+            if (surface_matches_output(surface, o, NULL))
+                screen_schedule_frame(o->screen);
+    }
+}
+
+void ui_dom_reload_sheets(struct tomoe *s, const struct css_sheet_desc *sheets,
+        size_t count, uint64_t sheet_hash, bool dark, bool reduced_motion) {
+    if (!s || !s->ui) return;
+    double now = monotonic_seconds();
+    for (size_t i = 0; i < s->ui->count; i++) {
+        struct ui_surface *surface = s->ui->surfaces[i];
+        struct ui_dom *dom = surface->dom;
+        if (!dom || !dom->doc) continue;
+        struct css_media media = {
+            .width = (double)surface->width / dom->scale,
+            .height = (double)surface->height / dom->scale,
+            .scale = dom->scale,
+            .dark = dark,
+            .reduced_motion = reduced_motion
+        };
+        struct output *o;
+        wl_list_for_each(o, &s->outputs, link) {
+            if (surface_matches_output(surface, o, NULL)) {
+                struct box ob;
+                physical_output_box(o, &ob);
+                media.width = (double)ob.width / dom->scale;
+                media.height = (double)ob.height / dom->scale;
+                break;
+            }
+        }
+        css_doc_set_media(dom->doc, &media);
+        css_doc_set_sheets(dom->doc, sheets, count);
+        dom->sheet_hash = sheet_hash;
+        css_doc_layout_ex(dom->doc, (double)surface->width / dom->scale,
+            (double)surface->height / dom->scale, true, true);
+        double dl = -1.0;
+        css_doc_tick(dom->doc, now, &dl);
+        dom->next_deadline = dl;
+        ui_surface_repaint_dom(s, surface, true);
+    }
 }
 
 static bool checked_hit_rect(const struct ui_surface *surface, int *x, int *y,
@@ -2137,6 +2570,16 @@ bool ui_animate_step(struct tomoe *s, double now) {
         surface->offset_x = (int)lround(surface->slide_x + attached_x);
         surface->offset_y = (int)lround(surface->slide_y + attached_y);
         moved |= pending || surface->move.active || attached_x != 0 || attached_y != 0;
+        if (surface->dom && surface->dom->doc) {
+            double dl = -1.0;
+            if (css_doc_tick(surface->dom->doc, now, &dl)) {
+                struct css_stats st;
+                css_doc_stats(surface->dom->doc, &st);
+                ui_surface_repaint_dom(s, surface, st.relaid_last > 0);
+                moved = true;
+            }
+            surface->dom->next_deadline = dl;
+        }
     }
     return moved;
 }
@@ -2178,6 +2621,11 @@ bool ui_animate_active(struct output *o, double now, bool moved, bool track, boo
             if (surface->trail_on || shader_animates(s, ui_asset_shader(shown_backdrop(surface), NULL)))
                 lifting_needed = true;
         }
+        if (surface->dom && surface->dom->doc) {
+            double dl = surface->dom->next_deadline;
+            if (dl == 0.0) active = true;
+            else if (track && dl > now) schedule_step(o, dl, now);
+        }
     }
     if (lifting_needed) active = true;
     return active;
@@ -2192,6 +2640,7 @@ void ui_publish(struct tomoe *s) {
     s->ui = candidate;
     s->ui_epoch++;
     ui_set_finish(old);
+    dom_registry_prune(s);
 }
 
 static bool surface_matches_output(const struct ui_surface *surface,
@@ -2321,8 +2770,79 @@ bool ui_on_output(struct output *o, int layer) {
     return false;
 }
 
+static void ui_dom_pointer_update(struct tomoe *s) {
+    if (!s || !s->ui || !isfinite(s->pointer_x) || !isfinite(s->pointer_y)) {
+        if (s) s->ui_cursor_shape = 0;
+        return;
+    }
+    double x = s->pointer_x, y = s->pointer_y;
+    double now = monotonic_seconds();
+    struct ui_surface *hit_surface = NULL;
+    for (size_t index = s->ui->count; index > 0; index--) {
+        struct ui_surface *surface = s->ui->surfaces[index - 1];
+        if (!surface->dom || !surface->dom->doc || surface->click_through) continue;
+        bool output_matches = false;
+        struct output *output;
+        wl_list_for_each(output, &s->outputs, link) {
+            struct box box;
+            physical_output_box(output, &box);
+            if (surface_matches_output(surface, output, NULL) && point_in_box(x, y, &box)) {
+                output_matches = true;
+                break;
+            }
+        }
+        if (!output_matches) continue;
+        double left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
+        if (x < left || y < top || x >= left + surface->width || y >= top + surface->height)
+            continue;
+        bool below = surface->layer < ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+        if (below && scene_covers(s, x, y, surface->layer)) break;
+        hit_surface = surface;
+        break;
+    }
+    for (size_t i = 0; i < s->ui->count; i++) {
+        struct ui_surface *surface = s->ui->surfaces[i];
+        if (surface == hit_surface || !surface->dom || !surface->dom->doc ||
+                !surface->dom->pointer_inside)
+            continue;
+        bool repaint = false;
+        css_doc_pointer_leave(surface->dom->doc, now, &repaint);
+        surface->dom->pointer_inside = false;
+        if (repaint) {
+            double dl = -1.0;
+            css_doc_tick(surface->dom->doc, now, &dl);
+            surface->dom->next_deadline = dl;
+            struct css_stats st;
+            css_doc_stats(surface->dom->doc, &st);
+            ui_surface_repaint_dom(s, surface, st.relaid_last > 0);
+        }
+    }
+    if (!hit_surface) {
+        s->ui_cursor_shape = 0;
+        return;
+    }
+    struct ui_dom *dom = hit_surface->dom;
+    double left = hit_surface->x + hit_surface->offset_x;
+    double top = hit_surface->y + hit_surface->offset_y;
+    double lx = (x - left) / dom->scale;
+    double ly = (y - top) / dom->scale;
+    struct css_hit_result hres;
+    bool repaint = css_doc_pointer(dom->doc, lx, ly, s->ui_buttons, now, &hres);
+    dom->pointer_inside = true;
+    s->ui_cursor_shape = (hres.hit && hres.cursor) ? cursor_shape_from_name(hres.cursor) : 1;
+    if (repaint) {
+        double dl = -1.0;
+        css_doc_tick(dom->doc, now, &dl);
+        dom->next_deadline = dl;
+        struct css_stats st;
+        css_doc_stats(dom->doc, &st);
+        ui_surface_repaint_dom(s, hit_surface, st.relaid_last > 0);
+    }
+}
+
 void ui_pointer_moved(struct tomoe *s) {
     if (!s) return;
+    ui_dom_pointer_update(s);
     const struct ui_set *sets[] = { s->ui, candidate_set(s) };
     for (size_t k = 0; k < 2; k++) {
         for (size_t i = 0; sets[k] && i < sets[k]->count; i++) {
@@ -2334,6 +2854,12 @@ void ui_pointer_moved(struct tomoe *s) {
                     screen_schedule_frame(o->screen);
         }
     }
+}
+
+void ui_pointer_buttons(struct tomoe *s, uint32_t buttons) {
+    if (!s) return;
+    s->ui_buttons = buttons;
+    ui_dom_pointer_update(s);
 }
 
 static int shader_step(void *data) {
@@ -2424,9 +2950,13 @@ void ui_render(struct output *o, struct frame *f, const struct presentation *pla
         struct gfx_prog *shader = ui_asset_shader(shown, &epoch);
         int left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
         const struct settings *st = &o->server->settings;
-        if (surface->blur >= 0 && st->blur_enabled)
-            effect_blur(f, (struct fbox){ left, top, surface->width, surface->height },
-                surface->blur, st->blur_passes, st->blur_offset, st->blur_margin, 1);
+        if (surface->blur >= 0 && st->blur_enabled) {
+            struct fbox b = (surface->dom && surface->dom->has_blur_box)
+                ? (struct fbox){ left + surface->dom->blur_x, top + surface->dom->blur_y,
+                    surface->dom->blur_w, surface->dom->blur_h }
+                : (struct fbox){ left, top, surface->width, surface->height };
+            effect_blur(f, b, surface->blur, st->blur_passes, st->blur_offset, st->blur_margin, 1);
+        }
         if (image) draw_texture(f, image, left + x, top + y, NULL);
         if (shader || surface->trail_on) {
             bool still = shader_still(o->server, surface, now);
@@ -2564,6 +3094,9 @@ void ui_finish(struct tomoe *s) {
     if (!s) return;
     ui_set_finish(s->ui);
     s->ui = NULL;
+    for (size_t i = 0; i < dom_registry_count; i++) ui_dom_unref(dom_registry[i]);
+    dom_registry_count = 0;
+    ui_layout_finish();
     ui_assets_finish(s);
     ui_texts_finish();
     free(s->ui_stats_result);

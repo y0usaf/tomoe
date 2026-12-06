@@ -947,6 +947,8 @@ The single grab is not context data; RESOLVED-GRAB derives it from the mounts."
           (unless (find focused layout :key (lambda (w) (getf w :id)))
             (setf focused nil))
           (let* ((ordered-surfaces (nreverse surfaces))
+                 (ordered-stylesheets (nreverse (materialization-stylesheets m)))
+                 (ui-theme (%ui-theme-env settings data))
                  (viewport (shell-viewport output-facts (materialization-data m)))
                  (sc (%r :surfaces-cache)))
           (multiple-value-bind (surface-plans shell-workareas)
@@ -954,12 +956,16 @@ The single grab is not context data; RESOLVED-GRAB derives it from the mounts."
                        (equal (first sc) ordered-surfaces)
                        (equal (second sc) output-facts)
                        (equal (third sc) workareas)
-                       (equal (fourth sc) viewport))
-                  (values (fifth sc) (sixth sc))
+                       (equal (fourth sc) viewport)
+                       (equal (fifth sc) ordered-stylesheets)
+                       (equal (sixth sc) ui-theme))
+                  (values (nth 6 sc) (nth 7 sc))
                   (multiple-value-bind (plans areas)
-                      (resolve-owned-surfaces mounts ordered-surfaces output-facts workareas viewport)
+                      (resolve-owned-surfaces mounts ordered-surfaces output-facts workareas
+                                              viewport ordered-stylesheets ui-theme)
                     (when (and (null (%r :refused-surfaces)) (or (eq *surface-failures* :outside) (null *surface-failures*)))
-                      (%r! :surfaces-cache (list ordered-surfaces output-facts workareas viewport plans areas)))
+                      (%r! :surfaces-cache (list ordered-surfaces output-facts workareas viewport
+                                                 ordered-stylesheets ui-theme plans areas)))
                     (values plans areas)))
             (list :windows (runtime-windows)
                   :window-geometry (resolved-window-geometry layout view output-facts)
@@ -973,6 +979,7 @@ The single grab is not context data; RESOLVED-GRAB derives it from the mounts."
                                    (list :name (getf failure :name) :message (getf failure :message)))
                   :workareas shell-workareas
                   :surface-plans surface-plans
+                  :stylesheets ordered-stylesheets
                   :surfaces (loop for plan in surface-plans
                                   collect (list :owner (getf plan :owner)
                                                 :source-id (getf plan :source-id)
@@ -1016,7 +1023,39 @@ KEY and reused."
   "Inside a transaction, (SPEC . MESSAGE) for each extension whose shell surfaces
 could not join the rest; the transaction holds each at its last committed answer.")
 
-(defun resolve-owned-surfaces (mounts declarations outputs workareas viewport)
+(defun %color-light-p (value)
+  "Whether hex color string or RRGGBBAA integer VALUE has perceived luminance > 0.5."
+  (let ((rgba (cond ((integerp value) value)
+                    ((stringp value)
+                     (let ((c nil))
+                       (%catch (lambda () (setf c (%ui-color value)))
+                               (lambda (e) (declare (ignore e)) nil))
+                       c))
+                    (t nil))))
+    (when (integerp rgba)
+      (let ((r (logand (ash rgba -24) #xff))
+            (g (logand (ash rgba -16) #xff))
+            (b (logand (ash rgba -8) #xff)))
+        (> (+ (* 299 r) (* 587 g) (* 114 b)) 127500)))))
+
+(defun %ui-theme-env (settings data)
+  (let* ((pref (getf settings :theme :auto))
+         (published (cdr (assoc :theme data)))
+         (dark (ecase pref
+                 (:dark t)
+                 (:light nil)
+                 (:auto
+                  (cond ((and (consp published) (eq (getf published :mode) :light)) nil)
+                        ((and (consp published) (eq (getf published :mode) :dark)) t)
+                        ((and (consp published) (eq (getf published :scheme) :light)) nil)
+                        ((and (consp published) (eq (getf published :scheme) :dark)) t)
+                        ((and (consp published) (getf published :base))
+                         (not (%color-light-p (getf published :base))))
+                        (t t)))))
+         (reduced (and (getf settings :reduced-motion) t)))
+    (list :dark dark :reduced-motion reduced)))
+
+(defun resolve-owned-surfaces (mounts declarations outputs workareas viewport &optional stylesheets theme)
   "Resolve every extension's shell surfaces together. When they cannot be, find the
 extensions whose surfaces cannot join the rest, in mount order, and leave theirs
 out: each is reported in *SURFACE-FAILURES*, so the transaction holds it at its
@@ -1028,7 +1067,8 @@ the next transaction leaves them out without trying again until they change."
              (%catch (lambda ()
                        (setf result (multiple-value-list
                                      (resolve-shell-surfaces subset outputs workareas
-                                                             :asset-loader nil :viewport viewport))))
+                                                             :asset-loader nil :viewport viewport
+                                                             :stylesheets stylesheets :theme theme))))
                      (lambda (text) (setf failure text)))
              (values result failure))))
     (let* ((owners (remove-duplicates (mapcar #'owner-of declarations) :test #'equal :from-end t))
@@ -1420,6 +1460,7 @@ native outputs and grab still as committed. Only dispatch counts can differ."
                 (not (equal (getf old :view) (getf context :view)))
                 (not (equal (getf old :layers) (getf context :layers)))
                 (not (equal (getf old :surface-plans) (getf context :surface-plans)))
+                (not (equal (getf old :stylesheets) (getf context :stylesheets)))
                 (not (equal (resolved-layer-overrides (runtime-mounts)) overrides))
                 (not (equal grab (applied-grab)))
                 (motion-plan-changed-p motion))

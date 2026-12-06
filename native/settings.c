@@ -24,6 +24,7 @@ static const struct setting_field {
     { "shader-hold", offsetof(struct settings, shader_hold), SETTING_REAL },
     { "screenshot-freeze", offsetof(struct settings, screenshot_freeze), SETTING_BOOL },
     { "pause-readings-when-dark", offsetof(struct settings, pause_readings_when_dark), SETTING_BOOL },
+    { "reduced-motion", offsetof(struct settings, reduced_motion), SETTING_BOOL },
     { "sound-pause-after", offsetof(struct settings, sound_pause_after), SETTING_REAL },
     { "screenshot-motion-enabled", offsetof(struct settings, screenshot_motion_enabled), SETTING_BOOL },
     { "screenshot-motion-stiffness", offsetof(struct settings, screenshot_motion_stiffness), SETTING_REAL },
@@ -158,6 +159,12 @@ int tomoe_present_setting_text(struct tomoe *s, const char *key, const char *tex
     }
     if (strcmp(key, "cursor-trail-shape") == 0) {
         settings->cursor_trail_shape = strcmp(text, "dots") == 0 ? TRAIL_DOTS : TRAIL_CELLS;
+        return 1;
+    }
+    if (strcmp(key, "theme") == 0) {
+        if (strcmp(text, "light") == 0) settings->ui_theme = 2;
+        else if (strcmp(text, "dark") == 0) settings->ui_theme = 1;
+        else settings->ui_theme = 0;
         return 1;
     }
     if (strcmp(key, "screenshot-mark-font") == 0) {

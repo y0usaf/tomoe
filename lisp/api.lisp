@@ -113,6 +113,7 @@ the materialization M. Reducers run in PHASE order, then mount order."
 (defun materialization-sounds (m) (getf m :sounds))
 (defun materialization-virtual-outputs (m) (getf m :virtual-outputs))
 (defun materialization-cursors (m) (getf m :cursors))
+(defun materialization-stylesheets (m) (getf m :stylesheets))
 
 (defun %materialized-window (m id)
   (find id (materialization-layout m) :key (lambda (window) (getf window :id))))
@@ -783,6 +784,8 @@ restores the preceding owner, or the session defaults (25 Hz, 600 ms)."
                (:source-kb (:integer 1 16384) 1024)
                (:patch-kb (:integer 1 16384) 1024)))
     (:force-server-side-decorations :boolean nil)
+    (:theme (:member :auto :dark :light) :auto)
+    (:reduced-motion :boolean nil)
     (:honor-xdg-activation-with-invalid-serial :boolean nil))
   "Compositor settings: (key type default). A :group type holds its own table.
 This table is the only place a settings default is written: the native side

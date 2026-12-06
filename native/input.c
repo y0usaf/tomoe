@@ -707,6 +707,14 @@ const char *cursor_shape_name(uint32_t shape) {
     size_t count = sizeof(cursor_shape_names) / sizeof(cursor_shape_names[0]);
     return shape < count && cursor_shape_names[shape] ? cursor_shape_names[shape] : "default";
 }
+uint32_t cursor_shape_from_name(const char *name) {
+    if (!name || !*name) return 1;
+    size_t count = sizeof(cursor_shape_names) / sizeof(cursor_shape_names[0]);
+    for (size_t i = 1; i < count; i++)
+        if (cursor_shape_names[i] && strcmp(cursor_shape_names[i], name) == 0)
+            return (uint32_t)i;
+    return 1;
+}
 static void cursor_theme_reload(struct tomoe *s) {
     if (!s->default_cursor) return;
     bool shown = s->cursor_image.buffer == s->default_cursor && !s->cursor_surface &&
@@ -1372,7 +1380,7 @@ static void pointer_motion(struct tomoe *s, uint32_t time, bool moved) {
         if (!s->seat->drag && (s->seat->pointer_state.focused_surface || over_ui))
             pointer_release_client_buttons(s, time);
         seat_pointer_notify_clear_focus(s->seat);
-        cursor_default(s);
+        cursor_shape_set(s, s->ui_cursor_shape ? s->ui_cursor_shape : 1);
     }
 }
 void pointer_refresh(struct tomoe *s) {
@@ -1534,6 +1542,7 @@ static bool ui_pointer_button(struct tomoe *s, struct pointer_button *input) {
                 bool consumed = pointer->buttons[i].consumed;
                 pointer->buttons[i] = pointer->buttons[--pointer->count];
                 if (!pointer->count) ui_pointer_destroy(&pointer->destroy, NULL);
+                if (input->button == 272) ui_pointer_buttons(s, s->ui_buttons & ~1u);
                 return consumed;
             }
             return true;
@@ -1564,7 +1573,8 @@ static bool ui_pointer_button(struct tomoe *s, struct pointer_button *input) {
     if (!consumed) return false;
     pointer_release_client_buttons(s, input->time_msec);
     seat_pointer_notify_clear_focus(s->seat);
-    cursor_default(s);
+    if (input->button == 272) ui_pointer_buttons(s, s->ui_buttons | 1u);
+    cursor_shape_set(s, s->ui_cursor_shape ? s->ui_cursor_shape : 1);
     if (input->button != 272 || !hit.command || !hit.callback_id) return true;
     uint32_t modifiers = input_modifier_mask(s);
     modifiers &= MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_LOGO;
