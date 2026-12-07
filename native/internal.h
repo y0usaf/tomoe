@@ -430,8 +430,18 @@ struct cursor_theme_watch {
 struct cursor_image {
     struct buffer *buffer;
     struct texture *texture;
+    bool texture_borrowed;
     int hotspot_x, hotspot_y;
     float scale;
+};
+#define CURSOR_SHAPE_CACHE 4
+struct cursor_shape_entry {
+    struct buffer *buffer;
+    struct texture *texture;
+    float scale;
+    uint32_t shape;
+    int hotspot_x, hotspot_y;
+    uint64_t used;
 };
 struct screen_mode {
     int32_t width, height, refresh;
@@ -1172,6 +1182,8 @@ struct tomoe {
     float default_cursor_scale;
     uint32_t default_cursor_shape;
     int default_hotspot_x, default_hotspot_y;
+    struct cursor_shape_entry cursor_shapes[CURSOR_SHAPE_CACHE];
+    uint64_t cursor_shape_clock;
     struct cursor_theme_watch cursor_theme_watches[CURSOR_THEME_WATCHES];
     int cursor_theme_fd;
     struct wl_event_source *cursor_theme_source;
@@ -1857,6 +1869,7 @@ bool screens_listen(struct tomoe *s);
 void cursor_show(struct tomoe *s, struct buffer *buffer, int hotspot_x, int hotspot_y,
     float scale);
 void cursor_finish(struct tomoe *s);
+void cursor_shapes_clear(struct tomoe *s);
 void cursor_theme_unwatch(struct tomoe *s);
 bool cursor_motion_advance(struct tomoe *s, double now);
 bool cursor_motion_rest(const struct tomoe *s);

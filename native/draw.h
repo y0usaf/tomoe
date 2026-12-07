@@ -84,6 +84,12 @@ bool dp_box_mask(px_box_t box, struct drect clip, unsigned char *mask, int strid
 
 void dpath_init(struct dpath *path);
 void dpath_fini(struct dpath *path);
+
+#define DP_SCRATCH_KEEP ((size_t)1 << 20)
+void *dp_scratch_take(size_t bytes, size_t *capacity);
+void *dp_scratch_grow(void *buffer, size_t bytes, size_t *capacity);
+void dp_scratch_give(void *buffer);
+
 void dp_move_to(struct dpath *path, double x, double y);
 void dp_line_to(struct dpath *path, double x, double y);
 void dp_curve_to(struct dpath *path, double x0, double y0, double x1, double y1,

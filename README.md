@@ -707,6 +707,9 @@ outlines its boxes cast, which take no pointer input), maps whole-surface
 `backdrop-filter: blur(...)` to the compositor's surface blur, and drives
 `:hover`, `:active`, CSS `cursor`, transitions and `@keyframes` in C with zero
 Lisp wakeups; `:on-click` still delivers `:ui` events to the owning extension.
+A surface's node pool starts at 16 nodes and doubles as its tree grows (to
+2048), and a hover, transition step or repaint that draws what the last one
+drew repaints only the boxes whose paint changed and allocates no memory.
 Stylesheets declared with `:path` hot-reload when the file changes on disk.
 Switch themes with `(settings :theme :auto)` (follows the published `:theme`
 palette's luminance, defaulting to dark), `:dark` or `:light`, and toggle

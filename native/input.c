@@ -715,12 +715,28 @@ uint32_t cursor_shape_from_name(const char *name) {
             return (uint32_t)i;
     return 1;
 }
+static void cursor_shape_release(struct tomoe *s, struct cursor_shape_entry *entry) {
+    if (entry->texture) {
+        if (s->cursor_image.texture == entry->texture && s->cursor_image.texture_borrowed)
+            s->cursor_image.texture_borrowed = false;
+        else
+            texture_destroy(entry->texture);
+    }
+    buffer_drop(entry->buffer);
+    *entry = (struct cursor_shape_entry){0};
+}
+
+void cursor_shapes_clear(struct tomoe *s) {
+    for (size_t i = 0; i < CURSOR_SHAPE_CACHE; i++)
+        if (s->cursor_shapes[i].buffer) cursor_shape_release(s, &s->cursor_shapes[i]);
+    s->default_cursor = NULL;
+}
+
 static void cursor_theme_reload(struct tomoe *s) {
     if (!s->default_cursor) return;
     bool shown = s->cursor_image.buffer == s->default_cursor && !s->cursor_surface &&
         !s->cursor_hidden;
-    buffer_drop(s->default_cursor);
-    s->default_cursor = NULL;
+    cursor_shapes_clear(s);
     if (shown) cursor_shape_set(s, s->default_cursor_shape);
 }
 
@@ -834,6 +850,26 @@ void cursor_shape_set(struct tomoe *s, uint32_t shape) {
         if (o->screen->enabled && o->screen->scale > scale) scale = o->screen->scale;
     if (!s->default_cursor || s->default_cursor_scale != scale ||
             s->default_cursor_shape != shape) {
+        struct cursor_shape_entry *entry = NULL, *oldest = NULL;
+        for (size_t i = 0; i < CURSOR_SHAPE_CACHE; i++) {
+            struct cursor_shape_entry *e = &s->cursor_shapes[i];
+            if (e->buffer && e->shape == shape && e->scale == scale) {
+                entry = e;
+                break;
+            }
+            if (!oldest || (oldest->buffer && (!e->buffer || e->used < oldest->used))) oldest = e;
+        }
+        if (entry) {
+            entry->used = ++s->cursor_shape_clock;
+            s->default_cursor = entry->buffer;
+            s->default_cursor_scale = scale;
+            s->default_cursor_shape = shape;
+            s->default_hotspot_x = entry->hotspot_x;
+            s->default_hotspot_y = entry->hotspot_y;
+            cursor_show(s, s->default_cursor, s->default_hotspot_x, s->default_hotspot_y, scale);
+            if (was_hidden) cursor_trail_wake(s);
+            return;
+        }
         int x, y;
         cursor_theme_arm(s);
         struct buffer *image = xcursor_load(names[shape], scale, &x, &y);
@@ -861,12 +897,18 @@ void cursor_shape_set(struct tomoe *s, uint32_t shape) {
             x = y = 0;
         }
         if (!image) return;
-        buffer_drop(s->default_cursor);
+        struct cursor_shape_entry evicted = *oldest;
+        *oldest = (struct cursor_shape_entry){ image, NULL, scale, shape, x, y,
+            ++s->cursor_shape_clock };
         s->default_cursor = image;
         s->default_cursor_scale = scale;
         s->default_cursor_shape = shape;
         s->default_hotspot_x = x;
         s->default_hotspot_y = y;
+        cursor_show(s, s->default_cursor, s->default_hotspot_x, s->default_hotspot_y, scale);
+        if (evicted.buffer) cursor_shape_release(s, &evicted);
+        if (was_hidden) cursor_trail_wake(s);
+        return;
     }
     cursor_show(s, s->default_cursor, s->default_hotspot_x, s->default_hotspot_y, scale);
     if (was_hidden) cursor_trail_wake(s);

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define CSS_MAX_NODES           2048
+#define CSS_FIRST_NODES         16
 #define CSS_MAX_SHEET_BYTES     (2u * 1024u * 1024u)
 #define CSS_MAX_ARENA_BYTES     (16u * 1024u * 1024u)
 #define CSS_MAX_RULES           8192
@@ -837,6 +838,7 @@ struct css_doc {
     int active_arena;
 
     struct css_node *nodes;
+    int32_t node_capacity;
     int32_t root;
     uint32_t next_node_id;
     uint32_t active_node_count;

@@ -1678,8 +1678,10 @@ static bool shape_gradient(struct ui_canvas *canvas, const struct ui_op *op, str
             1.0 / rx, 0.0, 0.0, 1.0 / ry, -cx / rx, -cy / ry
         };
     }
-    unsigned char *coverage = calloc((size_t)span * (size_t)height, 1);
+    size_t coverage_bytes = (size_t)span * (size_t)height;
+    unsigned char *coverage = dp_scratch_take(coverage_bytes, NULL);
     if (!coverage) return false;
+    memset(coverage, 0, coverage_bytes);
     struct dpath path;
     dpath_init(&path);
     shape_path(&path, op, 0.0, 0.0);
@@ -1691,7 +1693,7 @@ static bool shape_gradient(struct ui_canvas *canvas, const struct ui_op *op, str
             &gradient, &mask, canvas->width, canvas->height,
             area.x0, area.y0, span, height);
     }
-    free(coverage);
+    dp_scratch_give(coverage);
     return ok;
 }
 
@@ -1903,8 +1905,16 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
         region_init_rect(&damage, 0, 0, (uint32_t)surface->width,
             (uint32_t)surface->height);
     } else if (surface->op_count != surface->build_count) {
-        region_init_rect(&damage, 0, 0, (uint32_t)surface->width,
-            (uint32_t)surface->height);
+        size_t old_n = surface->op_count, new_n = surface->build_count, head = 0, tail = 0;
+        while (head < old_n && head < new_n && op_same(&surface->ops[head], &surface->build[head]))
+            head++;
+        while (tail < old_n - head && tail < new_n - head &&
+                op_same(&surface->ops[old_n - 1 - tail], &surface->build[new_n - 1 - tail]))
+            tail++;
+        for (size_t i = head; i < old_n - tail; i++)
+            damage_rect(&damage, &surface->ops[i], surface->width, surface->height);
+        for (size_t i = head; i < new_n - tail; i++)
+            damage_rect(&damage, &surface->build[i], surface->width, surface->height);
     } else {
         for (size_t i = 0; i < surface->build_count; i++) {
             if (op_same(&surface->ops[i], &surface->build[i])) continue;

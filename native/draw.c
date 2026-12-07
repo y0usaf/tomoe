@@ -10,6 +10,74 @@
 #define MAGIC_FIXED 26388279066624.0
 #define TOLERANCE 0.1
 
+#define SCRATCH_SLOTS 8
+
+static __thread struct scratch_slot { void *buffer; size_t capacity; bool lent; } scratch[SCRATCH_SLOTS];
+
+void *dp_scratch_take(size_t bytes, size_t *capacity) {
+    struct scratch_slot *fit = NULL, *spare = NULL;
+    for (int i = 0; i < SCRATCH_SLOTS; i++) {
+        struct scratch_slot *s = &scratch[i];
+        if (s->lent) continue;
+        if (s->buffer && s->capacity >= bytes && (!fit || s->capacity < fit->capacity)) fit = s;
+        if (!spare || s->capacity > spare->capacity) spare = s;
+    }
+    if (!fit && spare) {
+        size_t want = spare->capacity * 2 > bytes ? spare->capacity * 2 : bytes;
+        if (want < 4096) want = 4096;
+        free(spare->buffer);
+        spare->buffer = malloc(want);
+        spare->capacity = spare->buffer ? want : 0;
+        if (spare->buffer) fit = spare;
+    }
+    if (!fit) {
+        void *buffer = malloc(bytes ? bytes : 1);
+        if (capacity) *capacity = buffer ? bytes : 0;
+        return buffer;
+    }
+    fit->lent = true;
+    if (capacity) *capacity = fit->capacity;
+    return fit->buffer;
+}
+
+void *dp_scratch_grow(void *buffer, size_t bytes, size_t *capacity) {
+    if (!buffer) return dp_scratch_take(bytes, capacity);
+    for (int i = 0; i < SCRATCH_SLOTS; i++) {
+        struct scratch_slot *s = &scratch[i];
+        if (s->buffer != buffer || !s->lent) continue;
+        if (s->capacity >= bytes) {
+            if (capacity) *capacity = s->capacity;
+            return buffer;
+        }
+        size_t want = s->capacity * 2 > bytes ? s->capacity * 2 : bytes;
+        void *grown = realloc(buffer, want);
+        if (!grown) return NULL;
+        s->buffer = grown;
+        s->capacity = want;
+        if (capacity) *capacity = want;
+        return grown;
+    }
+    void *grown = realloc(buffer, bytes);
+    if (grown && capacity) *capacity = bytes;
+    return grown;
+}
+
+void dp_scratch_give(void *buffer) {
+    if (!buffer) return;
+    for (int i = 0; i < SCRATCH_SLOTS; i++) {
+        struct scratch_slot *s = &scratch[i];
+        if (s->buffer != buffer || !s->lent) continue;
+        s->lent = false;
+        if (s->capacity > DP_SCRATCH_KEEP) {
+            free(s->buffer);
+            s->buffer = NULL;
+            s->capacity = 0;
+        }
+        return;
+    }
+    free(buffer);
+}
+
 void dp_polygon_init(struct dp_polygon *p) {
     memset(p, 0, sizeof(*p));
     p->status = PX_STATUS_SUCCESS;
@@ -24,7 +92,7 @@ void dp_polygon_set_limit(struct dp_polygon *p, px_box_t limit) {
 }
 
 void dp_polygon_fini(struct dp_polygon *p) {
-    free(p->edges);
+    dp_scratch_give(p->edges);
     p->edges = NULL;
     p->count = p->capacity = 0;
 }
@@ -58,10 +126,11 @@ static inline int32_t edge_y_for_x(const px_point_t *p1, const px_point_t *p2, i
 static void polygon_add_edges(struct dp_polygon *p, px_point_t p1, px_point_t p2,
                               int32_t top, int32_t bottom, int dir) {
     if (p->count == p->capacity) {
-        int cap = p->capacity ? p->capacity * 2 : 64;
-        struct dp_edge *e = realloc(p->edges, (size_t)cap * sizeof(*e));
-        if (!e) { p->status = PX_STATUS_NO_MEMORY; return; }
-        p->edges = e; p->capacity = cap;
+        size_t bytes;
+        struct dp_edge *e = dp_scratch_grow(p->edges,
+            (size_t)(p->capacity ? p->capacity * 2 : 64) * sizeof(*e), &bytes);
+        if (!e || bytes / sizeof(*e) > INT32_MAX) { p->status = PX_STATUS_NO_MEMORY; return; }
+        p->edges = e; p->capacity = (int)(bytes / sizeof(*e));
     }
     p->edges[p->count++] = (struct dp_edge){ p1, p2, top, bottom, dir };
     if (top < p->extents.p1.y) p->extents.p1.y = top;
@@ -172,7 +241,7 @@ void dpath_init(struct dpath *p) {
     p->stroke_is_rectilinear = p->fill_is_rectilinear = 1;
 }
 
-void dpath_fini(struct dpath *p) { free(p->ops); p->ops = NULL; p->count = p->capacity = 0; }
+void dpath_fini(struct dpath *p) { dp_scratch_give(p->ops); p->ops = NULL; p->count = p->capacity = 0; }
 
 static void extents_add(struct dpath *p, int32_t x, int32_t y) {
     if (!p->has_extents) { p->min = p->max = (struct dpoint){ x, y }; p->has_extents = true; return; }
@@ -221,10 +290,11 @@ static void extents_add_curve(struct dpath *p, const struct dpoint *p0,
 static void path_append(struct dpath *p, int op, const struct dpoint *pts, int n) {
     if (p->failed) return;
     if (p->count == p->capacity) {
-        int cap = p->capacity ? p->capacity * 2 : 64;
-        struct dpath_op_entry *ops = realloc(p->ops, (size_t)cap * sizeof(*ops));
-        if (!ops) { p->failed = true; return; }
-        p->ops = ops; p->capacity = cap;
+        size_t bytes;
+        struct dpath_op_entry *ops = dp_scratch_grow(p->ops,
+            (size_t)(p->capacity ? p->capacity * 2 : 64) * sizeof(*ops), &bytes);
+        if (!ops || bytes / sizeof(*ops) > INT32_MAX) { p->failed = true; return; }
+        p->ops = ops; p->capacity = (int)(bytes / sizeof(*ops));
     }
     struct dpath_op_entry *e = &p->ops[p->count++];
     e->op = op;
@@ -503,7 +573,7 @@ static bool fill_boxes_mask(const cairo_boxes_t *boxes, struct drect clip,
         }
     }
     if (top > bot) return true;
-    int *dl = malloc((size_t)width * 2 * sizeof(int));
+    int *dl = dp_scratch_take((size_t)width * 2 * sizeof(int), NULL);
     if (!dl) return false;
     int *du = dl + width;
     for (int32_t y = top >> 8, by = bot >> 8; y <= by; y++) {
@@ -518,7 +588,7 @@ static bool fill_boxes_mask(const cairo_boxes_t *boxes, struct drect clip,
         box_row_emit(dl, du, width, clip.x0, clip.x1,
                      mask + (size_t)(y - mask_y) * (size_t)stride + (size_t)(clip.x0 - mask_x));
     }
-    free(dl);
+    dp_scratch_give(dl);
     return true;
 }
 
@@ -672,14 +742,14 @@ static bool mask_and_composite(uint32_t *dst, int stride, struct drect clip, con
                                bool is_stroke, double w, int cap, int join, uint32_t color, int opaque) {
     int span = clip.x1 - clip.x0, h = clip.y1 - clip.y0;
     if (path->failed || span <= 0 || h <= 0) return !path->failed;
-    unsigned char stack_mask[4096];
     size_t bytes = (size_t)span * (size_t)h;
-    unsigned char *mask = bytes <= sizeof(stack_mask) ? memset(stack_mask, 0, bytes) : calloc(bytes, 1);
+    unsigned char *mask = dp_scratch_take(bytes, NULL);
     if (!mask) return false;
+    memset(mask, 0, bytes);
     bool ok = is_stroke ? dp_stroke_mask(path, w, cap, join, 10.0, clip, mask, span, clip.x0, clip.y0, PX_ANTIALIAS_GRAY)
                         : dp_fill_mask(path, clip, mask, span, clip.x0, clip.y0, PX_ANTIALIAS_GRAY);
     if (ok) dp_composite_over(dst, stride, clip, mask, span, clip.x0, clip.y0, color, opaque);
-    if (mask != stack_mask) free(mask);
+    dp_scratch_give(mask);
     return ok;
 }
 

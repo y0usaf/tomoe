@@ -252,7 +252,7 @@ void tomoe_destroy(struct tomoe *s) {
     if (s->scene) node_destroy(s->scene);
     cursor_glass_finish(s);
     cursor_finish(s);
-    if (s->default_cursor) buffer_drop(s->default_cursor);
+    cursor_shapes_clear(s);
     cursor_theme_unwatch(s);
     libinput_finish(s);
     headless_finish(s);

@@ -1,7 +1,7 @@
 #include "internal.h"
 
 void css_mark_dirty(struct css_doc *doc, int32_t idx, uint32_t flags) {
-    if (!doc || idx < 0 || idx >= CSS_MAX_NODES) return;
+    if (!doc || idx < 0 || idx >= doc->node_capacity) return;
     struct css_node *n = &doc->nodes[idx];
     if (!n->in_use) return;
     n->dirty |= flags;
@@ -19,6 +19,29 @@ void css_doc_set_font_metrics(struct css_doc *doc, css_font_metrics_fn font_metr
     if (doc) doc->font_metrics = font_metrics;
 }
 
+static bool grow_nodes(struct css_doc *doc) {
+    int32_t old = doc->node_capacity;
+    int32_t capacity = old ? old * 2 : CSS_FIRST_NODES;
+    if (capacity > CSS_MAX_NODES) capacity = CSS_MAX_NODES;
+    if (capacity <= old) return false;
+    struct css_node *nodes = realloc(doc->nodes, (size_t)capacity * sizeof(*nodes));
+    if (!nodes) return false;
+    memset(nodes + old, 0, (size_t)(capacity - old) * sizeof(*nodes));
+    for (int32_t i = old; i < capacity; i++) {
+        nodes[i].parent = -1;
+        nodes[i].first_child = -1;
+        nodes[i].last_child = -1;
+        nodes[i].prev_sib = -1;
+        nodes[i].next_sib = -1;
+        nodes[i].cprop_head = -1;
+        nodes[i].computed.grid_slot = -1;
+        nodes[i].effective.grid_slot = -1;
+    }
+    doc->nodes = nodes;
+    doc->node_capacity = capacity;
+    return true;
+}
+
 struct css_doc *css_doc_create(css_measure_text_fn measure_text, void *measure_ctx) {
     struct css_doc *doc = calloc(1, sizeof(*doc));
     if (!doc) return NULL;
@@ -31,25 +54,14 @@ struct css_doc *css_doc_create(css_measure_text_fn measure_text, void *measure_c
     doc->focused_node = -1;
     doc->next_node_id = 1;
 
-    doc->nodes = calloc(CSS_MAX_NODES, sizeof(*doc->nodes));
     doc->cprops = calloc(CSS_MAX_CPROP_ENTRIES, sizeof(*doc->cprops));
     doc->expand_bufs = calloc(CSS_MAX_EXPAND_SLOTS, sizeof(*doc->expand_bufs));
-    if (!doc->nodes || !doc->cprops || !doc->expand_bufs) {
+    if (!grow_nodes(doc) || !doc->cprops || !doc->expand_bufs) {
         free(doc->nodes);
         free(doc->cprops);
         free(doc->expand_bufs);
         free(doc);
         return NULL;
-    }
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
-        doc->nodes[i].parent = -1;
-        doc->nodes[i].first_child = -1;
-        doc->nodes[i].last_child = -1;
-        doc->nodes[i].prev_sib = -1;
-        doc->nodes[i].next_sib = -1;
-        doc->nodes[i].cprop_head = -1;
-        doc->nodes[i].computed.grid_slot = -1;
-        doc->nodes[i].effective.grid_slot = -1;
     }
     for (int32_t i = 0; i < CSS_MAX_CPROP_ENTRIES - 1; i++) {
         doc->cprops[i].next = i + 1;
@@ -92,7 +104,7 @@ void css_doc_set_media(struct css_doc *doc, const struct css_media *media) {
                     doc->media.reduced_motion != media->reduced_motion);
     doc->media = *media;
     if (changed && doc->root >= 0) {
-        for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+        for (int32_t i = 0; i < doc->node_capacity; i++) {
             if (doc->nodes[i].in_use)
                 doc->nodes[i].dirty |= CSS_DIRTY_STYLE | CSS_DIRTY_LAYOUT | CSS_DIRTY_PAINT;
         }
@@ -132,7 +144,7 @@ bool css_doc_set_sheets(struct css_doc *doc, const struct css_sheet_desc *sheets
     }
     css_doc_rebuild_layers(doc);
     if (doc->root >= 0) {
-        for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+        for (int32_t i = 0; i < doc->node_capacity; i++) {
             if (doc->nodes[i].in_use)
                 doc->nodes[i].dirty |= CSS_DIRTY_STYLE | CSS_DIRTY_LAYOUT | CSS_DIRTY_PAINT;
         }
@@ -141,30 +153,28 @@ bool css_doc_set_sheets(struct css_doc *doc, const struct css_sheet_desc *sheets
 }
 
 static int32_t alloc_node(struct css_doc *doc) {
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
-        if (!doc->nodes[i].in_use) {
-            struct css_node *n = &doc->nodes[i];
-            memset(n, 0, sizeof(*n));
-            n->in_use = true;
-            n->id_num = doc->next_node_id++;
-            n->parent = -1;
-            n->first_child = -1;
-            n->last_child = -1;
-            n->prev_sib = -1;
-            n->next_sib = -1;
-            n->cprop_head = -1;
-            n->computed.grid_slot = -1;
-            n->effective.grid_slot = -1;
-            n->dirty = CSS_DIRTY_STYLE | CSS_DIRTY_LAYOUT | CSS_DIRTY_PAINT;
-            doc->active_node_count++;
-            return i;
-        }
-    }
-    return -1;
+    int32_t i = 0;
+    while (i < doc->node_capacity && doc->nodes[i].in_use) i++;
+    if (i == doc->node_capacity && !grow_nodes(doc)) return -1;
+    struct css_node *n = &doc->nodes[i];
+    memset(n, 0, sizeof(*n));
+    n->in_use = true;
+    n->id_num = doc->next_node_id++;
+    n->parent = -1;
+    n->first_child = -1;
+    n->last_child = -1;
+    n->prev_sib = -1;
+    n->next_sib = -1;
+    n->cprop_head = -1;
+    n->computed.grid_slot = -1;
+    n->effective.grid_slot = -1;
+    n->dirty = CSS_DIRTY_STYLE | CSS_DIRTY_LAYOUT | CSS_DIRTY_PAINT;
+    doc->active_node_count++;
+    return i;
 }
 
 static void free_subtree(struct css_doc *doc, int32_t idx) {
-    if (idx < 0 || idx >= CSS_MAX_NODES) return;
+    if (idx < 0 || idx >= doc->node_capacity) return;
     struct css_node *n = &doc->nodes[idx];
     if (!n->in_use) return;
     for (int32_t c = n->first_child; c >= 0; ) {
@@ -329,6 +339,7 @@ static void reconcile_children(struct css_doc *doc, struct css_arena *arena,
         }
     }
 
+    pn = &doc->nodes[parent_idx];
     pn->first_child = new_first;
     pn->last_child = new_last;
     pn->child_count = new_count;
@@ -605,7 +616,7 @@ static bool is_ancestor_or_same(const struct css_doc *doc, int32_t anc, int32_t 
 static bool apply_interactive_states(struct css_doc *doc, int32_t hover_n,
     int32_t active_n, int32_t focus_n, double now) {
     bool state_changed = false;
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+    for (int32_t i = 0; i < doc->node_capacity; i++) {
         struct css_node *n = &doc->nodes[i];
         if (!n->in_use) continue;
         uint32_t ns = 0;
@@ -1033,7 +1044,7 @@ void css_doc_paint(struct css_doc *doc, const struct css_painter *painter, void 
 double css_doc_backdrop_blur(const struct css_doc *doc) {
     if (!doc || doc->root < 0) return 0.0;
     double best = 0.0;
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+    for (int32_t i = 0; i < doc->node_capacity; i++) {
         const struct css_node *n = &doc->nodes[i];
         if (!n->in_use || n->effective.display == CSS_DISP_NONE) continue;
         if ((double)n->effective.backdrop_blur > best)
@@ -1052,7 +1063,7 @@ double css_doc_backdrop_radius(const struct css_doc *doc) {
 
 static int32_t find_node_by_key_or_id(const struct css_doc *doc, const char *key_or_id) {
     if (!doc || !key_or_id) return -1;
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+    for (int32_t i = 0; i < doc->node_capacity; i++) {
         const struct css_node *n = &doc->nodes[i];
         if (!n->in_use) continue;
         if ((n->key && strcmp(n->key, key_or_id) == 0) ||
@@ -1080,7 +1091,7 @@ bool css_doc_root_box(const struct css_doc *doc, struct css_box *out) {
 bool css_doc_ink_box(const struct css_doc *doc, struct css_box *out) {
     if (!doc || doc->root < 0 || !out) return false;
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+    for (int32_t i = 0; i < doc->node_capacity; i++) {
         const struct css_node *n = &doc->nodes[i];
         if (!n->in_use || !(n->w > 0.0) || !(n->h > 0.0)) continue;
         const struct css_style *st = &n->effective;

@@ -38,6 +38,7 @@ struct edge {
 
 struct polygon {
     int ymin, ymax;
+    unsigned y_bucket_capacity;
     struct edge **y_buckets, *y_buckets_embedded[64];
     struct { struct pool base[1]; struct edge embedded[32]; } edge_pool;
 };
@@ -65,6 +66,7 @@ struct glitter_scan_converter {
     struct active_list active[1];
     struct cell_list coverages[1];
     px_half_open_span_t *spans, spans_embedded[64];
+    int span_capacity;
     int xmin, xmax, ymin, ymax;
 };
 
@@ -254,10 +256,17 @@ static px_status_t polygon_reset(struct polygon *p, int ymin, int ymax) {
     unsigned nb = (unsigned)EDGE_Y_BUCKET_INDEX(ymax + GRID_Y - 1, ymin);
     pool_reset(p->edge_pool.base);
     if (unlikely(h > 0x7FFFFFFFU - GRID_Y)) goto oom;
-    if (p->y_buckets != p->y_buckets_embedded) free(p->y_buckets);
-    p->y_buckets = p->y_buckets_embedded;
-    if (nb > ARRAY_LENGTH(p->y_buckets_embedded)) {
-        if (unlikely(!(p->y_buckets = px_malloc_ab(nb, sizeof(struct edge *))))) goto oom;
+    if (nb > p->y_bucket_capacity) {
+        if (p->y_buckets != p->y_buckets_embedded) free(p->y_buckets);
+        p->y_buckets = p->y_buckets_embedded;
+        p->y_bucket_capacity = ARRAY_LENGTH(p->y_buckets_embedded);
+        if (nb > p->y_bucket_capacity) {
+            if (unlikely(!(p->y_buckets = px_malloc_ab(nb, sizeof(struct edge *))))) {
+                p->y_buckets = p->y_buckets_embedded;
+                goto oom;
+            }
+            p->y_bucket_capacity = nb;
+        }
     }
     memset(p->y_buckets, 0, nb * sizeof(struct edge *));
     p->ymin = ymin; p->ymax = ymax;
@@ -534,15 +543,37 @@ struct _cairo_tor_scan_converter {
     jmp_buf jmp;
 };
 
-static void tor_destroy(void *p) {
-    struct _cairo_tor_scan_converter *s = p;
-    if (!s) return;
+#define TOR_KEEP ((size_t)1 << 20)
+static __thread struct _cairo_tor_scan_converter *tor_spare;
+
+static size_t pool_held(const struct pool *p) {
+    size_t bytes = 0;
+    for (const struct _pool_chunk *c = p->current; c && c != (const void *)p->sentinel; c = c->prev_chunk)
+        bytes += c->capacity;
+    for (const struct _pool_chunk *c = p->first_free; c; c = c->prev_chunk) bytes += c->capacity;
+    return bytes;
+}
+
+static void tor_free(struct _cairo_tor_scan_converter *s) {
     if (s->converter->spans != s->converter->spans_embedded) free(s->converter->spans);
     if (s->converter->polygon->y_buckets != s->converter->polygon->y_buckets_embedded)
         free(s->converter->polygon->y_buckets);
     pool_fini(s->converter->polygon->edge_pool.base);
     pool_fini(s->converter->coverages->cell_pool.base);
     free(s);
+}
+
+static void tor_destroy(void *p) {
+    struct _cairo_tor_scan_converter *s = p;
+    if (!s) return;
+    struct glitter_scan_converter *c = s->converter;
+    pool_reset(c->polygon->edge_pool.base);
+    pool_reset(c->coverages->cell_pool.base);
+    size_t held = pool_held(c->polygon->edge_pool.base) + pool_held(c->coverages->cell_pool.base) +
+        (size_t)c->span_capacity * sizeof(px_half_open_span_t) +
+        (size_t)c->polygon->y_bucket_capacity * sizeof(struct edge *);
+    if (tor_spare || held > TOR_KEEP) tor_free(s);
+    else tor_spare = s;
 }
 
 px_status_t tor_add_edges(void *p, const px_edge_t *edges, int count) {
@@ -564,33 +595,49 @@ static px_status_t tor_generate(void *p, px_span_renderer_t *r) {
 px_scan_converter_t *tor_create(int xmin, int ymin, int xmax, int ymax,
                                 px_fill_rule_t fill_rule, px_antialias_t antialias) {
     (void)antialias;
-    struct _cairo_tor_scan_converter *s = px_calloc(sizeof(*s));
-    if (unlikely(!s)) return NULL;
+    struct _cairo_tor_scan_converter *s = tor_spare;
+    struct glitter_scan_converter *c;
+    if (s) {
+        tor_spare = NULL;
+        c = s->converter;
+    } else {
+        if (unlikely(!(s = px_calloc(sizeof(*s))))) return NULL;
+        c = s->converter;
+        c->polygon->y_buckets = c->polygon->y_buckets_embedded;
+        c->polygon->y_bucket_capacity = ARRAY_LENGTH(c->polygon->y_buckets_embedded);
+        pool_init(c->polygon->edge_pool.base, &s->jmp, 8192 - sizeof(struct _pool_chunk),
+                  sizeof(c->polygon->edge_pool.embedded));
+        pool_init(c->coverages->cell_pool.base, &s->jmp, 256 * sizeof(struct cell),
+                  sizeof(c->coverages->cell_pool.embedded));
+        c->spans = c->spans_embedded;
+        c->span_capacity = ARRAY_LENGTH(c->spans_embedded);
+    }
     s->base.destroy = tor_destroy;
     s->base.generate = tor_generate;
+    s->base.status = PX_STATUS_SUCCESS;
     s->fill_rule = fill_rule;
 
-    struct glitter_scan_converter *c = s->converter;
-    c->polygon->y_buckets = c->polygon->y_buckets_embedded;
-    pool_init(c->polygon->edge_pool.base, &s->jmp, 8192 - sizeof(struct _pool_chunk),
-              sizeof(c->polygon->edge_pool.embedded));
     active_list_reset(c->active);
-    pool_init(c->coverages->cell_pool.base, &s->jmp, 256 * sizeof(struct cell),
-              sizeof(c->coverages->cell_pool.embedded));
     c->coverages->tail = (struct cell){ NULL, INT_MAX, 0, 0 };
     c->coverages->head = (struct cell){ &c->coverages->tail, INT_MIN, 0, 0 };
+    c->coverages->rewind = NULL;
     cell_list_rewind(c->coverages);
 
     int max_spans = 2 * (xmax - xmin + 1) + 2;
-    if (max_spans > ARRAY_LENGTH(c->spans_embedded)) {
+    if (max_spans > c->span_capacity) {
+        if (c->spans != c->spans_embedded) free(c->spans);
+        c->spans = c->spans_embedded;
+        c->span_capacity = ARRAY_LENGTH(c->spans_embedded);
         if (unlikely(!(c->spans = px_malloc_ab(max_spans, sizeof(px_half_open_span_t))))) {
-            tor_destroy(s); return NULL;
+            c->spans = c->spans_embedded;
+            tor_free(s); return NULL;
         }
-    } else c->spans = c->spans_embedded;
+        c->span_capacity = max_spans;
+    }
 
     int sxmin = int_to_grid_scaled(xmin, GRID_X), sxmax = int_to_grid_scaled(xmax, GRID_X);
     int symin = int_to_grid_scaled(ymin, GRID_Y), symax = int_to_grid_scaled(ymax, GRID_Y);
-    if (polygon_reset(c->polygon, symin, symax)) { tor_destroy(s); return NULL; }
+    if (polygon_reset(c->polygon, symin, symax)) { tor_free(s); return NULL; }
     c->xmin = sxmin; c->xmax = sxmax; c->ymin = symin; c->ymax = symax;
     return &s->base;
 }

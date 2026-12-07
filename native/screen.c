@@ -818,8 +818,17 @@ void cursor_show(struct tomoe *s, struct buffer *buffer, int hotspot_x, int hots
     struct cursor_image *image = &s->cursor_image;
     if (buffer != image->buffer) {
         s->cursor_generation++;
-        texture_destroy(image->texture);
-        image->texture = buffer ? texture_from_buffer(s->renderer, buffer) : NULL;
+        if (!image->texture_borrowed) texture_destroy(image->texture);
+        image->texture = NULL;
+        image->texture_borrowed = false;
+        for (size_t i = 0; buffer && i < CURSOR_SHAPE_CACHE; i++) {
+            struct cursor_shape_entry *entry = &s->cursor_shapes[i];
+            if (entry->buffer != buffer) continue;
+            if (!entry->texture) entry->texture = texture_from_buffer(s->renderer, buffer);
+            image->texture = entry->texture;
+            image->texture_borrowed = image->texture != NULL;
+        }
+        if (buffer && !image->texture) image->texture = texture_from_buffer(s->renderer, buffer);
         buffer_unlock(image->buffer);
         image->buffer = buffer ? buffer_lock(buffer) : NULL;
     }
@@ -833,7 +842,7 @@ void cursor_show(struct tomoe *s, struct buffer *buffer, int hotspot_x, int hots
 }
 
 void cursor_finish(struct tomoe *s) {
-    texture_destroy(s->cursor_image.texture);
+    if (!s->cursor_image.texture_borrowed) texture_destroy(s->cursor_image.texture);
     buffer_unlock(s->cursor_image.buffer);
     s->cursor_image = (struct cursor_image){0};
 }

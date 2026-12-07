@@ -934,7 +934,7 @@ bool css_doc_advance_anims(struct css_doc *doc, double now, double *next_deadlin
     bool repaint = false;
     double next_dl = -1.0;
 
-    for (int32_t i = 0; i < CSS_MAX_NODES; i++) {
+    for (int32_t i = 0; i < doc->node_capacity; i++) {
         struct css_node *n = &doc->nodes[i];
         if (!n->in_use || !n->has_styled) continue;
         if (n->active_trans_count == 0 && n->active_anim_count == 0) continue;
