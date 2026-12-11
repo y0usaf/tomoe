@@ -462,6 +462,7 @@ static void apply_state(struct surface *surface, struct surface_state *next) {
     int prev_w = surface->current.width, prev_h = surface->current.height;
     bool prev_mapped = surface->mapped;
     bool buffer = committed & STATE_BUFFER;
+    surface->unmap_commit = buffer && !next->buffer && prev_mapped;
     if (buffer && !next->buffer) surface_unmap(surface);
     feedbacks_discard(&surface->current.feedbacks);
     if (!surface->primary) {
@@ -526,6 +527,7 @@ static void apply_state(struct surface *surface, struct surface_state *next) {
         if (synced->impl->commit) synced->impl->commit(synced);
     if (surface->role && surface->role->commit && (surface->role_resource || surface->role->no_object))
         surface->role->commit(surface);
+    surface->unmap_commit = false;
     wl_signal_emit_mutable(&surface->events.commit, surface);
     bool structural = sub_structural || surface->mapped != prev_mapped ||
         surface->current.width != prev_w || surface->current.height != prev_h ||

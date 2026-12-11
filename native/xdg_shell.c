@@ -412,7 +412,7 @@ static void role_client_commit(struct surface *surface) {
 static void role_commit(struct surface *surface) {
     struct xdg_surface *xdg = xdg_surface_from_surface(surface);
     if (!xdg) return;
-    if (surface->mapped && !surface_has_buffer(surface)) {
+    if (surface->unmap_commit) {
         if (xdg->role == ROLE_TOPLEVEL && xdg->toplevel) toplevel_reset(xdg->toplevel);
         if (xdg->role == ROLE_POPUP && xdg->popup) popup_ungrab(xdg->popup);
         surface_reset(xdg);
