@@ -671,7 +671,7 @@ def inspect(tomoe_bin, sock, timeout=10.0):
 
 
 def scene(text):
-    apps = {int(i): a for i, a in re.findall(r'\(:ID (\d+) :IDENTIFIER "[^"]*" :TITLE "[^"]*" :APP-ID "([^"]*)"', text)}
+    apps = {int(i): a for i, a in re.findall(r'\(:ID (\d+) :IDENTIFIER (?:"[^"]*"|NIL) :TITLE "[^"]*" :APP-ID "([^"]*)"', text)}
     m = re.search(r":LAYOUT (\(.*?\)|NIL) :STACKING \(?([^)]*?)\)? :LAYERS.*?:FOCUS (\d+|NIL)", text, re.S)
     if not m:
         raise SystemExit(f"policy: FAIL cannot read the scene: {text[:300]}")
@@ -1974,6 +1974,152 @@ def check_xdg_remap(path):
     return "xdg-remap=ok"
 
 
+HIDE_CONFIG = """(load-policy "desktop")
+"""
+
+
+def check_hide_untile(tomoe_bin):
+    import json
+    runtime = os.environ["XDG_RUNTIME_DIR"]
+    sock = "e2e-hide"
+    sock_path = os.path.join(runtime, sock)
+    config = os.path.join(runtime, "e2e-hide.lisp")
+    with open(config, "w") as f:
+        f.write(HIDE_CONFIG)
+    tomoe = start_tomoe(tomoe_bin, sock, config)
+
+    def until(what, pred, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            sc = scene(inspect(tomoe_bin, sock))
+            if pred(sc):
+                return sc
+            if time.monotonic() > deadline:
+                raise SystemExit(f"hide-untile: FAIL {what}: {sc}")
+            time.sleep(0.05)
+
+    def ipc_windows():
+        r = subprocess.run([tomoe_bin, "--socket", sock, "msg", "windows"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=10)
+        return {w["app_id"]: w for w in json.loads(r.stdout)}
+
+    def shown(sc, name):
+        box = sc["layout"].get(name)
+        return box is not None and box[4]
+
+    def surfaces():
+        r = subprocess.run([tomoe_bin, "--socket", sock, "memory"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=10)
+        m = re.findall(r" :SURFACES (\d+)", r.stdout)
+        return int(m[-1]) if m else -1
+
+    def open_window(title):
+        wl, shm, surf, w, h = shm_window(sock_path, title)
+        fd, _, bufs = shm_pool(wl, shm, [shm_pattern(w, h)] * 2, w, h)
+        os.close(fd)
+        cb = shm_show(wl, surf, bufs[0], [(0, 0, w, h)])
+        if wl.wait(lambda e: e[0] == cb and e[1] == 0, 5.0) is None:
+            raise SystemExit(f"hide-untile: FAIL {title} first frame never done (error {wl.error})")
+        wl.take()
+        return {"wl": wl, "surf": surf, "xs": surf + 1, "top": surf + 2, "bufs": bufs, "w": w, "h": h}
+
+    def hide(win):
+        wl = win["wl"]
+        wl.send(win["surf"], 1, struct.pack("<Iii", 0, 0, 0))
+        wl.send(win["surf"], 6)
+        wl.roundtrip()
+        wl.take()
+
+    try:
+        keep = open_window("hide-keep")
+        alone = until("hide-keep never tiled", lambda sc: shown(sc, "hide-keep"))["layout"]["hide-keep"]
+        warm = open_window("hide-warm")
+        until("hide-warm never tiled", lambda sc: shown(sc, "hide-warm"))
+        warm["wl"].sock.close()
+        until("hide-warm never left", lambda sc: "hide-warm" not in sc["layout"] and sc["layout"]["hide-keep"] == alone)
+        time.sleep(0.5)
+        base_fds = len(os.listdir(f"/proc/{tomoe.pid}/fd"))
+        base_surfaces = surfaces()
+
+        win = open_window("hide-gone")
+        two = until("two windows never shared the output",
+            lambda sc: shown(sc, "hide-gone") and sc["layout"]["hide-keep"][2] < alone[2])
+        tile = two["layout"]["hide-gone"]
+
+        hide(win)
+        sc = until("the hidden window kept its tile or the other window did not reflow",
+            lambda sc: not shown(sc, "hide-gone") and sc["layout"]["hide-keep"] == alone)
+        if sc["focus"] == "hide-gone":
+            raise SystemExit(f"hide-untile: FAIL the hidden window kept focus: {sc}")
+        ipc = ipc_windows()
+        if "hide-gone" not in ipc or ipc["hide-gone"]["mapped"]:
+            raise SystemExit(f"hide-untile: FAIL IPC reports the hidden window as {ipc.get('hide-gone')}")
+
+        wl, surf, xs = win["wl"], win["surf"], win["xs"]
+        wl.send(win["top"], 2, wl_string("hide-gone"))
+        wl.send(win["top"], 3, wl_string("hide-gone"))
+        wl.send(surf, 6)
+        ev = wl.wait(lambda e: e[0] == xs and e[1] == 0, 5.0)
+        if ev is None:
+            raise SystemExit(f"hide-untile: FAIL no configure when the hidden window asked to map again (error {wl.error})")
+        wl.send(xs, 4, ev[2][:4])
+        wl.take()
+        cb = shm_show(wl, surf, win["bufs"][1], [(0, 0, win["w"], win["h"])])
+        if wl.wait(lambda e: e[0] == cb and e[1] == 0, 5.0) is None:
+            raise SystemExit(f"hide-untile: FAIL the shown window's frame was never done (error {wl.error})")
+        sc = until("the shown window got no tile back",
+            lambda sc: shown(sc, "hide-gone") and sc["layout"]["hide-gone"][:4] == tile[:4]
+            and sc["layout"]["hide-keep"] == two["layout"]["hide-keep"])
+        cb = shm_show(wl, surf, win["bufs"][0], [(0, 0, win["w"], win["h"])])
+        drawn = wl.wait(lambda e: e[0] == cb and e[1] == 0, 5.0)
+        released = wl.wait(lambda e: e[0] == win["bufs"][1] and e[1] == 0, 5.0)
+        if drawn is None or released is None:
+            raise SystemExit(f"hide-untile: FAIL the shown window did not redraw (frame {drawn is not None}, release {released is not None})")
+        if not ipc_windows()["hide-gone"]["mapped"]:
+            raise SystemExit("hide-untile: FAIL IPC reports the shown window as not mapped")
+
+        hide(win)
+        until("the window hidden a second time kept its tile",
+            lambda sc: not shown(sc, "hide-gone") and sc["layout"]["hide-keep"] == alone)
+        wl.send(win["top"], 0)
+        wl.send(xs, 0)
+        wl.send(surf, 0)
+        wl.roundtrip()
+        wl.sock.close()
+        until("the window closed while hidden is still laid out",
+            lambda sc: "hide-gone" not in sc["layout"] and sc["layout"]["hide-keep"] == alone)
+        time.sleep(1.0)
+        sc = scene(inspect(tomoe_bin, sock))
+        if "hide-gone" in sc["layout"] or sc["layout"]["hide-keep"] != alone or "hide-gone" in ipc_windows():
+            raise SystemExit(f"hide-untile: FAIL the window closed while hidden came back: {sc}")
+        deadline = time.monotonic() + 5.0
+        while True:
+            fds = len(os.listdir(f"/proc/{tomoe.pid}/fd"))
+            now_surfaces = surfaces()
+            if fds <= base_fds and now_surfaces == base_surfaces:
+                break
+            if time.monotonic() > deadline:
+                raise SystemExit(f"hide-untile: FAIL closing a hidden window leaked: fds {base_fds}->{fds}, surfaces {base_surfaces}->{now_surfaces}")
+            time.sleep(0.1)
+        keep["wl"].sock.close()
+        inspect(tomoe_bin, sock)
+    finally:
+        if tomoe.poll() is None:
+            tomoe.terminate()
+            try:
+                tomoe.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                tomoe.kill()
+                tomoe.wait()
+        try:
+            os.unlink(config)
+        except OSError:
+            pass
+    if tomoe.returncode != 0:
+        raise SystemExit(f"hide-untile: FAIL tomoe exited {tomoe.returncode}")
+    return f"hide-untile=ok(fds {base_fds}->{fds}, surfaces {base_surfaces}->{now_surfaces})"
+
+
 def main():
     args = sys.argv[1:]
     checks = args[0].split(",")
@@ -2024,6 +2170,8 @@ def main():
             results.append(check_present_destroy(args[3]))
         elif check == "xdg-remap":
             results.append(check_xdg_remap(path))
+        elif check == "hide-untile":
+            results.append(check_hide_untile(args[3]))
         else:
             raise SystemExit(f"unknown check {check}")
     print("e2e-fault-isolation: " + " ".join(results))
