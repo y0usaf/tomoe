@@ -1947,6 +1947,33 @@ def check_present_destroy(tomoe_bin):
     return f"present-destroy=ok({rounds} rounds)"
 
 
+def check_xdg_remap(path):
+    wl, shm, surf, w, h = shm_window(path, "xdg-remap")
+    fd, pool, bufs = shm_pool(wl, shm, [shm_pattern(w, h)] * 2, w, h)
+    xs = surf + 1
+    for rnd in range(3):
+        cb = shm_show(wl, surf, bufs[rnd % 2], [(0, 0, w, h)])
+        if wl.wait(lambda e: e[0] == cb and e[1] == 0, 5.0) is None:
+            raise SystemExit(f"xdg-remap: FAIL round {rnd} frame never done (error {wl.error})")
+        wl.take()
+        wl.send(surf, 1, struct.pack("<Iii", 0, 0, 0))
+        wl.send(surf, 6)
+        wl.roundtrip()
+        wl.take()
+        wl.send(surf, 6)
+        ev = wl.wait(lambda e: e[0] == xs and e[1] == 0, 3.0)
+        if ev is None:
+            raise SystemExit(f"xdg-remap: FAIL round {rnd} no configure after the initial commit that follows a null-buffer unmap (error {wl.error})")
+        wl.send(xs, 4, ev[2][:4])
+        wl.take()
+    cb = shm_show(wl, surf, bufs[0], [(0, 0, w, h)])
+    if wl.wait(lambda e: e[0] == cb and e[1] == 0, 5.0) is None or wl.error:
+        raise SystemExit(f"xdg-remap: FAIL remapped surface never drew (error {wl.error})")
+    wl.sock.close()
+    os.close(fd)
+    return "xdg-remap=ok"
+
+
 def main():
     args = sys.argv[1:]
     checks = args[0].split(",")
@@ -1995,6 +2022,8 @@ def main():
             results.append(check_policy_effects_bugs(args[3], client_bin))
         elif check == "present-destroy":
             results.append(check_present_destroy(args[3]))
+        elif check == "xdg-remap":
+            results.append(check_xdg_remap(path))
         else:
             raise SystemExit(f"unknown check {check}")
     print("e2e-fault-isolation: " + " ".join(results))

@@ -1015,7 +1015,7 @@ struct surface {
     struct { uint64_t seq, prev; struct box box; } commits[4];
     int preferred_scale;
     uint32_t fractional_scale;
-    bool mapped, pending_rejected, sent_transform, seen, scene_owned;
+    bool mapped, unmap_commit, pending_rejected, sent_transform, seen, scene_owned;
     struct xdg_toplevel *external_toplevel;
     struct {
         struct wl_signal client_commit, commit, map, unmap, destroy;

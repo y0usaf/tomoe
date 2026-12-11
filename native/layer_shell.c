@@ -68,7 +68,7 @@ static void role_commit(struct surface *surface) {
     struct layer_shell_surface *l = from_surface(surface);
     if (!l) return;
     struct layer_surface *ls = &l->base;
-    if (surface->mapped && !surface_has_buffer(surface)) {
+    if (surface->unmap_commit) {
         ls->configured = ls->initialized = ls->initial_commit = false;
         l->sent_count = 0;
         popups_destroy(ls);
