@@ -50,7 +50,6 @@ int tomoe_bus_wait(struct tomoe_bus *bus, uint64_t usec);
 int tomoe_bus_fd(const struct tomoe_bus *bus);
 int tomoe_bus_events(const struct tomoe_bus *bus);
 int tomoe_bus_flush(struct tomoe_bus *bus);
-const char *tomoe_bus_unique_name(const struct tomoe_bus *bus);
 
 int tomoe_bus_request_name(struct tomoe_bus *bus, const char *name);
 int tomoe_bus_add_match(struct tomoe_bus *bus, struct tomoe_bus_slot **slot,
@@ -69,8 +68,6 @@ void tomoe_bus_slot_unref(struct tomoe_bus_slot *slot);
 int tomoe_bus_emit_signal(struct tomoe_bus *bus, const char *path,
                           const char *interface, const char *member,
                           const char *signature, ...);
-int tomoe_bus_emit_properties_changed(struct tomoe_bus *bus, const char *path,
-                                      const char *interface, ...);
 int tomoe_bus_call(struct tomoe_bus *bus, const char *destination,
                    const char *path, const char *interface,
                    const char *member, const char *signature, ...);
@@ -116,11 +113,8 @@ int tomoe_message_append(struct tomoe_bus_message *message,
                          const char *signature, ...);
 const char *tomoe_message_sender(const struct tomoe_bus_message *message);
 const char *tomoe_message_path(const struct tomoe_bus_message *message);
-const char *tomoe_message_interface(const struct tomoe_bus_message *message);
-const char *tomoe_message_member(const struct tomoe_bus_message *message);
 const char *tomoe_message_error(const struct tomoe_bus_message *message);
 
 int tomoe_bus_name_is_valid(const char *name);
-int tomoe_bus_path_is_valid(const char *path);
 
 #endif

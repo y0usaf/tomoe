@@ -121,11 +121,6 @@ double loop_refresh_ms(struct tomoe *server) {
     return 1000.0 / refresh;
 }
 
-void loop_request_quit(struct tomoe *server) {
-    (void)server;
-    loop_state.quit = true;
-}
-
 void loop_request_fail(const char *reason) {
     if (loop_state.quit && loop_state.failed) return;
     loop_state.quit = true;

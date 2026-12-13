@@ -35,13 +35,11 @@ enum budget_kind {
 bool budget_set_limit(const char *name, uint64_t limit);
 uint64_t budget_limit(enum budget_kind kind);
 bool budget_admit(enum budget_kind kind, uint64_t amount);
-void budget_release(enum budget_kind kind, uint64_t amount);
 void budget_refuse(enum budget_kind kind);
 pv budget_report(void);
 
 void budget_hot_enter(const char *tag);
 void budget_hot_leave(void);
-bool budget_hot(void);
 uint64_t budget_hot_allocs(void);
 uint64_t budget_hot_allocs_all(void);
 

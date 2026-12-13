@@ -30,7 +30,6 @@ void pww_build_zero(struct pww_build *b, uint32_t size) {
     uint8_t *p = pww_alloc(b, size); if (p && size) memset(p, 0, size);
 }
 void pww_build_u32(struct pww_build *b, uint32_t v) { pww_build_bytes(b, &v, 4); }
-void pww_build_u64(struct pww_build *b, uint64_t v) { pww_build_bytes(b, &v, 8); }
 void pww_build_align(struct pww_build *b) { if (!b->fail) pww_build_zero(b, (8 - (b->off & 7)) & 7u); }
 
 void pww_pod_begin(struct pww_build *b, struct pww_frame *f) { f->off = b->off; pww_build_zero(b, 8); }
@@ -394,9 +393,6 @@ static int pww_parse_messages_limit(struct pww *w, pww_dispatch dispatch, void *
         w->in_len = rem;
     }
     return ret;
-}
-int pww_parse_messages(struct pww *w, pww_dispatch dispatch, void *data) {
-    return pww_parse_messages_limit(w, dispatch, data, 0, NULL);
 }
 int pww_recv_budget(struct pww *w, pww_dispatch dispatch, void *data, size_t max_msgs, size_t max_bytes) {
     size_t done = 0, total_bytes = 0;

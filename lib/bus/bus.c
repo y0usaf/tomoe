@@ -530,8 +530,6 @@ void tomoe_message_unref(struct tomoe_bus_message *m) {
 }
 const char *tomoe_message_sender(const struct tomoe_bus_message *m) { return m ? m->sender : NULL; }
 const char *tomoe_message_path(const struct tomoe_bus_message *m) { return m ? m->path : NULL; }
-const char *tomoe_message_interface(const struct tomoe_bus_message *m) { return m ? m->interface : NULL; }
-const char *tomoe_message_member(const struct tomoe_bus_message *m) { return m ? m->member : NULL; }
 const char *tomoe_message_error(const struct tomoe_bus_message *m) { return m ? m->error_name : NULL; }
 
 static int message_parse(struct tomoe_bus *bus, const uint8_t *data, size_t size, struct tomoe_bus_message **out) {
@@ -636,7 +634,6 @@ int tomoe_bus_fd(const struct tomoe_bus *bus) { return bus && !bus->closed ? bus
 int tomoe_bus_events(const struct tomoe_bus *bus) { return POLLIN | (bus && bus->output_start < bus->output.length ? POLLOUT : 0); }
 int tomoe_bus_flush(struct tomoe_bus *bus) { if (!bus || bus->closed) return -ENOTCONN; int r = bus_try_flush(bus); return r == -EAGAIN ? 0 : r; }
 int tomoe_bus_set_timeout(struct tomoe_bus *bus, uint64_t usec) { if (!bus) return -EINVAL; bus->timeout = usec; return 0; }
-const char *tomoe_bus_unique_name(const struct tomoe_bus *bus) { return bus ? bus->unique : NULL; }
 
 static const char *error_name_for(int err) {
     switch (-err) {
@@ -987,37 +984,6 @@ int tomoe_bus_emit_signal(struct tomoe_bus *bus, const char *path, const char *i
     free(m.body.data);
     return r;
 }
-int tomoe_bus_emit_properties_changed(struct tomoe_bus *bus, const char *path, const char *iface, ...) {
-    if (!bus || bus->closed) return -ENOTCONN;
-    struct tomoe_bus_slot *obj = NULL;
-    for (struct tomoe_bus_slot *s = bus->slots; s; s = s->next)
-        if (s->kind == BUS_SLOT_OBJECT && !strcmp(s->path, path) && !strcmp(s->interface, iface)) obj = s;
-    if (!obj) return -EINVAL;
-    struct tomoe_bus_message m;
-    message_init_out(&m, bus, BUS_TYPE_SIGNAL, NULL, path, "org.freedesktop.DBus.Properties", "PropertiesChanged");
-    int r = tomoe_message_append(&m, "s", iface);
-    if (r >= 0) r = tomoe_message_open_container(&m, 'a', "{sv}");
-    if (r >= 0) {
-        va_list ap; va_start(ap, iface);
-        const char *name = va_arg(ap, const char *);
-        if (!name) {
-            for (size_t i = 0; i < obj->property_count && r >= 0; i++)
-                if (obj->properties[i].changing) r = emit_property_entry(obj, &m, &obj->properties[i]);
-        } else {
-            for (; name && r >= 0; name = va_arg(ap, const char *)) {
-                const struct tomoe_bus_property *p = object_property(obj, name);
-                if (p && p->changing) r = emit_property_entry(obj, &m, p);
-            }
-        }
-        va_end(ap);
-    }
-    if (r >= 0) r = tomoe_message_close_container(&m);
-    if (r >= 0) r = tomoe_message_open_container(&m, 'a', "s");
-    if (r >= 0) r = tomoe_message_close_container(&m);
-    if (r >= 0) r = message_seal(bus, &m);
-    free(m.body.data);
-    return r;
-}
 int tomoe_bus_send(struct tomoe_bus *bus, struct tomoe_bus_message *m) {
     if (!m) return -EINVAL;
     struct tomoe_bus *target = bus ? bus : m->bus;
@@ -1177,17 +1143,6 @@ int tomoe_bus_name_is_valid(const char *name) {
         if (ch == '.') { if (empty) return 0; empty = 1; first = 0; continue; }
         if (!is_ident_char(ch, 1) || (!unique && first && ch >= '0' && ch <= '9')) return 0;
         empty = 0;
-    }
-    return !empty;
-}
-int tomoe_bus_path_is_valid(const char *path) {
-    if (!path || path[0] != '/') return 0;
-    if (!path[1]) return 1;
-    int empty = 1;
-    for (const char *c = path + 1; *c; c++) {
-        if (*c == '/') { if (empty) return 0; empty = 1; }
-        else if (!is_ident_char((unsigned char)*c, 0)) return 0;
-        else empty = 0;
     }
     return !empty;
 }

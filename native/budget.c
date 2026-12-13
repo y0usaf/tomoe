@@ -70,11 +70,6 @@ bool budget_admit(enum budget_kind kind, uint64_t amount) {
     return true;
 }
 
-void budget_release(enum budget_kind kind, uint64_t amount) {
-    struct budget *b = &budgets[kind];
-    b->used = amount > b->used ? 0 : b->used - amount;
-}
-
 void budget_refuse(enum budget_kind kind) {
     struct budget *b = &budgets[kind];
     b->refused++;
@@ -100,10 +95,6 @@ void budget_hot_enter(const char *tag) {
 
 void budget_hot_leave(void) {
     if (hot_depth > 0 && --hot_depth == 0) hot_tag = NULL;
-}
-
-bool budget_hot(void) {
-    return hot_depth > 0;
 }
 
 static void hot_violation(uintptr_t caller) {

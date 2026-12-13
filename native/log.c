@@ -284,10 +284,6 @@ static void catch_crashes(void) {
     for (size_t i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) sigaction(fatal[i], &action, NULL);
 }
 
-const char *tomoe_log_path(void) {
-    return log_fd >= 0 ? log_path : NULL;
-}
-
 void tomoe_log_open(const char *name, const char *backend) {
     const char *state = getenv("XDG_STATE_HOME");
     const char *home = getenv("HOME");

@@ -270,7 +270,6 @@ int tomoe_watch_descriptor(const struct file_watch *watch);
 int tomoe_watch_poll(struct file_watch *watch);
 long tomoe_watch_read(struct file_watch *watch, unsigned char *buffer, unsigned long limit);
 
-int tomoe_exec_supported(void);
 struct execution *tomoe_exec_start(const char *command, int *error);
 long tomoe_exec_read(struct execution *job, int which, void *buffer, size_t size);
 int tomoe_exec_poll(struct execution *job);

@@ -27,7 +27,6 @@ void tomoe_log_line(const char *line);
 void tomoe_log_open(const char *name, const char *backend);
 void tomoe_log_close(const char *reason);
 void tomoe_log_tend(void);
-const char *tomoe_log_path(void);
 const char *tomoe_data_dirs(void);
 
 struct box { int x, y, width, height; };

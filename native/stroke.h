@@ -417,12 +417,9 @@ _cairo_slope_compare_sgn (const cairo_slope_t *a, const cairo_slope_t *b)
     return cmp < 0 ? -1 : cmp > 0 ? 1 : 0;
 }
 
-cairo_status_t _cairo_hull_compute (cairo_pen_vertex_t *vertices, int *num_vertices);
 cairo_status_t _cairo_pen_init (cairo_pen_t *pen, double radius, double tolerance,
     const cairo_matrix_t *ctm);
 void _cairo_pen_fini (cairo_pen_t *pen);
-cairo_status_t _cairo_pen_init_copy (cairo_pen_t *pen, const cairo_pen_t *other);
-cairo_status_t _cairo_pen_add_points (cairo_pen_t *pen, cairo_point_t *point, int num_points);
 int _cairo_pen_vertices_needed (double tolerance, double radius, const cairo_matrix_t *matrix);
 void _cairo_pen_find_active_cw_vertices (const cairo_pen_t *pen, const cairo_slope_t *in,
     const cairo_slope_t *out, int *start, int *stop);
@@ -430,7 +427,6 @@ void _cairo_pen_find_active_ccw_vertices (const cairo_pen_t *pen, const cairo_sl
     const cairo_slope_t *out, int *start, int *stop);
 
 cairo_int_status_t __cairo_contour_add_point (cairo_contour_t *contour, const cairo_point_t *point);
-void __cairo_contour_remove_last_chain (cairo_contour_t *contour);
 void _cairo_contour_init (cairo_contour_t *contour, int direction);
 void _cairo_contour_fini (cairo_contour_t *contour);
 void _cairo_contour_reset (cairo_contour_t *contour);
@@ -455,13 +451,6 @@ static inline cairo_point_t *
 _cairo_contour_last_point (cairo_contour_t *c)
 {
     return &c->tail->points[c->tail->num_points - 1];
-}
-
-static inline void
-_cairo_contour_remove_last_point (cairo_contour_t *contour)
-{
-    if (contour->chain.num_points == 0) return;
-    if (--contour->tail->num_points == 0) __cairo_contour_remove_last_chain (contour);
 }
 
 static inline double cairo_matrix_compute_determinant (const cairo_matrix_t *m)
@@ -504,14 +493,11 @@ cairo_status_t _cairo_path_fixed_stroke_dashed_to_polygon (const cairo_path_fixe
     const cairo_matrix_t *ctm_inverse, double tolerance, cairo_polygon_t *polygon);
 
 void _cairo_boxes_init (cairo_boxes_t *boxes);
-void _cairo_boxes_init_for_array (cairo_boxes_t *boxes, cairo_box_t *array, int num_boxes);
 void _cairo_boxes_limit (cairo_boxes_t *boxes, const cairo_box_t *limits, int num_limits);
 void _cairo_boxes_get_extents (const cairo_box_t *boxes, int num_boxes, cairo_box_t *extents);
 cairo_bool_t _cairo_box_intersects_line_segment (const cairo_box_t *box, cairo_line_t *line);
 cairo_status_t _cairo_boxes_add (cairo_boxes_t *boxes, cairo_antialias_t antialias,
     const cairo_box_t *box);
-void _cairo_boxes_extents (const cairo_boxes_t *boxes, cairo_box_t *box);
-cairo_box_t *_cairo_boxes_to_array (const cairo_boxes_t *boxes, int *num_boxes);
 void _cairo_boxes_clear (cairo_boxes_t *boxes);
 void _cairo_boxes_fini (cairo_boxes_t *boxes);
 
@@ -528,12 +514,6 @@ cairo_int_status_t _cairo_path_fixed_stroke_rectilinear_to_boxes (const cairo_pa
     const cairo_stroke_style_t *style, const cairo_matrix_t *ctm,
     cairo_antialias_t antialias, cairo_boxes_t *boxes);
 
-void _cairo_traps_init (cairo_traps_t *traps);
-void _cairo_traps_clear (cairo_traps_t *traps);
-void _cairo_traps_fini (cairo_traps_t *traps);
-cairo_status_t _cairo_traps_status (cairo_traps_t *traps);
-cairo_status_t _cairo_traps_add_trap (cairo_traps_t *traps, cairo_fixed_t top,
-    cairo_fixed_t bottom, cairo_line_t *left, cairo_line_t *right);
 
 #define _cairo_combsort_newgap(gap) ((gap) < 13 ? 1 : (10 * (gap) / 13))
 #define CAIRO_COMBSORT_DECLARE(NAME, TYPE, CMP) \

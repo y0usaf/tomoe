@@ -995,7 +995,7 @@ int tomoe_present_ui_asset_ref(struct tomoe *s, uint64_t id) {
 }
 
 static bool backdrop_ready(const struct ui_asset *asset) {
-    return ui_asset_backdrop(asset, NULL, NULL) || ui_asset_shader(asset, NULL);
+    return ui_asset_shader(asset, NULL) != NULL;
 }
 
 static struct ui_asset *shown_backdrop(const struct ui_surface *surface) {
@@ -1723,14 +1723,8 @@ static bool op_paint(struct ui_surface *surface, const struct ui_op *op,
         dpath_fini(&path);
         return ok;
     }
-    case UI_OP_ASSET: {
-        struct ui_asset *asset = surface_asset(surface, op->u.asset.id);
-        if (asset)
-            return ui_asset_paint(asset, (uint32_t *)canvas->pixels, canvas->width,
-                canvas->height, (int)(canvas->stride / 4), op->x, op->y, op->width,
-                op->height, op->u.asset.tint != 0, op->rgba);
+    case UI_OP_ASSET:
         return true;
-    }
     case UI_OP_TEXT: {
         const struct ui_text *entry = op->u.text.text;
         struct fte_rect box = { clip->x1, clip->y1, clip->x2, clip->y2 };
@@ -2226,7 +2220,6 @@ static bool surface_paints(const struct tomoe *s, const struct ui_surface *surfa
     if (surface->canvas && surface->canvas->texture && surface->paints) return true;
     if (surface->trail_on && !shader_still(s, surface, now)) return true;
     struct ui_asset *shown = shown_backdrop(surface);
-    if (ui_asset_backdrop(shown, NULL, NULL)) return true;
     return ui_asset_shader(shown, NULL) && !shader_still(s, surface, now);
 }
 
@@ -2378,20 +2371,14 @@ void ui_render(struct output *o, struct frame *f, const struct presentation *pla
         if (surface->layer != layer) continue;
         if (surface->output[0] && (!screen_name || strcmp(surface->output, screen_name) != 0))
             continue;
-        struct texture *image = NULL;
         struct gfx_prog *shader = NULL;
-        int x = 0, y = 0;
         double epoch = 0.0;
-        if (surface->backdrop) {
-            struct ui_asset *shown = shown_backdrop(surface);
-            image = ui_asset_backdrop(shown, &x, &y);
-            shader = ui_asset_shader(shown, &epoch);
-        }
+        if (surface->backdrop)
+            shader = ui_asset_shader(shown_backdrop(surface), &epoch);
         int left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
         if (surface->blur >= 0 && st->blur_enabled)
             effect_blur(f, (struct fbox){ left, top, surface->width, surface->height },
                 surface->blur, st->blur_passes, st->blur_offset, st->blur_margin, 1);
-        if (image) draw_texture(f, image, left + x, top + y, NULL);
         if (shader || surface->trail_on) {
             if (now < 0.0) now = monotonic_seconds();
             if (!shader_still(o->server, surface, now)) {

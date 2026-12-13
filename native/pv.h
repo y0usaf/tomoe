@@ -43,11 +43,9 @@ struct pv_buf {
 };
 
 void pv_arena_reset(void);
-size_t pv_arena_bytes(void);
 void *pv_arena_alloc(size_t size);
 
 pv pv_nil(void);
-pv pv_t(void);
 pv pv_bool(bool value);
 pv pv_int(int64_t value);
 pv pv_uint(uint64_t value);
@@ -57,14 +55,12 @@ pv pv_cstring(const char *text);
 pv pv_keyword(const char *name);
 pv pv_read(const char *text, size_t length);
 pv pv_cons(pv car, pv cdr);
-void pv_set_cdr(pv cell, pv value);
 pv pv_list(int count, ...);
 pv pv_nreverse(pv list);
 
 bool pv_nilp(pv value);
 bool pv_consp(pv value);
 bool pv_intp(pv value);
-bool pv_doublep(pv value);
 bool pv_numberp(pv value);
 bool pv_stringp(pv value);
 bool pv_keywordp(pv value);
@@ -77,7 +73,6 @@ uint64_t pv_get_uint(pv value);
 double pv_get_double(pv value);
 const char *pv_get_string(pv value, size_t *length);
 const char *pv_symbol_name(pv value);
-pv pv_getf(pv plist, const char *keyword);
 bool pv_eq_keyword(pv value, const char *keyword);
 
 size_t pv_print(pv value, bool readably, char *buffer, size_t size);

@@ -1,4 +1,7 @@
+#define TOMOE_VK_SOURCES
 #include "internal.h"
+#include "policy_proto.h"
+#include "shader-vk.h"
 #include "ui.h"
 #include "ui-assets.h"
 
@@ -23,7 +26,6 @@ struct ui_asset {
     size_t references;
     int kind;
     bool scratch;
-    uint32_t width, height;
     struct gfx_prog *shader;
     char *shader_source;
     bool shader_waiting;
@@ -152,25 +154,110 @@ void ui_asset_shader_built(struct tomoe *s, uint64_t build, const void *spirv, s
     ui_backdrops_ready(s);
 }
 
+static bool spirv_valid(const unsigned char *bytes, size_t length) {
+    uint32_t magic;
+    if (length < 20 || (length & 3) || length > TPL_SHADER_SPIRV_MAX) return false;
+    memcpy(&magic, bytes, sizeof(magic));
+    return magic == 0x07230203u;
+}
+
+static uint64_t shader_fnv(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
+    return h;
+}
+
+static uint64_t shader_source_hash(const unsigned char *src, size_t len) {
+    uint64_t h = shader_fnv(UINT64_C(0xcbf29ce484222325), tomoe_vk_prelude,
+        sizeof(tomoe_vk_prelude) - 1);
+    h = shader_fnv(h, src, len);
+    return shader_fnv(h, tomoe_vk_main, sizeof(tomoe_vk_main) - 1);
+}
+
+static enum asset_status shader_finish_spirv(struct tomoe *s, struct ui_asset *asset,
+        const unsigned char *bytes, size_t length, uint64_t available) {
+    if (length > available) return ASSET_HARD;
+    if (!s->renderer || !gfx_spirv_shaders(s->renderer) || !spirv_valid(bytes, length))
+        return ASSET_MISSING;
+    asset->shader = gfx_user_shader(s->renderer, bytes, length);
+    if (!asset->shader) return ASSET_MISSING;
+    asset->epoch = shader_clock_now(s, animation_now());
+    asset->bytes = length;
+    return ASSET_OK;
+}
+
+static enum asset_status shader_try_precompiled(struct tomoe *s, struct ui_asset *asset,
+        const unsigned char *src, size_t len, uint64_t available) {
+    const char *dir = getenv("TOMOE_SHADER_SPV_DIR");
+    if (!dir || !*dir) {
+#ifdef TOMOE_SHADER_SPV_DIR
+        dir = TOMOE_SHADER_SPV_DIR;
+#else
+        dir = "";
+#endif
+    }
+    char path[PATH_MAX];
+    struct asset_data spv = {0};
+    if (*dir) {
+        int n = snprintf(path, sizeof(path), "%s/%016llx.spv", dir,
+            (unsigned long long)shader_source_hash(src, len));
+        if (n > 0 && (size_t)n < sizeof(path) &&
+                read_asset(path, TPL_SHADER_SPIRV_MAX, &spv) == ASSET_OK) {
+            enum asset_status st = shader_finish_spirv(s, asset, spv.bytes, spv.length, available);
+            free(spv.bytes);
+            if (st == ASSET_OK || st == ASSET_HARD) return st;
+        }
+    }
+    if (strcmp(asset->name, "glsl") != 0) {
+        size_t plen = strlen(asset->path);
+        if (plen > 5 && !strcmp(asset->path + plen - 5, ".glsl") && plen < sizeof(path)) {
+            memcpy(path, asset->path, plen - 5);
+            memcpy(path + plen - 5, ".spv", 5);
+            struct stat st_glsl, st_spv;
+            if (stat(asset->path, &st_glsl) == 0 && stat(path, &st_spv) == 0 &&
+                    st_spv.st_mtime >= st_glsl.st_mtime &&
+                    read_asset(path, TPL_SHADER_SPIRV_MAX, &spv) == ASSET_OK) {
+                enum asset_status st = shader_finish_spirv(s, asset, spv.bytes, spv.length, available);
+                free(spv.bytes);
+                if (st == ASSET_OK || st == ASSET_HARD) return st;
+            }
+        }
+    }
+    return ASSET_PENDING;
+}
+
 static enum asset_status shader_start(struct tomoe *s, struct ui_asset *asset,
         uint64_t available) {
     struct asset_data data = {0};
     enum asset_status status = ASSET_OK;
-    if (!strcmp(asset->name, "glsl")) {
+    bool glsl = !strcmp(asset->name, "glsl");
+    if (glsl) {
         data.length = strlen(asset->path);
         data.bytes = (unsigned char *)strdup(asset->path);
         if (!data.bytes) return ASSET_HARD;
     } else {
-        status = read_asset(asset->path, SHADER_FILE_LIMIT, &data);
+        status = read_asset(asset->path, TPL_SHADER_SPIRV_MAX, &data);
     }
     if (status != ASSET_OK) return status;
-    data.bytes[data.length] = '\0';
-    if (data.length > available) status = ASSET_HARD;
-    else if (!s->renderer || !gfx_spirv_shaders(s->renderer) ||
-            strlen((char *)data.bytes) != data.length) status = ASSET_MISSING;
-    if (status != ASSET_OK) {
+    if (!glsl && spirv_valid(data.bytes, data.length)) {
+        status = shader_finish_spirv(s, asset, data.bytes, data.length, available);
         free(data.bytes);
         return status;
+    }
+    if (data.length > SHADER_FILE_LIMIT || data.length > available) {
+        free(data.bytes);
+        return ASSET_HARD;
+    }
+    data.bytes[data.length] = '\0';
+    if (!s->renderer || !gfx_spirv_shaders(s->renderer) ||
+            strlen((char *)data.bytes) != data.length) {
+        free(data.bytes);
+        return ASSET_MISSING;
+    }
+    enum asset_status pre = shader_try_precompiled(s, asset, data.bytes, data.length, available);
+    if (pre != ASSET_PENDING) {
+        free(data.bytes);
+        return pre;
     }
     asset->shader_source = (char *)data.bytes;
     asset->shader_waiting = true;
@@ -230,8 +317,7 @@ uint64_t tomoe_ui_asset_load(struct tomoe *s, const char *owner,
 }
 
 uint64_t tomoe_ui_asset_size(struct tomoe *s, uint64_t id) {
-    struct ui_asset *asset = find_asset(s, id);
-    return asset ? ((uint64_t)asset->width << 32) | asset->height : UINT64_MAX;
+    return find_asset(s, id) ? 0 : UINT64_MAX;
 }
 
 struct ui_asset *ui_asset_acquire(struct tomoe *s, uint64_t id) {
@@ -245,11 +331,6 @@ struct ui_asset *ui_asset_retain(struct ui_asset *asset) {
     if (!asset || asset->references == SIZE_MAX) return NULL;
     asset->references++;
     return asset;
-}
-
-struct texture *ui_asset_backdrop(const struct ui_asset *asset, int *x, int *y) {
-    (void)asset; (void)x; (void)y;
-    return NULL;
 }
 
 struct gfx_prog *ui_asset_shader(const struct ui_asset *asset, double *epoch) {
@@ -280,14 +361,6 @@ void tomoe_ui_assets_discard(struct tomoe *s) {
         if (asset->scratch) { asset->scratch = false; ui_asset_release(asset); }
         asset = next;
     }
-}
-
-bool ui_asset_paint(struct ui_asset *asset, uint32_t *dst, int dst_width, int dst_height,
-        int dst_stride, double x, double y, double width, double height,
-        bool tint, uint32_t rgba) {
-    (void)asset; (void)dst; (void)dst_width; (void)dst_height; (void)dst_stride;
-    (void)x; (void)y; (void)width; (void)height; (void)tint; (void)rgba;
-    return true;
 }
 
 uint64_t ui_assets_count(struct tomoe *s) { return s && s->ui_assets ? s->ui_assets->count : 0; }

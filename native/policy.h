@@ -198,7 +198,6 @@ pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path, 
         const int crop[4]);
 pv resources_describe(struct tomoe *server, const char *kind);
 
-void loop_request_quit(struct tomoe *server);
 void loop_request_fail(const char *reason);
 
 #endif

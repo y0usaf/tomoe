@@ -41,10 +41,6 @@ void pv_arena_reset(void) {
     arena_total = 0;
 }
 
-size_t pv_arena_bytes(void) {
-    return arena_total;
-}
-
 void *pv_arena_alloc(size_t size) {
     size = (size + 15) & ~(size_t)15;
     if (!arena_head || arena_head->size - arena_head->used < size) {
@@ -76,7 +72,6 @@ static pv node(uint8_t tag) {
 }
 
 pv pv_nil(void) { return &nil_node; }
-pv pv_t(void) { return &t_node; }
 pv pv_bool(bool value) { return value ? &t_node : &nil_node; }
 
 pv pv_int(int64_t value) {
@@ -171,10 +166,6 @@ pv pv_cons(pv car, pv cdr) {
     return out;
 }
 
-void pv_set_cdr(pv cell, pv value) {
-    if (cell->tag == PV_CONS) cell->u.c.cdr = value;
-}
-
 pv pv_list(int count, ...) {
     pv items[64];
     int n = count > 64 ? 64 : count;
@@ -201,7 +192,6 @@ pv pv_nreverse(pv list) {
 bool pv_nilp(pv value) { return value->tag == PV_NIL; }
 bool pv_consp(pv value) { return value->tag == PV_CONS; }
 bool pv_intp(pv value) { return value->tag == PV_INT; }
-bool pv_doublep(pv value) { return value->tag == PV_DOUBLE; }
 bool pv_numberp(pv value) {
     return value->tag == PV_INT || value->tag == PV_DOUBLE ||
         (value->tag == PV_OPAQUE && value->number);
@@ -246,13 +236,6 @@ const char *pv_symbol_name(pv value) {
     if (value->tag == PV_KEYWORD || value->tag == PV_SYMBOL || value->tag == PV_T) return value->u.s;
     if (value->tag == PV_NIL) return "NIL";
     return "";
-}
-
-pv pv_getf(pv plist, const char *keyword) {
-    pv key = pv_keyword(keyword);
-    for (; plist->tag == PV_CONS && plist->u.c.cdr->tag == PV_CONS; plist = plist->u.c.cdr->u.c.cdr)
-        if (plist->u.c.car == key) return plist->u.c.cdr->u.c.car;
-    return &nil_node;
 }
 
 bool pv_eq_keyword(pv value, const char *keyword) {

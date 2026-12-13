@@ -44,9 +44,6 @@ void tomoe_trim_heap(void) {
     malloc_trim(0);
 }
 
-int tomoe_frames_waiting(struct tomoe *s) {
-    return s && s->renderer && render_frames_held(s->renderer);
-}
 static void wayland_log(const char *fmt, va_list args) {
     char line[512];
     vsnprintf(line, sizeof(line), fmt, args);

@@ -174,17 +174,6 @@ void dp_composite_mask(uint32_t *dst, int dst_stride, struct drect clip,
     const uint32_t *mask, int mask_stride, int mask_w, int mask_h,
     int mask_x, int mask_y, const struct dmatrix *matrix, double tx, double ty);
 
-enum {
-    DP_COMP_CLEAR, DP_COMP_SRC, DP_COMP_DST, DP_COMP_OVER, DP_COMP_DEST_OVER,
-    DP_COMP_IN, DP_COMP_DEST_IN, DP_COMP_OUT, DP_COMP_DEST_OUT, DP_COMP_ATOP,
-    DP_COMP_DEST_ATOP, DP_COMP_XOR, DP_COMP_ADD, DP_COMP_SATURATE,
-    DP_COMP_MULTIPLY, DP_COMP_SCREEN, DP_COMP_OVERLAY, DP_COMP_DARKEN,
-    DP_COMP_LIGHTEN, DP_COMP_COLOR_DODGE, DP_COMP_COLOR_BURN, DP_COMP_HARD_LIGHT,
-    DP_COMP_SOFT_LIGHT, DP_COMP_DIFFERENCE, DP_COMP_EXCLUSION, DP_COMP_HSL_HUE,
-    DP_COMP_HSL_SATURATION, DP_COMP_HSL_COLOR, DP_COMP_HSL_LUMINOSITY
-};
-
-uint32_t dp_composite(uint32_t dst, uint32_t src, unsigned mask, int op);
 uint32_t dp_lerp8x4(uint32_t src, uint8_t a, uint32_t dst);
 
 void dp_composite_over(uint32_t *dst, int stride, struct drect rect,

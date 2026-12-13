@@ -23,45 +23,6 @@ _cairo_boxes_init (cairo_boxes_t *boxes)
     boxes->is_pixel_aligned = TRUE;
 }
 
-void
-_cairo_boxes_init_from_rectangle (cairo_boxes_t *boxes,
-				  int x, int y, int w, int h)
-{
-    _cairo_boxes_init (boxes);
-
-    _cairo_box_from_integers (&boxes->chunks.base[0], x, y, w, h);
-    boxes->num_boxes = 1;
-}
-
-void
-_cairo_boxes_init_for_array (cairo_boxes_t *boxes,
-			     cairo_box_t *array,
-			     int num_boxes)
-{
-    int n;
-
-    boxes->status = CAIRO_STATUS_SUCCESS;
-    boxes->num_limits = 0;
-    boxes->num_boxes = num_boxes;
-
-    boxes->tail = &boxes->chunks;
-    boxes->chunks.next = NULL;
-    boxes->chunks.base = array;
-    boxes->chunks.size = num_boxes;
-    boxes->chunks.count = num_boxes;
-
-    for (n = 0; n < num_boxes; n++) {
-	if (! _cairo_fixed_is_integer (array[n].p1.x) ||
-	    ! _cairo_fixed_is_integer (array[n].p1.y) ||
-	    ! _cairo_fixed_is_integer (array[n].p2.x) ||
-	    ! _cairo_fixed_is_integer (array[n].p2.y))
-	{
-	    break;
-	}
-    }
-
-    boxes->is_pixel_aligned = n == num_boxes;
-}
 
 void
 _cairo_boxes_limit (cairo_boxes_t	*boxes,
@@ -224,37 +185,6 @@ _cairo_boxes_add (cairo_boxes_t *boxes,
     return boxes->status;
 }
 
-void
-_cairo_boxes_extents (const cairo_boxes_t *boxes,
-		      cairo_box_t *box)
-{
-    const struct _cairo_boxes_chunk *chunk;
-    cairo_box_t b;
-    int i;
-
-    if (boxes->num_boxes == 0) {
-	box->p1.x = box->p1.y = box->p2.x = box->p2.y = 0;
-	return;
-    }
-
-    b = boxes->chunks.base[0];
-    for (chunk = &boxes->chunks; chunk != NULL; chunk = chunk->next) {
-	for (i = 0; i < chunk->count; i++) {
-	    if (chunk->base[i].p1.x < b.p1.x)
-		b.p1.x = chunk->base[i].p1.x;
-
-	    if (chunk->base[i].p1.y < b.p1.y)
-		b.p1.y = chunk->base[i].p1.y;
-
-	    if (chunk->base[i].p2.x > b.p2.x)
-		b.p2.x = chunk->base[i].p2.x;
-
-	    if (chunk->base[i].p2.y > b.p2.y)
-		b.p2.y = chunk->base[i].p2.y;
-	}
-    }
-    *box = b;
-}
 
 void
 _cairo_boxes_clear (cairo_boxes_t *boxes)
@@ -276,30 +206,6 @@ _cairo_boxes_clear (cairo_boxes_t *boxes)
     boxes->is_pixel_aligned = TRUE;
 }
 
-cairo_box_t *
-_cairo_boxes_to_array (const cairo_boxes_t *boxes,
-		       int *num_boxes)
-{
-    const struct _cairo_boxes_chunk *chunk;
-    cairo_box_t *box;
-    int i, j;
-
-    *num_boxes = boxes->num_boxes;
-
-    box = _cairo_malloc_ab (boxes->num_boxes, sizeof (cairo_box_t));
-    if (box == NULL) {
-	_cairo_error_throw (CAIRO_STATUS_NO_MEMORY);
-	return NULL;
-    }
-
-    j = 0;
-    for (chunk = &boxes->chunks; chunk != NULL; chunk = chunk->next) {
-	for (i = 0; i < chunk->count; i++)
-	    box[j++] = chunk->base[i];
-    }
-
-    return box;
-}
 
 void
 _cairo_boxes_fini (cairo_boxes_t *boxes)
@@ -312,45 +218,3 @@ _cairo_boxes_fini (cairo_boxes_t *boxes)
     }
 }
 
-cairo_bool_t
-_cairo_boxes_for_each_box (cairo_boxes_t *boxes,
-			   cairo_bool_t (*func) (cairo_box_t *box, void *data),
-			   void *data)
-{
-    struct _cairo_boxes_chunk *chunk;
-    int i;
-
-    for (chunk = &boxes->chunks; chunk != NULL; chunk = chunk->next) {
-	for (i = 0; i < chunk->count; i++)
-	    if (! func (&chunk->base[i], data))
-		return FALSE;
-    }
-
-    return TRUE;
-}
-
-void
-_cairo_debug_print_boxes (FILE *stream, const cairo_boxes_t *boxes)
-{
-    const struct _cairo_boxes_chunk *chunk;
-    cairo_box_t extents;
-    int i;
-
-    _cairo_boxes_extents (boxes, &extents);
-    fprintf (stream, "boxes x %d: (%f, %f) x (%f, %f)\n",
-	     boxes->num_boxes,
-	     _cairo_fixed_to_double (extents.p1.x),
-	     _cairo_fixed_to_double (extents.p1.y),
-	     _cairo_fixed_to_double (extents.p2.x),
-	     _cairo_fixed_to_double (extents.p2.y));
-
-    for (chunk = &boxes->chunks; chunk != NULL; chunk = chunk->next) {
-	for (i = 0; i < chunk->count; i++) {
-	    fprintf (stderr, "  box[%d]: (%f, %f), (%f, %f)\n", i,
-		     _cairo_fixed_to_double (chunk->base[i].p1.x),
-		     _cairo_fixed_to_double (chunk->base[i].p1.y),
-		     _cairo_fixed_to_double (chunk->base[i].p2.x),
-		     _cairo_fixed_to_double (chunk->base[i].p2.y));
-	}
-    }
-}

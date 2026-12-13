@@ -1055,44 +1055,6 @@ void mainImage(out vec4 color, in vec2 p) {
     (:gone "Agent released · window closed")
     (t "Agent released")))
 
-(defun agent-overlay--pill (state snapshot palette look off-screen)
-  (let* ((supervised (getf state :supervised))
-         (mode-color (if supervised
-                         (or (getf look :supervised-color) "#ffb44c")
-                         (or (getf look :bg-color) (theme :accent palette))))
-         (plate (or (getf look :plate) (theme :base palette)))
-         (ink (or (getf look :ink) (theme :text palette)))
-         (muted (or (getf look :muted) (theme :subtext0 palette)))
-         (chip-bg (or (getf look :chip) (theme :surface1 palette)))
-         (danger (or (getf look :danger) (theme :error palette)))
-         (font (or (getf look :font) "sans"))
-         (radius (or (getf look :radius) 999))
-         (rim (or (getf look :rim-width) 2))
-         (win-label (agent-overlay--window-label snapshot (getf state :window 0)))
-         (act-label (agent-overlay--action-label state)))
-    (ui :row :padding rim :radius radius :background mode-color
-        :children
-        (list (ui :row :padding '(6 8 6 12) :gap 10 :align :center
-                  :radius (if (>= radius 900) 999 (max 0 (- radius rim)))
-                  :background plate
-                  :children
-                  (remove nil
-                          (list (ui :rect :width 8 :height 8 :radius 4 :background mode-color)
-                                (ui :text :text (if supervised "AGENT · SUPERVISED" "AGENT · BG")
-                                          :font font :size 12 :color mode-color)
-                                (ui :text :text win-label :font font :size 12 :color ink)
-                                (when off-screen
-                                  (ui :row :padding '(2 7 2 7) :radius 999 :background chip-bg
-                                      :children (list (ui :text :text "off-screen" :font font
-                                                                :size 11 :color muted))))
-                                (ui :row :padding '(2 8 2 8) :radius 999 :background chip-bg
-                                    :children (list (ui :text :text act-label :font font
-                                                              :size 11 :color muted)))
-                                (ui :row :padding '(3 10 3 10) :radius 999 :background danger
-                                    :on-click :agent-release
-                                    :children (list (ui :text :text "Stop" :font font
-                                                              :size 11 :color "#ffffff"))))))))))
-
 (defun agent-overlay--toast-pill (reason palette look)
   (let* ((plate (or (getf look :plate) (theme :base palette)))
          (ink (or (getf look :ink) (theme :text palette)))

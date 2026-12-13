@@ -343,7 +343,7 @@ struct lisp_runtime {
 
 extern struct lisp_runtime lisp;
 
-#define LISP_FIXNUM_MIN (-(int64_t)1 << 62)
+#define LISP_FIXNUM_MIN (-(int64_t)(UINT64_C(1) << 62))
 #define LISP_FIXNUM_MAX (((int64_t)1 << 62) - 1)
 #define MAKE_FIXNUM(x) ((((lisp_value)(uint64_t)(x)) << 1) | (lisp_value)1u)
 #define MAKE_CHAR(cp) ((((lisp_value)(uint32_t)(cp)) << 2) | (lisp_value)2u)

@@ -283,6 +283,7 @@ static void r_grow(struct req *r, size_t extra) {
 static void r_begin(struct req *r, uint8_t opcode) {
     r->len = 0;
     r_grow(r, 4);
+    if (!r->data) return;
     memset(r->data, 0, 4);
     r->data[0] = opcode;
     r->len = 4;

@@ -325,7 +325,6 @@ void pww_build_init(struct pww_build *b, uint8_t *data, uint32_t cap);
 void pww_build_bytes(struct pww_build *b, const void *data, uint32_t size);
 void pww_build_zero(struct pww_build *b, uint32_t size);
 void pww_build_u32(struct pww_build *b, uint32_t v);
-void pww_build_u64(struct pww_build *b, uint64_t v);
 void pww_build_align(struct pww_build *b);
 void pww_pod_begin(struct pww_build *b, struct pww_frame *f);
 void pww_pod_end(struct pww_build *b, struct pww_frame *f, uint32_t type);
@@ -380,7 +379,6 @@ int pww_send_message_fds(struct pww *w, uint32_t id, uint32_t opcode, struct pww
 int pww_message_send(struct pww *w, struct pww_build *b, struct pww_frame *root, uint32_t id, uint32_t opcode);
 int pww_send_nb(struct pww *w, uint32_t id, uint32_t opcode, struct pww_build *b);
 int pww_message_send_nb(struct pww *w, struct pww_build *b, struct pww_frame *root, uint32_t id, uint32_t opcode);
-int pww_parse_messages(struct pww *w, pww_dispatch dispatch, void *data);
 int pww_recv(struct pww *w, pww_dispatch dispatch, void *data);
 int pww_recv_budget(struct pww *w, pww_dispatch dispatch, void *data, size_t max_msgs, size_t max_bytes);
 

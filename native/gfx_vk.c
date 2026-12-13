@@ -2839,7 +2839,7 @@ struct gfx_prog *gfx_user_shader(struct render *r, const void *bytes, size_t len
     size_t words = length / 4; uint64_t hash = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < length; i++) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
     const uint32_t *src = bytes; uint32_t *code = malloc(length);
-    if (!code) return NULL;
+    if (!code || length < 20) { free(code); return NULL; }
     memcpy(code, src, 20); size_t out = 5;
     for (size_t at = 5; at < words;) {
         uint32_t c = src[at] >> 16, op = src[at] & 0xffff;

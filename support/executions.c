@@ -33,14 +33,6 @@
 extern char **environ;
 struct execution { int pidfd, out, err, status, code; pid_t pid; };
 
-int tomoe_exec_supported(void) {
-    int fd = pidfd_open(getpid(), 0);
-    if (fd < 0) return -errno;
-    int r = pidfd_send_signal(fd, 0, NULL, PIDFD_SIGNAL_PROCESS_GROUP), err = errno;
-    close(fd);
-    return r == 0 || err == ESRCH ? 1 : -err;
-}
-
 static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
 static void record_pid(struct execution *j) { pid_t p = pidfd_getpid(j->pidfd); j->pid = p > 0 ? p : 0; }
 static void kill_reap(pid_t child) { kill(child, SIGKILL); while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {} }

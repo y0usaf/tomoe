@@ -349,44 +349,6 @@ pause:
     *in_ptr = in; *in_avail_ptr = in_avail; *out_ptr = out; *out_avail_ptr = out_avail;
     return status;
 }
-static enum png_status png_inflate_run(const unsigned char *in, size_t in_len,
-        unsigned char **out, size_t *out_len, int raw, size_t limit) {
-    struct png_inflate *s = calloc(1, sizeof(*s));
-    size_t cap = in_len < 1024 ? 4096 : in_len * 4;
-    if (limit && cap > limit) cap = limit;
-    unsigned char *buf = malloc(cap);
-    size_t len = 0, in_rem = in_len;
-    const unsigned char *in_cur = in;
-    enum png_status err = PNG_HARD;
-    if (!s || !buf) goto fail;
-    s->adler = 1; s->state = raw ? INF_BLOCK : INF_HEAD; s->raw = raw;
-    if (raw) s->wsize = 32768;
-    for (;;) {
-        unsigned char *out_cur = buf + len; size_t out_rem = cap - len;
-        int res = png_inflate_step(s, &in_cur, &in_rem, &out_cur, &out_rem);
-        len = (size_t)(out_cur - buf);
-        if (res == INF_RES_END) { free(s); *out = buf; *out_len = len; return PNG_OK; }
-        if (res != INF_RES_OK || out_rem) { err = PNG_BAD; goto fail; }
-        if (limit && len >= limit) goto fail;
-        size_t ncap = cap * 2;
-        if (ncap < cap) goto fail;
-        if (limit && ncap > limit) ncap = limit;
-        unsigned char *grown = realloc(buf, ncap);
-        if (!grown) goto fail;
-        buf = grown; cap = ncap;
-    }
-fail:
-    free(s); free(buf); return err;
-}
-enum png_status tomoe_png_inflate(const unsigned char *in, size_t in_len, unsigned char **out, size_t *out_len) {
-    return png_inflate_run(in, in_len, out, out_len, 0, 0);
-}
-enum png_status tomoe_png_inflate_raw(const unsigned char *in, size_t in_len, unsigned char **out, size_t *out_len) {
-    return png_inflate_run(in, in_len, out, out_len, 1, 0);
-}
-enum png_status tomoe_png_inflate_raw_limit(const unsigned char *in, size_t in_len, unsigned char **out, size_t *out_len, size_t limit) {
-    return png_inflate_run(in, in_len, out, out_len, 1, limit);
-}
 
 enum {
     DEF_MIN_MATCH = 3, DEF_MAX_MATCH = 258, DEF_MIN_LOOKAHEAD = 262, DEF_LENGTH_CODES = 29,
@@ -1062,15 +1024,6 @@ static enum png_status decode(struct png_reader *p) {
         if (handle_chunk(p)) return PNG_BAD;
         if (p->mode & MODE_IEND) return PNG_OK;
     }
-}
-enum png_status tomoe_png_decode(const unsigned char *bytes, size_t length, struct png_image *image) {
-    struct png_reader r = { .bytes = bytes, .length = length, .output = OUT_ARGB32 };
-    enum png_status st = decode(&r); free(r.inflate); free(r.work);
-    if (st != PNG_OK) { free(r.pixels); return st; }
-    image->width = r.width; image->height = r.height; image->stride = r.stride; image->pixels = r.pixels;
-    image->format = r.output == OUT_RGB24 ? PNG_FORMAT_RGB24 : r.output == OUT_RGB96F ? PNG_FORMAT_RGB96F :
-        r.output == OUT_RGBA128F ? PNG_FORMAT_RGBA128F : PNG_FORMAT_ARGB32;
-    return PNG_OK;
 }
 enum png_status tomoe_png_geometry(const unsigned char *bytes, size_t length, struct png_geometry *geometry) {
     struct png_reader r = { .bytes = bytes, .length = length };
