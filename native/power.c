@@ -7,6 +7,47 @@ struct power {
     struct output *output;
 };
 
+struct power_off_name {
+    char name[64];
+    struct wl_list link;
+};
+
+static struct power_off_name *power_off_find(struct tomoe *s, const char *name) {
+    if (!s || !name || !*name) return NULL;
+    struct power_off_name *entry;
+    wl_list_for_each(entry, &s->power_off_names, link)
+        if (!strcmp(entry->name, name)) return entry;
+    return NULL;
+}
+
+static void power_remember(struct tomoe *s, const char *name, bool off) {
+    if (!s || !name || !*name) return;
+    struct power_off_name *entry = power_off_find(s, name);
+    if (off) {
+        if (entry) return;
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) return;
+        snprintf(entry->name, sizeof(entry->name), "%s", name);
+        wl_list_insert(&s->power_off_names, &entry->link);
+    } else if (entry) {
+        wl_list_remove(&entry->link);
+        free(entry);
+    }
+}
+
+bool power_remembered(struct tomoe *s, const char *name) {
+    return power_off_find(s, name) != NULL;
+}
+
+void power_finish(struct tomoe *s) {
+    if (!s) return;
+    struct power_off_name *entry, *next;
+    wl_list_for_each_safe(entry, next, &s->power_off_names, link) {
+        wl_list_remove(&entry->link);
+        free(entry);
+    }
+}
+
 static void power_detach(struct power *power) {
     if (!power) return;
     wl_resource_set_user_data(power->resource, NULL);
@@ -44,6 +85,7 @@ bool output_power(struct output *o, bool on) {
         }
         surfaces_fifo_frame(screen);
     }
+    power_remember(o->server, screen->name, !on);
     tomoe_log(LOG_DEBUG, "tomoe: output %s power %s", screen->name, on ? "on" : "off");
     send_mode(o);
     outputs_event(o->server);
@@ -52,21 +94,50 @@ bool output_power(struct output *o, bool on) {
 
 int tomoe_output_power(struct tomoe *s, const char *name, int mode) {
     if (!s || mode < 0 || mode > 2) return 0;
-    bool any = false, lit = false;
+    bool any = false, any_enabled = false, lit = false;
     struct output *o;
     wl_list_for_each(o, &s->outputs, link) {
         if (name && strcmp(o->screen->name, name)) continue;
         any = true;
-        lit |= !o->screen->power_off;
+        if (!name && o->screen->enabled) any_enabled = true;
     }
     if (!any) {
+        if (name && mode == 1) power_remember(s, name, false);
         tomoe_log(LOG_ERROR, "tomoe: no output named %s to power", name ? name : "(any)");
         return 0;
     }
+    wl_list_for_each(o, &s->outputs, link) {
+        if (name && strcmp(o->screen->name, name)) continue;
+        if (!name && any_enabled && !o->screen->enabled) continue;
+        lit |= !o->screen->power_off;
+    }
     bool on = mode == 2 ? !lit : mode == 1;
     bool ok = true;
-    wl_list_for_each(o, &s->outputs, link)
-        if (!name || !strcmp(o->screen->name, name)) ok &= output_power(o, on);
+    wl_list_for_each(o, &s->outputs, link) {
+        if (name && strcmp(o->screen->name, name)) continue;
+        if (!name && any_enabled && !o->screen->enabled) continue;
+        ok &= output_power(o, on);
+    }
+    if (on) {
+        if (name) {
+            power_remember(s, name, false);
+        } else {
+            struct power_off_name *entry, *next;
+            wl_list_for_each_safe(entry, next, &s->power_off_names, link) {
+                bool disabled = false;
+                wl_list_for_each(o, &s->outputs, link) {
+                    if (!strcmp(o->screen->name, entry->name) && !o->screen->enabled) {
+                        disabled = true;
+                        break;
+                    }
+                }
+                if (!disabled) {
+                    wl_list_remove(&entry->link);
+                    free(entry);
+                }
+            }
+        }
+    }
     return ok;
 }
 

@@ -205,6 +205,27 @@ void effect_shadow(struct frame *f, struct fbox geometry, double range, double r
     op_end(f->pass, &clip);
 }
 
+void effect_fill(struct frame *f, struct fbox geometry, double radius, uint32_t rgba,
+        float alpha) {
+    if (!(rgba & 0xff) || alpha <= 0.0f || geometry.width <= 0 || geometry.height <= 0) return;
+    struct fbox box = local_box(f, geometry);
+    double params[] = { 5, box.x, box.y, box.width, box.height, radius, rgba, alpha };
+    struct drawn drawn = record(f, NULL, box, params, sizeof(params) / sizeof(params[0]));
+    if (drawn.recorded) return;
+    struct op_clip clip;
+    if (!op_begin(f->pass, OP_RECT, drawn.covered, &clip)) return;
+    float c[4];
+    color(c, rgba);
+    float a = c[3] * alpha;
+    struct scene_quad scene = { .kind = SCENE_RECT, .shader_clip = radius > 0,
+        .blend = (radius > 0 || a < 1.0f) ? 1 : 0, .alpha = 1, .radius = (float)radius,
+        .size = { (float)box.width, (float)box.height },
+        .color = { c[0] * a, c[1] * a, c[2] * a, a } };
+    scene_geometry(f, box, NULL, box.x, box.y, &scene);
+    pass_scene(f->pass, &scene);
+    op_end(f->pass, &clip);
+}
+
 bool effect_texture(struct frame *f, const struct texture_options *options,
         struct fbox dst, struct fbox clip, double radius) {
     bool external, alpha;

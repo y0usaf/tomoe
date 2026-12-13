@@ -783,6 +783,10 @@ static bool output_state_enabled(const struct screen_update *state) {
         state->base.enabled : state->output->enabled;
 }
 
+static bool output_state_lit(const struct screen_update *state) {
+    return output_state_enabled(state) && !state->output->power_off;
+}
+
 static bool place_outputs(struct tomoe *s) {
     struct output_location *locations = NULL;
     size_t count = 0;
@@ -983,7 +987,7 @@ static bool test_rings(struct tomoe *s, struct screen_update *states, size_t cou
         struct ring *rings, bool implicit) {
     bool ok = true;
     for (size_t i = 0; ok && i < count; i++) {
-        if (!output_state_enabled(&states[i])) continue;
+        if (!output_state_lit(&states[i])) continue;
         int width, height;
         state_size(&states[i], &width, &height);
         struct buffer *buffer = ring_configure(s, &rings[i], states[i].output, width, height,
@@ -1011,14 +1015,18 @@ static const char *commit_outputs(struct tomoe *s,
     size_t enabled_count = 0;
     if (!rings) goto done;
     for (size_t i = 0; i < count; i++)
-        if (output_state_enabled(&states[i])) enabled_count++;
-    for (size_t i = 0; i < count; i++) strip_disabled_state(&states[i].base);
+        if (output_state_lit(&states[i])) enabled_count++;
+    for (size_t i = 0; i < count; i++) {
+        strip_disabled_state(&states[i].base);
+        if (!output_state_lit(&states[i]))
+            states[i].base.committed &= ~(SCREEN_BUFFER | SCREEN_WAIT);
+    }
     error = "Output configuration rejected by the backend; previous settings retained.";
     if (enabled_count && !test_rings(s, states, count, rings, false) &&
             !test_rings(s, states, count, rings, true)) goto done;
     error = "Cannot render the requested output configuration; previous settings retained.";
     for (size_t i = 0; i < count; i++) {
-        if (!output_state_enabled(&states[i])) continue;
+        if (!output_state_lit(&states[i])) continue;
         struct output *o;
         wl_list_for_each(o, &s->outputs, link) {
             if (o->screen != states[i].output) continue;

@@ -1691,7 +1691,12 @@ static void connector_add(struct kms *kms, struct drm_connector *info) {
         c->screen.height = preferred->height;
         c->screen.refresh = preferred->refresh;
     }
-    c->relight = kms->started;
+    if (power_remembered(kms->server, c->screen.name)) {
+        c->screen.power_off = true;
+        c->relight = false;
+    } else {
+        c->relight = kms->started;
+    }
     wl_list_insert(kms->connectors.prev, &c->link);
     tomoe_log(LOG_INFO, "tomoe: connector %s (%s)", c->screen.name, c->screen.description);
     if (log_verbosity >= LOG_INFO) log_kernel_state(c, "state before Tomoe");

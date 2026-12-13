@@ -143,6 +143,7 @@ struct tomoe *tomoe_create(const char *socket_name) {
     wl_list_init(&s->gammas);
     timing_init();
     wl_list_init(&s->powers);
+    wl_list_init(&s->power_off_names);
     wl_list_init(&s->tearings);
     wl_list_init(&s->activation_pending);
     wl_list_init(&s->libinput_fds);
@@ -255,6 +256,7 @@ void tomoe_destroy(struct tomoe *s) {
     headless_finish(s);
     nested_finish(s);
     kms_destroy(s);
+    power_finish(s);
     session_finish(s);
     keyboard_logical_finish(s);
     agent_unlease(s);

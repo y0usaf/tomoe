@@ -878,6 +878,12 @@ static pv ui_resolve(int argc, pv *argv) {
         pv stack_value = plist_get(declaration, "STACK");
         pv background = plist_get(declaration, "BACKGROUND");
         pv blur = plist_get(declaration, "BLUR");
+        pv radius = plist_get(declaration, "RADIUS");
+        pv fill = plist_get(declaration, "FILL");
+        pv border = plist_get(declaration, "BORDER");
+        pv shadow = plist_get(declaration, "SHADOW");
+        pv opacity = plist_get(declaration, "OPACITY");
+        pv motion = plist_get(declaration, "MOTION");
         pv attach_axes = plist_get(declaration, "ATTACH-AXES");
         if (pv_nilp(attach_axes)) attach_axes = pv_list(2, pv_keyword("X"), pv_keyword("Y"));
         bool slide = !pv_nilp(plist_get(declaration, "SLIDE")) || keyword_is(placement, "FOLLOW");
@@ -1044,7 +1050,7 @@ static pv ui_resolve(int argc, pv *argv) {
             for (size_t i = asset_count; i > 0; i--) assets = pv_cons(pv_uint(asset_ids[i - 1]), assets);
             pv blur_val = pv_nilp(blur) ? pv_nil() : pv_int((int64_t)round_value(scale * pv_get_double(blur)));
 
-            pv keys[20], vals[20];
+            pv keys[28], vals[28];
             int k = 0;
             keys[k] = pv_keyword("OWNER"); vals[k++] = pv_string(source.owner, strlen(source.owner));
             keys[k] = pv_keyword("SOURCE-ID"); vals[k++] = pv_uint(source.source_id);
@@ -1065,6 +1071,28 @@ static pv ui_resolve(int argc, pv *argv) {
             if (!pv_nilp(backdrop)) { keys[k] = pv_keyword("BACKDROP"); vals[k++] = backdrop; }
             if (!pv_nilp(shader_inputs)) { keys[k] = pv_keyword("SHADER-INPUTS"); vals[k++] = shader_inputs; }
             if (!pv_nilp(trail)) { keys[k] = pv_keyword("TRAIL"); vals[k++] = trail; }
+            double rad_px = pv_nilp(radius) ? 0.0 : scale * pv_get_double(radius);
+            if (rad_px > 0.0) { keys[k] = pv_keyword("RADIUS"); vals[k++] = pv_double(rad_px); }
+            if (!pv_nilp(fill)) { keys[k] = pv_keyword("FILL"); vals[k++] = fill; }
+            if (pv_consp(border)) {
+                pv bw = pv_double(scale * pv_get_double(plist_get(border, "WIDTH")));
+                pv bc = plist_get(border, "COLOR");
+                keys[k] = pv_keyword("BORDER");
+                vals[k++] = pv_list(4, pv_keyword("WIDTH"), bw, pv_keyword("COLOR"), bc);
+            }
+            if (!pv_nilp(shadow)) {
+                if (pv_consp(shadow)) {
+                    pv sr = pv_double(scale * pv_get_double(plist_get(shadow, "RANGE")));
+                    pv sc = plist_get(shadow, "COLOR");
+                    pv sp = plist_get(shadow, "POWER");
+                    keys[k] = pv_keyword("SHADOW");
+                    vals[k++] = pv_list(6, pv_keyword("RANGE"), sr, pv_keyword("COLOR"), sc, pv_keyword("POWER"), sp);
+                } else {
+                    keys[k] = pv_keyword("SHADOW"); vals[k++] = shadow;
+                }
+            }
+            if (!pv_nilp(opacity)) { keys[k] = pv_keyword("OPACITY"); vals[k++] = opacity; }
+            if (pv_consp(motion)) { keys[k] = pv_keyword("MOTION"); vals[k++] = motion; }
             pv plan = pv_nil();
             for (int i = k - 1; i >= 0; i--) { plan = pv_cons(vals[i], plan); plan = pv_cons(keys[i], plan); }
             plans[plan_count++] = plan;
@@ -1149,6 +1177,51 @@ static bool stage_surface(pv plan, const char **failed_owner, char *message, siz
                 !pv_nilp(plist_get(inputs, "OPAQUE"))))
             STAGE_FAILED("Cannot prepare the shader inputs of surface %s of %s.", name_text, owner ? owner : "");
     }
+    struct ui_chrome chrome = { .opacity = 1.0 };
+    pv ch_rad = plist_get(plan, "RADIUS");
+    if (!pv_nilp(ch_rad)) chrome.radius = pv_get_double(ch_rad);
+    pv ch_fill = plist_get(plan, "FILL");
+    if (!pv_nilp(ch_fill)) chrome.fill_rgba = (uint32_t)pv_get_uint(ch_fill);
+    pv ch_border = plist_get(plan, "BORDER");
+    if (pv_consp(ch_border)) {
+        chrome.border_width = pv_get_double(plist_get(ch_border, "WIDTH"));
+        chrome.border_rgba = (uint32_t)pv_get_uint(plist_get(ch_border, "COLOR"));
+    }
+    pv ch_shadow = plist_get(plan, "SHADOW");
+    if (!pv_nilp(ch_shadow)) {
+        if (pv_consp(ch_shadow)) {
+            chrome.shadow_range = pv_get_double(plist_get(ch_shadow, "RANGE"));
+            chrome.shadow_rgba = (uint32_t)pv_get_uint(plist_get(ch_shadow, "COLOR"));
+            chrome.shadow_power = pv_get_double(plist_get(ch_shadow, "POWER"));
+        } else {
+            chrome.shadow_default = true;
+        }
+    }
+    pv ch_opacity = plist_get(plan, "OPACITY");
+    if (!pv_nilp(ch_opacity)) chrome.opacity = pv_get_double(ch_opacity);
+    pv ch_motion = plist_get(plan, "MOTION");
+    if (pv_consp(ch_motion)) {
+        chrome.has_motion = true;
+        pv mk = plist_get(ch_motion, "KIND");
+        if (keyword_is(mk, "SPRING")) {
+            chrome.motion_kind = ANIMATION_SPRING;
+            chrome.motion_damping = pv_get_double(plist_get(ch_motion, "DAMPING-RATIO"));
+            chrome.motion_stiffness = pv_get_double(plist_get(ch_motion, "STIFFNESS"));
+            chrome.motion_epsilon = pv_get_double(plist_get(ch_motion, "EPSILON"));
+            chrome.motion_launch = pv_get_double(plist_get(ch_motion, "LAUNCH"));
+        } else if (keyword_is(mk, "EASE")) {
+            chrome.motion_kind = ANIMATION_EASE;
+            chrome.motion_duration_ms = (int)pv_get_int(plist_get(ch_motion, "DURATION-MS"));
+            pv mc = plist_get(ch_motion, "CURVE");
+            chrome.motion_curve = keyword_is(mc, "LINEAR") ? 0 :
+                keyword_is(mc, "EASE-OUT-QUAD") ? 1 :
+                keyword_is(mc, "EASE-OUT-EXPO") ? 3 : 2;
+        } else {
+            chrome.motion_kind = ANIMATION_OFF;
+        }
+    }
+    if (!tomoe_present_ui_chrome(ui_server, &chrome))
+        STAGE_FAILED("Cannot prepare chrome of surface %s of %s.", name_text, owner ? owner : "");
     if (status != 1) return true;
     if (!entry) STAGE_FAILED("Cannot prepare retained shell rendering: surface %s of %s has no resolved plan %llu.",
         name_text, owner ? owner : "", (unsigned long long)plan_id);

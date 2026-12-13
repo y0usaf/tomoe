@@ -690,6 +690,8 @@ void effect_border(struct frame *f, struct fbox geometry, double width, double r
     uint32_t rgba, float alpha);
 void effect_shadow(struct frame *f, struct fbox geometry, double range, double radius,
     uint32_t rgba, double power, float alpha);
+void effect_fill(struct frame *f, struct fbox geometry, double radius, uint32_t rgba,
+    float alpha);
 bool effect_texture(struct frame *f, const struct texture_options *options,
     struct fbox dst, struct fbox clip, double radius);
 void effect_cutout(struct frame *f, struct fbox dst, struct fbox clip, double radius);
@@ -1291,7 +1293,7 @@ struct tomoe {
     struct wl_list idle_notifications, idle_inhibitors;
     bool idle_inhibited;
     struct wl_list tearings;
-    struct wl_list gammas, decorations, powers;
+    struct wl_list gammas, decorations, powers, power_off_names;
     struct popup_grab *popup_grab;
     struct constraint *active_constraint;
     struct wl_list foreigns, foreign_managers, foreign_lists;
@@ -1668,6 +1670,8 @@ void profile_unref(struct profile *profile);
 uint16_t *profile_ramps(const struct profile *profile, const uint16_t *ramps, size_t size);
 bool power_listen(struct tomoe *s);
 bool output_power(struct output *o, bool on);
+bool power_remembered(struct tomoe *s, const char *name);
+void power_finish(struct tomoe *s);
 void power_output_gone(struct output *o);
 void outputs_event(struct tomoe *s);
 pv outputs_event_value(struct tomoe *s, const struct tomoe_event *event);

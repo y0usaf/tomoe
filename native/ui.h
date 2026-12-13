@@ -45,6 +45,22 @@ int tomoe_present_ui_backdrop(struct tomoe *s, uint64_t id, double fps, double i
 int tomoe_present_ui_shader_inputs(struct tomoe *s, const double *data, int data_count,
     const uint32_t *windows, int window_count, int clocked, double clock, double until,
     double reach, int opaque);
+struct ui_chrome {
+    double radius;
+    uint32_t fill_rgba;
+    double border_width;
+    uint32_t border_rgba;
+    double shadow_range;
+    double shadow_power;
+    uint32_t shadow_rgba;
+    bool shadow_default;
+    double opacity;
+    bool has_motion;
+    int motion_kind, motion_duration_ms, motion_curve;
+    double motion_damping, motion_stiffness, motion_epsilon, motion_launch;
+};
+
+int tomoe_present_ui_chrome(struct tomoe *s, const struct ui_chrome *chrome);
 int tomoe_present_ui_trail(struct tomoe *s, double cell, double life, int steps,
     uint32_t rgba, double fps, double idle);
 int tomoe_present_ui_asset(struct tomoe *s, uint64_t id,

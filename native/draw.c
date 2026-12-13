@@ -596,7 +596,7 @@ bool dp_stroke_mask(const struct dpath *path, double width, int cap, int join,
         .line_width = width, .line_cap = cap, .line_join = join, .miter_limit = miter_limit
     };
     cairo_matrix_t id = { 1, 0, 0, 1, 0, 0 };
-    if (antialias == PX_ANTIALIAS_GRAY) {
+    if (antialias == PX_ANTIALIAS_GRAY && _cairo_path_fixed_stroke_is_rectilinear(path)) {
         cairo_boxes_t boxes;
         _cairo_boxes_init(&boxes);
         cairo_box_t lim = { { clip.x0 * FIXED_ONE, clip.y0 * FIXED_ONE },

@@ -53,6 +53,10 @@ struct ui_surface {
     double from_x, from_y;
     double slide_x, slide_y;
     int offset_x, offset_y;
+    struct ui_chrome chrome;
+    struct animation_config motion_cfg;
+    struct animation fade;
+    float alpha;
     uint64_t bytes;
     uint64_t content_seq;
     struct { uint64_t seq, prev; struct box box; } commits[UI_CONTENT_HISTORY];
@@ -210,6 +214,7 @@ struct ui_canvas {
 
 static struct ui_text *ui_text_buckets[UI_TEXT_BUCKETS];
 static struct ui_text *ui_text_head;
+static struct ui_text *ui_text_tail;
 static size_t ui_text_count;
 static uint64_t ui_text_builds, ui_text_hits;
 static uint64_t ui_commits, ui_updates, ui_upload_bytes, ui_redraws;
@@ -245,9 +250,11 @@ static void text_touch(struct ui_text *entry) {
     if (entry == ui_text_head) return;
     if (entry->newer) entry->newer->older = entry->older;
     if (entry->older) entry->older->newer = entry->newer;
+    else if (ui_text_tail == entry) ui_text_tail = entry->newer;
     entry->newer = NULL;
     entry->older = ui_text_head;
     if (ui_text_head) ui_text_head->newer = entry;
+    else ui_text_tail = entry;
     ui_text_head = entry;
 }
 
@@ -266,13 +273,14 @@ static void text_unlink(struct ui_text *entry) {
     if (entry->newer) entry->newer->older = entry->older;
     else ui_text_head = entry->older;
     if (entry->older) entry->older->newer = entry->newer;
+    else ui_text_tail = entry->newer;
     entry->newer = entry->older = NULL;
     ui_text_count--;
 }
 
 static bool text_evict(void) {
-    struct ui_text *entry = ui_text_head;
-    while (entry && entry->references > 1) entry = entry->older;
+    struct ui_text *entry = ui_text_tail;
+    while (entry && entry->references > 1) entry = entry->newer;
     if (!entry) return false;
     text_unlink(entry);
     ui_text_release(entry);
@@ -653,6 +661,8 @@ static struct ui_surface *new_surface(struct tomoe *s, const char *owner,
     surface->attach = attach;
     surface->attach_axes = attach_axes;
     surface->blur = blur;
+    surface->chrome.opacity = 1.0;
+    surface->alpha = 1.0f;
     surface->bytes = bytes;
     surface->building = true;
     surface->clip_set = true;
@@ -1042,6 +1052,52 @@ int tomoe_present_ui_shader_inputs(struct tomoe *s, const double *data, int data
     surface->shader_until = until;
     surface->shader_reach = reach;
     surface->shader_opaque = opaque != 0;
+    return 1;
+}
+
+int tomoe_present_ui_chrome(struct tomoe *s, const struct ui_chrome *chrome) {
+    struct ui_set *set = s && s->presentation ? s->presentation->ui : NULL;
+    if (!set || !set->count || !chrome) return 0;
+    if (!isfinite(chrome->radius) || chrome->radius < 0 || chrome->radius > UI_MAX_DIMENSION ||
+            !isfinite(chrome->border_width) || chrome->border_width < 0 ||
+            chrome->border_width > UI_MAX_DIMENSION ||
+            !isfinite(chrome->shadow_range) || chrome->shadow_range < 0 ||
+            chrome->shadow_range > UI_MAX_DIMENSION ||
+            !isfinite(chrome->shadow_power) || chrome->shadow_power < 0 ||
+            !isfinite(chrome->opacity) || chrome->opacity < 0 || chrome->opacity > 1)
+        return 0;
+    struct ui_surface *surface = set->surfaces[set->count - 1];
+    double prev_opacity = surface->chrome.opacity;
+    surface->chrome = *chrome;
+    if (chrome->has_motion) {
+        surface->motion_cfg = (struct animation_config){
+            .kind = chrome->motion_kind,
+            .duration_ms = chrome->motion_duration_ms,
+            .curve = chrome->motion_curve,
+            .damping_ratio = chrome->motion_damping,
+            .stiffness = chrome->motion_stiffness,
+            .epsilon = chrome->motion_epsilon,
+            .launch = chrome->motion_launch,
+        };
+    } else {
+        surface->motion_cfg = (struct animation_config){ 0 };
+    }
+    if (surface->complete && fabs(prev_opacity - chrome->opacity) > 1e-4) {
+        const struct animation_config *cfg = chrome->has_motion ? &surface->motion_cfg :
+            &s->settings.window_open;
+        if (cfg->kind != ANIMATION_OFF) {
+            double at = animation_handoff(&surface->fade);
+            double cur = surface->fade.active ? animation_at(&surface->fade, at) : prev_opacity;
+            double vel = surface->fade.active ? animation_velocity(&surface->fade, at) : 0;
+            animation_start_from(&surface->fade, cfg, cur, chrome->opacity, at, vel);
+            surface->alpha = (float)cur;
+        } else {
+            surface->fade.active = false;
+            surface->alpha = (float)chrome->opacity;
+        }
+    } else if (!surface->fade.active) {
+        surface->alpha = (float)chrome->opacity;
+    }
     return 1;
 }
 
@@ -1838,31 +1894,38 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
     struct region damage;
     region_init(&damage);
     bool full = !surface->canvas || !surface->canvas->texture ||
+        !surface->canvas->pixels ||
         surface->canvas->width != surface->width ||
         surface->canvas->height != surface->height;
     if (full) {
         uint64_t bytes = surface->bytes;
         size_t stride = canvas_stride(surface->width);
-        canvas_unref(surface->canvas);
-        surface->canvas = canvas_create(surface->width, surface->height, stride, bytes);
-        if (!surface->canvas) {
-            region_fini(&damage);
-            return false;
+        if (!surface->canvas || surface->canvas->width != surface->width ||
+                surface->canvas->height != surface->height || !surface->canvas->texture) {
+            canvas_unref(surface->canvas);
+            surface->canvas = canvas_create(surface->width, surface->height, stride, bytes);
+            if (!surface->canvas) {
+                region_fini(&damage);
+                return false;
+            }
         }
         ops_free(surface->ops, surface->op_count);
         surface->ops = NULL;
         surface->op_count = 0;
         region_init_rect(&damage, 0, 0, (uint32_t)surface->width,
             (uint32_t)surface->height);
-    } else if (surface->op_count != surface->build_count) {
-        region_init_rect(&damage, 0, 0, (uint32_t)surface->width,
-            (uint32_t)surface->height);
     } else {
-        for (size_t i = 0; i < surface->build_count; i++) {
+        size_t shared = surface->op_count < surface->build_count ?
+            surface->op_count : surface->build_count;
+        for (size_t i = 0; i < shared; i++) {
             if (op_same(&surface->ops[i], &surface->build[i])) continue;
             damage_rect(&damage, &surface->ops[i], surface->width, surface->height);
             damage_rect(&damage, &surface->build[i], surface->width, surface->height);
         }
+        for (size_t i = shared; i < surface->op_count; i++)
+            damage_rect(&damage, &surface->ops[i], surface->width, surface->height);
+        for (size_t i = shared; i < surface->build_count; i++)
+            damage_rect(&damage, &surface->build[i], surface->width, surface->height);
     }
     bool ok = true;
     if (region_not_empty(&damage)) {
@@ -1874,7 +1937,7 @@ static bool surface_commit(struct tomoe *s, struct ui_surface *surface) {
         }
         if (full) ui_redraws++;
         if (surface->canvas && surface->canvas->pixels &&
-                surface->canvas->bytes > (UINT64_C(2) * 1024 * 1024)) {
+                surface->canvas->bytes > (UINT64_C(512) * 1024)) {
             free(surface->canvas->pixels);
             surface->canvas->pixels = NULL;
         }
@@ -2017,28 +2080,57 @@ bool ui_prepare(struct tomoe *s) {
 }
 
 static void slide_from(struct tomoe *s, const struct ui_set *old, struct ui_set *set) {
-    for (size_t i = 0; set && old && i < set->count; i++) {
+    for (size_t i = 0; set && i < set->count; i++) {
         struct ui_surface *surface = set->surfaces[i];
-        for (size_t j = 0; surface->slide && j < old->count; j++) {
-            struct ui_surface *was = old->surfaces[j];
-            if (was == surface ||
-                    !same_declaration(was, surface->owner, surface->name, surface->output)) continue;
+        struct ui_surface *was = NULL;
+        for (size_t j = 0; old && j < old->count; j++) {
+            if (old->surfaces[j] == surface ||
+                    !same_declaration(old->surfaces[j], surface->owner, surface->name, surface->output))
+                continue;
+            was = old->surfaces[j];
+            break;
+        }
+        if (was && surface->slide) {
             if (was->x == surface->x && was->y == surface->y) {
                 surface->move = was->move;
                 surface->from_x = was->from_x; surface->from_y = was->from_y;
                 surface->offset_x = was->offset_x; surface->offset_y = was->offset_y;
-                break;
+            } else {
+                double at = animation_handoff(&was->move);
+                double progress = animation_at(&was->move, at);
+                double speed = animation_velocity(&was->move, at);
+                const struct animation_config *cfg = surface->chrome.has_motion ?
+                    &surface->motion_cfg : &s->settings.window_move;
+                surface->from_x = was->from_x * progress + was->x - surface->x;
+                surface->from_y = was->from_y * progress + was->y - surface->y;
+                surface->offset_x = (int)round(surface->from_x);
+                surface->offset_y = (int)round(surface->from_y);
+                animation_start_from(&surface->move, cfg, 1, 0, at, speed);
+                if (surface->from_x == 0 && surface->from_y == 0) surface->move.active = false;
             }
-            double at = animation_handoff(&was->move);
-            double progress = animation_at(&was->move, at);
-            double speed = animation_velocity(&was->move, at);
-            surface->from_x = was->from_x * progress + was->x - surface->x;
-            surface->from_y = was->from_y * progress + was->y - surface->y;
-            surface->offset_x = (int)round(surface->from_x);
-            surface->offset_y = (int)round(surface->from_y);
-            animation_start_from(&surface->move, &s->settings.window_move, 1, 0, at, speed);
-            if (surface->from_x == 0 && surface->from_y == 0) surface->move.active = false;
-            break;
+        }
+        if (was) {
+            if (fabs(was->chrome.opacity - surface->chrome.opacity) > 1e-4) {
+                const struct animation_config *cfg = surface->chrome.has_motion ?
+                    &surface->motion_cfg : &s->settings.window_open;
+                if (cfg->kind != ANIMATION_OFF) {
+                    double at = animation_handoff(&was->fade);
+                    double cur = was->fade.active ? animation_at(&was->fade, at) : was->alpha;
+                    double vel = was->fade.active ? animation_velocity(&was->fade, at) : 0;
+                    animation_start_from(&surface->fade, cfg, cur, surface->chrome.opacity, at, vel);
+                    surface->alpha = (float)cur;
+                } else {
+                    surface->fade.active = false;
+                    surface->alpha = (float)surface->chrome.opacity;
+                }
+            } else if (was->fade.active) {
+                surface->fade = was->fade;
+                surface->alpha = was->alpha;
+            }
+        } else if (surface->chrome.has_motion && surface->motion_cfg.kind != ANIMATION_OFF &&
+                surface->chrome.opacity > 0) {
+            animation_start(&surface->fade, &surface->motion_cfg, 0.0, surface->chrome.opacity, 0.0);
+            surface->alpha = 0.0f;
         }
         if (surface->attach_axes & 1) surface->from_x = 0;
         if (surface->attach_axes & 2) surface->from_y = 0;
@@ -2087,7 +2179,15 @@ bool ui_animate_step(struct tomoe *s, double now) {
         if (!(surface->attach_axes & 2)) attached_y = 0;
         surface->offset_x = (int)lround(surface->slide_x + attached_x);
         surface->offset_y = (int)lround(surface->slide_y + attached_y);
-        moved |= pending || surface->move.active || attached_x != 0 || attached_y != 0;
+        bool fade_pending = surface->fade.active;
+        if (fade_pending) {
+            double a = animation_advance(&surface->fade, now, &s->animation);
+            if (a < 0.0) a = 0.0;
+            if (a > 1.0) a = 1.0;
+            surface->alpha = (float)a;
+        }
+        moved |= pending || surface->move.active || fade_pending || surface->fade.active ||
+            attached_x != 0 || attached_y != 0;
     }
     return moved;
 }
@@ -2216,7 +2316,12 @@ bool ui_hit_at(struct tomoe *s, double x, double y, struct ui_hit *out) {
 
 static bool surface_paints(const struct tomoe *s, const struct ui_surface *surface,
         double now) {
+    if (surface->alpha <= 0.0f) return false;
     if (s->settings.blur_enabled && surface->blur >= 0) return true;
+    if ((surface->chrome.fill_rgba & 0xff) ||
+            (surface->chrome.border_width > 0 && (surface->chrome.border_rgba & 0xff)) ||
+            surface->chrome.shadow_default || surface->chrome.shadow_range > 0)
+        return true;
     if (surface->canvas && surface->canvas->texture && surface->paints) return true;
     if (surface->trail_on && !shader_still(s, surface, now)) return true;
     struct ui_asset *shown = shown_backdrop(surface);
@@ -2303,7 +2408,8 @@ static void schedule_step(struct output *o, double due, double now) {
 }
 
 static void draw_texture(struct frame *f, struct texture *texture, int x, int y,
-        const struct ui_surface *surface) {
+        const struct ui_surface *surface, float alpha) {
+    if (alpha <= 0.0f) return;
     struct box bounds = { .x = 0, .y = 0, .width = f->width, .height = f->height };
     struct box source = { .x = x - f->x, .y = y - f->y,
         .width = (int)texture->width, .height = (int)texture->height };
@@ -2319,6 +2425,7 @@ static void draw_texture(struct frame *f, struct texture *texture, int x, int y,
     pass_add_texture(f->pass, &(struct texture_options){
         .texture = texture, .src_box = source_box,
         .dst_box = destination, .transform = f->transform,
+        .alpha = alpha < 1.0f ? &alpha : NULL,
         .filter_mode = FILTER_BILINEAR,
         .blend_mode = BLEND_PREMULTIPLIED,
         .ui = surface, .content_seq = surface ? surface->content_seq : 0 });
@@ -2375,10 +2482,23 @@ void ui_render(struct output *o, struct frame *f, const struct presentation *pla
         double epoch = 0.0;
         if (surface->backdrop)
             shader = ui_asset_shader(shown_backdrop(surface), &epoch);
+        float alpha = surface->alpha;
+        if (alpha <= 0.0f) continue;
         int left = surface->x + surface->offset_x, top = surface->y + surface->offset_y;
+        struct fbox surf_box = { left, top, surface->width, surface->height };
+        double radius = surface->chrome.radius;
+        if (surface->chrome.shadow_default && st->shadow_range > 0)
+            effect_shadow(f, surf_box, st->shadow_range, radius, st->shadow_color,
+                st->shadow_power, alpha);
+        else if (surface->chrome.shadow_range > 0 && (surface->chrome.shadow_rgba & 0xff))
+            effect_shadow(f, surf_box, surface->chrome.shadow_range, radius,
+                surface->chrome.shadow_rgba,
+                surface->chrome.shadow_power > 0 ? surface->chrome.shadow_power : 3.0, alpha);
         if (surface->blur >= 0 && st->blur_enabled)
-            effect_blur(f, (struct fbox){ left, top, surface->width, surface->height },
-                surface->blur, st->blur_passes, st->blur_offset, st->blur_margin, 1);
+            effect_blur(f, surf_box, surface->blur > 0 ? surface->blur : radius,
+                st->blur_passes, st->blur_offset, st->blur_margin, alpha);
+        if (surface->chrome.fill_rgba & 0xff)
+            effect_fill(f, surf_box, radius, surface->chrome.fill_rgba, alpha);
         if (shader || surface->trail_on) {
             if (now < 0.0) now = monotonic_seconds();
             if (!shader_still(o->server, surface, now)) {
@@ -2436,7 +2556,10 @@ void ui_render(struct output *o, struct frame *f, const struct presentation *pla
             }
         }
         if (surface->canvas && surface->canvas->texture)
-            draw_texture(f, surface->canvas->texture, left, top, surface);
+            draw_texture(f, surface->canvas->texture, left, top, surface, alpha);
+        if (surface->chrome.border_width > 0 && (surface->chrome.border_rgba & 0xff))
+            effect_border(f, surf_box, surface->chrome.border_width, radius,
+                surface->chrome.border_rgba, alpha);
     }
 }
 

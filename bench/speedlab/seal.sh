@@ -24,7 +24,7 @@ mount --make-rprivate /
 mkdir -p "$root"
 mount -t tmpfs -o mode=0755 speedlab "$root"
 mkdir -p "$root"/{nix,proc,sys,dev,etc,tmp,run,var/tmp,var/cache,bin,usr/bin,"${home#/}"}
-mount --rbind -o ro=recursive /nix "$root/nix"
+if [[ -d /nix/store ]]; then mount --rbind -o ro=recursive /nix "$root/nix"; elif [[ -d /luin/nix/nix/store ]]; then mount --rbind -o ro=recursive /luin/nix/nix "$root/nix"; fi
 mount --rbind -o ro=recursive /sys "$root/sys"
 mount -t proc proc "$root/proc"
 
