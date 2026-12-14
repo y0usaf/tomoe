@@ -1,4 +1,5 @@
 #include "gfx.h"
+#include <sys/mman.h>
 
 #define BLUR_CHAINS 24
 #define FROST_CHAINS 8
@@ -32,6 +33,14 @@ struct result {
     bool allocated, dead;
 };
 
+#define TRAIL_STEPS_MAX 8
+#define TRAIL_CELLS_MAX (1u << 20)
+
+struct trail_storage {
+    struct trail_cell cells[TRAIL_CELLS_MAX];
+    uint8_t seen[(TRAIL_CELLS_MAX + 7) / 8];
+};
+
 struct effects {
     struct chain chains[BLUR_CHAINS];
     struct result results[BLUR_RESULTS];
@@ -42,12 +51,7 @@ struct effects {
     uint64_t stamp, blurs, reused, frost_stamp, frost_done, beneath_done;
     struct box beneath_need;
     int64_t scratch_used, glass_used;
-    struct {
-        uint8_t *seen;
-        size_t seen_bytes;
-        struct trail_cell *cells;
-        size_t capacity;
-    } trail;
+    struct trail_storage *trail;
 };
 
 static void to_buffer(struct frame *f, double x, double y, double *bx, double *by) {
@@ -1160,11 +1164,6 @@ bool effect_glass(struct frame *f, struct gfx_prog *p, struct texture *map, stru
     return ok;
 }
 
-#define TRAIL_STEPS_MAX 8
-#define TRAIL_CELLS_MAX (1u << 20)
-#define TRAIL_CELLS_INIT 256
-#define TRAIL_CELLS_RESERVE 512
-
 bool effects_create(struct tomoe *s) {
     s->effects = calloc(1, sizeof(*s->effects));
     return s->effects != NULL;
@@ -1173,13 +1172,14 @@ bool effects_create(struct tomoe *s) {
 bool effects_admit_trail(struct tomoe *s) {
     struct effects *e = s->effects;
     if (!e) return false;
-    if (e->trail.cells) return true;
-    e->trail.cells = calloc(TRAIL_CELLS_INIT, sizeof(*e->trail.cells));
-    if (!e->trail.cells) {
+    if (e->trail) return true;
+    void *trail = mmap(NULL, sizeof(*e->trail), PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (trail == MAP_FAILED) {
         tomoe_log(LOG_ERROR, "tomoe: no memory for the trail's cells");
         return false;
     }
-    e->trail.capacity = TRAIL_CELLS_INIT;
+    e->trail = trail;
     return true;
 }
 
@@ -1222,56 +1222,12 @@ static uint64_t mix_cell(uint64_t hash, uint64_t value) {
     return (hash ^ value) * 0x100000001b3ull;
 }
 
-static bool trail_grid(struct effects *e, size_t cells) {
-    size_t need = (cells + 7) >> 3;
-    if (need <= e->trail.seen_bytes) return true;
-    size_t want = e->trail.seen_bytes ? e->trail.seen_bytes : 128;
-    while (want < need) want *= 2;
-    uint8_t *seen = realloc(e->trail.seen, want);
-    if (!seen) return false;
-    e->trail.seen = seen;
-    e->trail.seen_bytes = want;
-    return true;
-}
-
-static bool trail_room(struct effects *e, size_t cells) {
-    if (cells <= e->trail.capacity) return true;
-    if (cells > TRAIL_CELLS_MAX) return false;
-    size_t want = e->trail.capacity ? e->trail.capacity : TRAIL_CELLS_INIT;
-    while (want < cells) want *= 2;
-    struct trail_cell *grown = realloc(e->trail.cells, want * sizeof(*grown));
-    if (!grown) return false;
-    e->trail.cells = grown;
-    e->trail.capacity = want;
-    return true;
-}
-
-bool effects_trail_reserve(struct tomoe *s, double cell) {
-    struct effects *e = s ? s->effects : NULL;
-    if (!e) return false;
-    if (cell < 1) cell = 1;
-    if (cell > 256) cell = 256;
-    size_t grid = 0;
-    struct output *o;
-    wl_list_for_each(o, &s->outputs, link) {
-        int width = o->ring.width ? o->ring.width : o->screen->width;
-        int height = o->ring.height ? o->ring.height : o->screen->height;
-        if (width <= 0 || height <= 0) continue;
-        size_t cells = ((size_t)((double)width / cell) + 3) * ((size_t)((double)height / cell) + 3);
-        if (cells > grid) grid = cells;
-    }
-    if (!grid) return false;
-    if (grid > TRAIL_CELLS_MAX) grid = TRAIL_CELLS_MAX;
-    if (!trail_grid(e, grid)) return false;
-    return trail_room(e, grid < TRAIL_CELLS_RESERVE ? grid : TRAIL_CELLS_RESERVE);
-}
-
 void effect_trail(struct frame *f, struct fbox area, const struct trail_style *style) {
     struct tomoe *s = f->server;
     if (!f->pass || !s || s->pointer_trail_count <= 0) return;
     int count = s->pointer_trail_count;
-    if (!effects_admit_trail(s)) return;
-    struct effects *e = s->effects;
+    struct trail_storage *trail = s->effects ? s->effects->trail : NULL;
+    if (!trail) return;
     double cell = style->cell < 1 ? 1 : style->cell > 256 ? 256 : style->cell;
     double life = style->life > 0 ? style->life : 1;
     int steps = style->steps < 1 ? 1 : style->steps > TRAIL_STEPS_MAX ? TRAIL_STEPS_MAX : style->steps;
@@ -1310,13 +1266,12 @@ void effect_trail(struct frame *f, struct fbox area, const struct trail_style *s
     int gx1 = (int)floor((right - 1e-6) / cell), gy1 = (int)floor((bottom - 1e-6) / cell);
     size_t gw = (size_t)(gx1 - gx0 + 1), gh = (size_t)(gy1 - gy0 + 1);
     if (!gw || !gh) return;
-    if (gw * gh > TRAIL_CELLS_MAX) {
+    if (gw > TRAIL_CELLS_MAX / gh) {
         tomoe_log(LOG_ERROR, "tomoe: the trail covers %zux%zu cells of %g pixels; "
             "use a larger :cell", gw, gh, cell);
         return;
     }
-    if (!trail_grid(e, gw * gh)) return;
-    uint8_t *seen = e->trail.seen;
+    uint8_t *seen = trail->seen;
     memset(seen, 0, (gw * gh + 7) >> 3);
     float tiers[TRAIL_STEPS_MAX + 1][4];
     for (int step = 1; step <= steps; step++) {
@@ -1384,8 +1339,7 @@ void effect_trail(struct frame *f, struct fbox area, const struct trail_style *s
                 double y1 = fmin((gy + 1) * cell, surface_bottom);
                 if (x1 - x0 < 0.5 || y1 - y0 < 0.5) continue;
                 if (recording) continue;
-                if (!trail_room(e, total + 1)) return;
-                struct trail_cell *out = &e->trail.cells[total++];
+                struct trail_cell *out = &trail->cells[total++];
                 out->clip[0] = (float)(x0 / f->buffer->width * 2.0 - 1.0);
                 out->clip[1] = (float)(y0 / f->buffer->height * 2.0 - 1.0);
                 out->clip[2] = (float)(x1 / f->buffer->width * 2.0 - 1.0);
@@ -1418,7 +1372,7 @@ void effect_trail(struct frame *f, struct fbox area, const struct trail_style *s
         s->trail_times.head = (s->trail_times.head + 1) % 512;
         if (s->trail_times.count < 512) s->trail_times.count++;
         s->trail_steps++;
-        pass_trail(f->pass, e->trail.cells, total, pixels);
+        pass_trail(f->pass, trail->cells, total, pixels);
     }
     op_end(f->pass, &clip);
 }
@@ -1473,8 +1427,7 @@ void effects_finish(struct tomoe *s) {
         for (size_t i = 0; i < sizeof(e->scratch) / sizeof(e->scratch[0]); i++)
             gfx_level_release(&e->scratch[i]);
         gfx_level_release(&e->backdrop);
-        free(e->trail.seen);
-        free(e->trail.cells);
+        if (e->trail) munmap(e->trail, sizeof(*e->trail));
     }
     free(s->effects);
     s->effects = NULL;

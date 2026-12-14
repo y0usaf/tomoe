@@ -172,7 +172,6 @@ static void state_init(struct surface_state *state) {
     region_init_rect(&state->input, INT32_MIN, INT32_MIN, UINT32_MAX, UINT32_MAX);
     region_init(&state->opaque);
     wl_list_init(&state->frames);
-    wl_list_init(&state->feedbacks);
     wl_list_init(&state->waits);
     wl_list_init(&state->synced);
     wl_list_init(&state->link);
@@ -244,6 +243,13 @@ static void feedbacks_discard(struct wl_list *list) {
     }
 }
 
+static void state_discard_feedback(struct surface_state *state) {
+    if (!state->feedback) return;
+    feedbacks_discard(&state->feedback->resources);
+    free(state->feedback);
+    state->feedback = NULL;
+}
+
 static void state_finish(struct surface_state *state) {
     struct synced_entry *entry, *next;
     wl_list_for_each_safe(entry, next, &state->synced, link) entry_free(entry);
@@ -254,7 +260,7 @@ static void state_finish(struct surface_state *state) {
     region_fini(&state->input);
     region_fini(&state->opaque);
     resources_destroy(&state->frames);
-    feedbacks_discard(&state->feedbacks);
+    state_discard_feedback(state);
     timeline_unref(state->acquire);
     timeline_unref(state->release);
     state->acquire = state->release = NULL;
@@ -306,8 +312,8 @@ static void state_move(struct surface_state *dst, struct surface_state *src) {
     if (src->committed & STATE_CONTENT_TYPE) dst->content_type = src->content_type;
     wl_list_insert_list(dst->frames.prev, &src->frames);
     wl_list_init(&src->frames);
-    wl_list_insert_list(dst->feedbacks.prev, &src->feedbacks);
-    wl_list_init(&src->feedbacks);
+    dst->feedback = src->feedback;
+    src->feedback = NULL;
     dst->committed = src->committed;
     src->committed = 0;
 }
@@ -464,7 +470,7 @@ static void apply_state(struct surface *surface, struct surface_state *next) {
     bool buffer = committed & STATE_BUFFER;
     surface->unmap_commit = buffer && !next->buffer && prev_mapped;
     if (buffer && !next->buffer) surface_unmap(surface);
-    feedbacks_discard(&surface->current.feedbacks);
+    state_discard_feedback(&surface->current);
     if (!surface->primary) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1227,12 +1233,9 @@ static void feedback_output_destroyed(struct wl_listener *listener, void *data) 
 }
 
 void surface_presented(struct surface *surface, struct screen *output, bool zero_copy) {
-    if (wl_list_empty(&surface->current.feedbacks)) return;
-    struct feedback *f = calloc(1, sizeof(*f));
-    if (!f) return;
-    wl_list_init(&f->resources);
-    wl_list_insert_list(&f->resources, &surface->current.feedbacks);
-    wl_list_init(&surface->current.feedbacks);
+    struct feedback *f = surface->current.feedback;
+    if (!f || wl_list_empty(&f->resources)) return;
+    surface->current.feedback = NULL;
     wl_list_insert(&surface->server->feedbacks, &f->link);
     f->output = output;
     f->zero_copy = zero_copy;
@@ -1611,8 +1614,19 @@ static void presentation_feedback(struct wl_client *client, struct wl_resource *
         wl_client_post_no_memory(client);
         return;
     }
+    struct feedback *f = surface->pending.feedback;
+    if (!f) {
+        f = calloc(1, sizeof(*f));
+        if (!f) {
+            wl_resource_destroy(resource);
+            wl_client_post_no_memory(client);
+            return;
+        }
+        wl_list_init(&f->resources);
+        surface->pending.feedback = f;
+    }
     wl_resource_set_implementation(resource, NULL, NULL, feedback_resource_free);
-    wl_list_insert(surface->pending.feedbacks.prev, wl_resource_get_link(resource));
+    wl_list_insert(f->resources.prev, wl_resource_get_link(resource));
 }
 
 static const struct wp_presentation_interface presentation_impl = {

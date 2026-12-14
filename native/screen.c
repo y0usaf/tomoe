@@ -28,7 +28,7 @@ void screen_state_init(struct screen_state *state) {
 void screen_state_finish(struct screen_state *state) {
     buffer_unlock(state->buffer);
     timeline_unref(state->wait_timeline);
-    free(state->gamma);
+    free(state->gamma_copy);
     screen_state_clear_overlays(state);
     screen_state_init(state);
 }
@@ -39,7 +39,7 @@ bool screen_state_copy(struct screen_state *dst, const struct screen_state *src)
     if (gamma) memcpy(gamma, src->gamma, src->gamma_size * 3 * sizeof(*gamma));
     screen_state_finish(dst);
     *dst = *src;
-    dst->gamma = gamma;
+    dst->gamma = dst->gamma_copy = gamma;
     if (dst->buffer) buffer_lock(dst->buffer);
     if (dst->wait_timeline) timeline_ref(dst->wait_timeline);
     for (size_t i = 0; i < dst->overlay_count && i < SCREEN_OVERLAYS; i++) {
@@ -99,15 +99,12 @@ void screen_state_set_wait_timeline(struct screen_state *state,
     state->wait_point = point;
 }
 
-bool screen_state_set_gamma(struct screen_state *state, const uint16_t *ramps, size_t size) {
-    uint16_t *copy = ramps ? malloc(size * 3 * sizeof(*copy)) : NULL;
-    if (ramps && !copy) return false;
-    if (copy) memcpy(copy, ramps, size * 3 * sizeof(*copy));
-    free(state->gamma);
-    state->gamma = copy;
-    state->gamma_size = copy ? size : 0;
+void screen_state_set_gamma(struct screen_state *state, const uint16_t *ramps, size_t size) {
+    free(state->gamma_copy);
+    state->gamma_copy = NULL;
+    state->gamma = ramps;
+    state->gamma_size = ramps ? size : 0;
     state->committed |= SCREEN_GAMMA;
-    return true;
 }
 
 void screen_state_set_profile(struct screen_state *state, const struct profile *profile) {

@@ -87,6 +87,7 @@ struct buffer {
     size_t n_locks;
     struct wl_list addons;
     struct { struct wl_signal destroy, release; } events;
+    struct { struct addon addon; struct wl_list link; uint32_t id; } kms_fb;
 };
 void buffer_init(struct buffer *buffer, const struct buffer_impl *impl, int width, int height);
 void buffer_finish(struct buffer *buffer);
@@ -472,7 +473,8 @@ struct screen_state {
     struct buffer *buffer;
     struct timeline *wait_timeline;
     uint64_t wait_point;
-    uint16_t *gamma;
+    const uint16_t *gamma;
+    uint16_t *gamma_copy;
     size_t gamma_size;
     const struct profile *profile;
     size_t overlay_count;
@@ -732,7 +734,6 @@ void effects_forget(struct tomoe *s);
 void effects_counters(struct tomoe *s, uint64_t *blurs, uint64_t *reused);
 bool effects_create(struct tomoe *s);
 bool effects_admit_trail(struct tomoe *s);
-bool effects_trail_reserve(struct tomoe *s, double cell);
 void effects_finish(struct tomoe *s);
 bool background_effects_listen(struct tomoe *s);
 const struct region *background_blur_region(struct tomoe *s, struct surface *surface);
@@ -984,7 +985,8 @@ struct surface_state {
     enum wl_output_transform transform;
     struct region surface_damage, buffer_damage, input, opaque;
     struct surface_viewport viewport;
-    struct wl_list frames, feedbacks, waits, synced, link;
+    struct wl_list frames, waits, synced, link;
+    struct feedback *feedback;
     struct timeline *acquire, *release;
     uint64_t acquire_point, release_point;
 };
@@ -1667,7 +1669,7 @@ const char *profile_load(const char *path, size_t degamma_size, size_t gamma_siz
     struct profile **out);
 struct profile *profile_ref(struct profile *profile);
 void profile_unref(struct profile *profile);
-uint16_t *profile_ramps(const struct profile *profile, const uint16_t *ramps, size_t size);
+const uint16_t *profile_ramps(const struct profile *profile, const uint16_t *ramps, size_t size);
 bool power_listen(struct tomoe *s);
 bool output_power(struct output *o, bool on);
 bool power_remembered(struct tomoe *s, const char *name);
@@ -1809,7 +1811,7 @@ void screen_state_set_overlay_wait(struct screen_state *state, size_t index,
     struct timeline *timeline, uint64_t point);
 void screen_state_set_wait_timeline(struct screen_state *state,
     struct timeline *timeline, uint64_t point);
-bool screen_state_set_gamma(struct screen_state *state, const uint16_t *ramps, size_t size);
+void screen_state_set_gamma(struct screen_state *state, const uint16_t *ramps, size_t size);
 void screen_state_set_profile(struct screen_state *state, const struct profile *profile);
 void screen_init(struct screen *screen, struct tomoe *s, const struct screen_impl *impl,
     enum screen_kind kind, const char *name);

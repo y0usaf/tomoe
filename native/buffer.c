@@ -67,7 +67,7 @@ static struct {
     dev_t device;
     dev_t other_devices[DMABUF_OTHER_DEVICES];
     size_t other_device_count;
-} dmabuf = { -1, -1, 0, 0, NULL, 0, {0}, 0 };
+} dmabuf = { .drm_fd = -1, .table_fd = -1 };
 
 static uint32_t shm_to_drm(uint32_t format) {
     return format == WL_SHM_FORMAT_ARGB8888 ? DRM_FORMAT_ARGB8888 :
@@ -392,7 +392,8 @@ static void emit_feedback(struct wl_resource *resource, struct screen *output, u
         zwp_linux_dmabuf_feedback_v1_send_format_table(resource, dmabuf.table_fd,
             (uint32_t)dmabuf.table_size);
     zwp_linux_dmabuf_feedback_v1_send_main_device(resource, &main_dev);
-    struct wl_array indices;
+    uint16_t *slots = dmabuf.entries ? (uint16_t *)(dmabuf.entries + dmabuf.count) : NULL;
+    struct wl_array indices = { .data = slots };
     if (mode && output && dmabuf.entries) {
         const struct format_set *primary = screen_primary_formats(output);
         const struct format_set *overlay = screen_overlay_formats(output);
@@ -400,38 +401,31 @@ static void emit_feedback(struct wl_resource *resource, struct screen *output, u
         dev_t scan_dev = screen_device(output);
         if (!scan_dev) scan_dev = dmabuf.device;
         if (scan && scan->len) {
-            wl_array_init(&indices);
             for (int pass = 0; pass < 2 && !indices.size; pass++) {
                 for (size_t i = 0; i < dmabuf.count; i++) {
                     uint64_t mod = dmabuf.entries[i].modifier;
                     if (pass == 0 && mod == DRM_FORMAT_MOD_INVALID) continue;
                     if (!format_set_has(scan, dmabuf.entries[i].format, mod)) continue;
-                    uint16_t *slot = wl_array_add(&indices, sizeof(*slot));
-                    if (slot) *slot = (uint16_t)i;
+                    slots[indices.size / sizeof(*slots)] = (uint16_t)i;
+                    indices.size += sizeof(*slots);
                 }
             }
             send_tranche(resource, scan_dev, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
                 &indices);
-            wl_array_release(&indices);
         }
     }
-    wl_array_init(&indices);
-    for (size_t i = 0; i < dmabuf.count; i++) {
-        uint16_t *slot = wl_array_add(&indices, sizeof(*slot));
-        if (slot) *slot = (uint16_t)i;
-    }
+    for (size_t i = 0; i < dmabuf.count; i++) slots[i] = (uint16_t)i;
+    indices.size = dmabuf.count * sizeof(*slots);
     send_tranche(resource, dmabuf.device, 0, &indices);
-    wl_array_release(&indices);
-    if (dmabuf.other_device_count && dmabuf.entries) {
-        wl_array_init(&indices);
+    if (dmabuf.other_device_count) {
+        indices.size = 0;
         for (size_t i = 0; i < dmabuf.count; i++) {
             if (dmabuf.entries[i].modifier != DRM_FORMAT_MOD_LINEAR) continue;
-            uint16_t *slot = wl_array_add(&indices, sizeof(*slot));
-            if (slot) *slot = (uint16_t)i;
+            slots[indices.size / sizeof(*slots)] = (uint16_t)i;
+            indices.size += sizeof(*slots);
         }
         for (size_t d = 0; d < dmabuf.other_device_count; d++)
             send_tranche(resource, dmabuf.other_devices[d], 0, &indices);
-        wl_array_release(&indices);
     }
     zwp_linux_dmabuf_feedback_v1_send_done(resource);
 }
@@ -571,7 +565,7 @@ static bool dmabuf_table(const struct format_set *formats) {
     size_t count = 0;
     for (size_t i = 0; i < formats->len; i++) count += formats->formats[i].len;
     if (!count || count > UINT16_MAX) return false;
-    struct table_entry *table = calloc(count, sizeof(*table));
+    struct table_entry *table = calloc(count, sizeof(*table) + sizeof(uint16_t));
     if (!table) return false;
     size_t n = 0;
     for (size_t i = 0; i < formats->len; i++)
@@ -647,6 +641,7 @@ void buffers_finish(void) {
     if (dmabuf.drm_fd >= 0) close(dmabuf.drm_fd);
     free(dmabuf.entries);
     dmabuf.entries = NULL;
+    dmabuf.table_size = dmabuf.count = 0;
     dmabuf.other_device_count = 0;
     dmabuf.table_fd = dmabuf.drm_fd = -1;
 }

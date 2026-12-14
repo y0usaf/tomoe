@@ -107,20 +107,16 @@ struct kms {
     int monitor_fd;
     struct crtc *crtcs;
     size_t crtc_count;
+    struct drm_color_lut *lut;
+    size_t lut_capacity;
     struct plane *planes;
     size_t plane_count;
-    struct wl_list connectors;
+    struct wl_list connectors, fbs;
     struct screen_impl impl;
     struct plan *plans;
     size_t plans_capacity;
     struct drm_atomic req;
     bool req_busy;
-};
-
-struct fb {
-    struct addon addon;
-    struct kms *kms;
-    uint32_t id;
 };
 
 static const struct screen_impl connector_impl;
@@ -195,19 +191,17 @@ static void plane_props_read(int fd, struct plane *plane) {
 }
 
 static void fb_destroy(struct addon *addon) {
-    struct fb *fb = wl_container_of(addon, fb, addon);
-    drm_fb_remove(fb->kms->fd, fb->id);
+    struct buffer *buffer = wl_container_of(addon, buffer, kms_fb.addon);
+    const struct kms *kms = addon->owner;
+    drm_fb_remove(kms->fd, buffer->kms_fb.id);
+    wl_list_remove(&buffer->kms_fb.link);
     addon_finish(addon);
-    free(fb);
+    buffer->kms_fb.id = 0;
 }
 
-
 static uint32_t fb_for(struct kms *kms, struct buffer *buffer) {
-    struct addon *addon = addon_find(&buffer->addons, kms, fb_destroy);
-    if (addon) {
-        struct fb *fb = wl_container_of(addon, fb, addon);
-        return fb->id;
-    }
+    if (buffer->kms_fb.id)
+        return buffer->kms_fb.addon.owner == kms ? buffer->kms_fb.id : 0;
     struct dmabuf_attributes dmabuf;
     if (!buffer_get_dmabuf(buffer, &dmabuf)) return 0;
     uint32_t handles[4] = {0}, pitches[4] = {0}, offsets[4] = {0};
@@ -242,15 +236,10 @@ static uint32_t fb_for(struct kms *kms, struct buffer *buffer) {
         for (int j = 0; j < i; j++) shared |= handles[j] == handles[i];
         if (!shared && handles[i]) drm_prime_close_handle(kms->fd, handles[i]);
     }
-    if (!added) return 0;
-    struct fb *fb = calloc(1, sizeof(*fb));
-    if (!fb) {
-        drm_fb_remove(kms->fd, id);
-        return 0;
-    }
-    fb->kms = kms;
-    fb->id = id;
-    addon_init(&fb->addon, &buffer->addons, kms, fb_destroy);
+    if (!added || !id) return 0;
+    buffer->kms_fb.id = id;
+    addon_init(&buffer->kms_fb.addon, &buffer->addons, kms, fb_destroy);
+    wl_list_insert(&kms->fbs, &buffer->kms_fb.link);
     return id;
 }
 
@@ -328,6 +317,7 @@ static bool read_resources(struct kms *kms) {
     kms->plane_count = (size_t)planes->count;
     kms->planes = calloc(kms->plane_count, sizeof(*kms->planes));
     bool ok = kms->crtcs && kms->planes;
+    size_t lut_capacity = 0;
     for (size_t i = 0; ok && i < kms->crtc_count; i++) {
         struct crtc *crtc = &kms->crtcs[i];
         crtc->id = res->crtcs[i];
@@ -341,6 +331,13 @@ static bool read_resources(struct kms *kms) {
         crtc->degamma_size = kms->atomic && crtc->props.id[PROP_GAMMA_LUT] &&
             crtc->props.id[PROP_DEGAMMA_LUT] && crtc->props.id[PROP_CTM] ?
             (size_t)crtc->props.value[PROP_DEGAMMA_LUT_SIZE] : 0;
+        if (kms->atomic && crtc->props.id[PROP_GAMMA_LUT] && crtc->gamma_size > lut_capacity)
+            lut_capacity = crtc->gamma_size;
+        if (crtc->degamma_size > lut_capacity) lut_capacity = crtc->degamma_size;
+    }
+    if (lut_capacity && lut_capacity <= UINT32_MAX / sizeof(*kms->lut)) {
+        kms->lut = malloc(lut_capacity * sizeof(*kms->lut));
+        if (kms->lut) kms->lut_capacity = lut_capacity;
     }
     for (size_t i = 0; ok && i < kms->plane_count; i++) {
         struct plane *plane = &kms->planes[i];
@@ -432,13 +429,12 @@ static bool enabled_after(const struct connector *c, const struct screen_state *
 
 static uint32_t lut_blob(struct kms *kms, const uint16_t *red, const uint16_t *green,
         const uint16_t *blue, size_t size) {
-    struct drm_color_lut *lut = calloc(size, sizeof(*lut));
-    if (!lut) return 0;
+    if (!size || size > kms->lut_capacity) return 0;
+    struct drm_color_lut *lut = kms->lut;
     for (size_t i = 0; i < size; i++)
         lut[i] = (struct drm_color_lut){ .red = red[i], .green = green[i], .blue = blue[i] };
     uint32_t blob = 0;
     drm_blob_create(kms->fd, lut, size * sizeof(*lut), &blob);
-    free(lut);
     return blob;
 }
 
@@ -1819,6 +1815,7 @@ int kms_create(struct tomoe *s) {
     kms->fd = -1;
     kms->monitor_fd = -1;
     wl_list_init(&kms->connectors);
+    wl_list_init(&kms->fbs);
     drm_atomic_init(&kms->req);
     s->kms = kms;
     kms->fd = session_open(s, path, &kms->device);
@@ -1940,6 +1937,10 @@ void kms_destroy(struct tomoe *s) {
     if (!kms) return;
     struct connector *c, *next;
     wl_list_for_each_safe(c, next, &kms->connectors, link) screen_destroy(&c->screen);
+    while (!wl_list_empty(&kms->fbs)) {
+        struct buffer *buffer = wl_container_of(kms->fbs.next, buffer, kms_fb.link);
+        fb_destroy(&buffer->kms_fb.addon);
+    }
     if (kms->source) wl_event_source_remove(kms->source);
     if (kms->monitor_source) wl_event_source_remove(kms->monitor_source);
     if (kms->monitor_fd >= 0) close(kms->monitor_fd);
@@ -1952,6 +1953,7 @@ void kms_destroy(struct tomoe *s) {
     }
     free(kms->crtcs);
     free(kms->planes);
+    free(kms->lut);
     drm_atomic_finish(&kms->req);
     free(kms->plans);
     if (kms->fd >= 0) session_close(s, kms->device, kms->fd);

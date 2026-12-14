@@ -157,14 +157,12 @@ void gamma_apply(struct output *o, struct screen_state *state) {
     struct gamma *gamma = gamma_for(o);
     bool table = gamma && gamma->table;
     struct profile *profile = o->profile;
-    uint16_t *ramps = profile ?
-        profile_ramps(profile, table ? gamma->table : NULL, table ? gamma->size : 0) : NULL;
-    bool set = (!profile || ramps) && screen_state_set_gamma(state,
-        profile ? ramps : table ? gamma->table : NULL,
-        profile ? profile->gamma_size : table ? gamma->size : 0);
-    free(ramps);
+    const uint16_t *ramps = table ? gamma->table : NULL;
+    size_t size = table ? gamma->size : 0;
+    screen_state_set_gamma(state, profile ? profile_ramps(profile, ramps, size) : ramps,
+        profile ? profile->gamma_size : size);
     screen_state_set_profile(state, profile);
-    if (set && screen_test(o->screen, state)) {
+    if (screen_test(o->screen, state)) {
         gamma_capture(o, table ? gamma : NULL);
         return;
     }

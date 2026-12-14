@@ -429,7 +429,7 @@ const char *profile_load(const char *path, size_t degamma_size, size_t gamma_siz
     if (profile) {
         *profile = (struct profile){ .refs = 1, .path = strdup(path),
             .degamma = calloc(degamma_size, sizeof(uint16_t)),
-            .gamma = calloc(gamma_size * 3, sizeof(uint16_t)),
+            .gamma = calloc(gamma_size, 6 * sizeof(uint16_t)),
             .degamma_size = degamma_size, .gamma_size = gamma_size };
         if (!profile->path || !profile->degamma || !profile->gamma) error = "out of memory";
     } else if (!error) {
@@ -452,14 +452,14 @@ static uint16_t lookup(const uint16_t *ramp, size_t size, uint16_t value) {
     return (uint16_t)lround(ramp[i] + (ramp[i + 1] - ramp[i]) * (x - (double)i));
 }
 
-uint16_t *profile_ramps(const struct profile *profile, const uint16_t *ramps, size_t size) {
+const uint16_t *profile_ramps(const struct profile *profile, const uint16_t *ramps, size_t size) {
+    if (!ramps || size <= 1) return profile->gamma;
     size_t n = profile->gamma_size;
-    uint16_t *out = malloc(n * 3 * sizeof(*out));
-    if (!out) return NULL;
+    uint16_t *out = profile->gamma + n * 3;
     for (int c = 0; c < 3; c++)
         for (size_t i = 0; i < n; i++) {
             uint16_t value = profile->gamma[c * n + i];
-            out[c * n + i] = ramps && size > 1 ? lookup(ramps + c * size, size, value) : value;
+            out[c * n + i] = lookup(ramps + c * size, size, value);
         }
     return out;
 }

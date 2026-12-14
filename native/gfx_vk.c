@@ -39,7 +39,7 @@
 enum {
     BLENDS = 3, TARGET_FORMATS = 8, POOL_SETS = 64, CHUNK_MIN = 64 << 10,
     CHUNK_RECYCLE_MAX = 256 << 10, CHUNK_SPARE_MAX = 4, SCENE_RESERVE = 256,
-    BATCH_LIMIT = 32, BATCH_ACQUIRED_INLINE = 16, POOLS_INLINE = 8,
+    BATCH_LIMIT = 32, BATCH_ACQUIRED_INLINE = 16, BATCH_WAITS_INLINE = 8, POOLS_INLINE = 8,
     GRAVES_INLINE = 32, IMAGES_INLINE = 64, TEXTURES_INLINE = 64, CHUNKS_INLINE = 32,
     LEVEL_POOL = 4, LEVEL_POOL_MAX_BYTES = 12 << 20, LEVEL_POOL_ITEM_MAX = 8 << 20,
     YUV_FORMATS = 3, YUV_POOL_SETS = 32, LEVEL_FORMAT = VK_FORMAT_B8G8R8A8_UNORM,
@@ -93,7 +93,9 @@ struct chunk {
     unsigned char *map; VkDeviceSize size, used; bool pooled;
 };
 struct batch {
-    VkCommandBuffer pre, main; VkFence fence; VkSemaphore signal, *waits; VkSemaphoreSubmitInfo *wait_infos; int wait_count, wait_made;
+    VkCommandBuffer pre, main; VkFence fence; VkSemaphore signal;
+    VkSemaphoreSubmitInfo *wait_infos, waits_inline[BATCH_WAITS_INLINE];
+    size_t wait_cap; uint32_t wait_count, wait_made;
     struct chunk *chunks; VkDeviceSize staged;
     struct vk_image **acquired, *acquired_inline[BATCH_ACQUIRED_INLINE];
     size_t acquired_len, acquired_cap; VkQueryPool queries; int64_t submit_ns; uint64_t serial; bool busy, has_ts, is_frame;
@@ -132,7 +134,7 @@ struct vk {
     PFN_vkImportSemaphoreFdKHR import_semaphore;
     bool sync_fd, nvidia_drm, ycbcr, queue_compute, compute_blur, demote, software, lost, rendering, need_trim, timestamps, in_target;
     VkCommandPool command_pool;
-    struct batch *batches, *open; size_t batch_count;
+    struct batch batches[BATCH_LIMIT], *open; size_t batch_count;
     uint64_t serial, done, latches, submits, lose_at;
     uint64_t chunks_made, chunk_bytes, images_made, fence_waits, levels_made, imports_made;
     struct grave *graves, *grave_free, graves_inline[GRAVES_INLINE];
@@ -436,7 +438,7 @@ static VkSemaphore sync_fd_semaphore_new(struct vk *v) {
     return vkCreateSemaphore(v->dev, &ci, NULL, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
 }
 static bool batch_init(struct vk *v, struct batch *b) {
-    *b = (struct batch){0};
+    *b = (struct batch){ .wait_infos = b->waits_inline, .wait_cap = BATCH_WAITS_INLINE };
     VkCommandBuffer bufs[2];
     VkCommandBufferAllocateInfo ai = VKS(COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = v->command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 );
@@ -456,16 +458,17 @@ static void batch_finish(struct vk *v, struct batch *b) {
     VkCommandBuffer bufs[2] = { b->pre, b->main };
     vkFreeCommandBuffers(v->dev, v->command_pool, 2, bufs); vkDestroyFence(v->dev, b->fence, NULL);
     if (b->signal) vkDestroySemaphore(v->dev, b->signal, NULL);
-    for (int i = 0; i < b->wait_made; i++) vkDestroySemaphore(v->dev, b->waits[i], NULL);
-    free(b->waits); free(b->wait_infos); free(b->acquired);
+    for (uint32_t i = 0; i < b->wait_made; i++) vkDestroySemaphore(v->dev, b->wait_infos[i].semaphore, NULL);
+    if (b->wait_infos != b->waits_inline) free(b->wait_infos);
+    free(b->acquired);
 }
 static inline struct vk_image **batch_acquired(struct batch *b) { return b->acquired ? b->acquired : b->acquired_inline; }
 static struct batch *batch_free(struct vk *v) {
     for (size_t i = 0; i < v->batch_count; i++) if (!v->batches[i].busy) return &v->batches[i];
     if (v->batch_count < BATCH_LIMIT) {
-        struct batch *grown = realloc(v->batches, (v->batch_count + 1) * sizeof(*grown));
-        if (!grown) return NULL;
-        v->batches = grown; return batch_init(v, &v->batches[v->batch_count]) ? &v->batches[v->batch_count++] : NULL;
+        struct batch *b = &v->batches[v->batch_count];
+        if (!batch_init(v, b)) return NULL;
+        v->batch_count++; return b;
     }
     struct batch *pick = &v->batches[0];
     for (size_t i = 1; i < v->batch_count; i++) if (v->batches[i].serial < pick->serial) pick = &v->batches[i];
@@ -579,15 +582,13 @@ static int submit(struct vk *v, bool export) {
     if (vkEndCommandBuffer(b->pre) != VK_SUCCESS || vkEndCommandBuffer(b->main) != VK_SUCCESS) {
         tomoe_log(LOG_ERROR, "tomoe: vulkan cannot end a command buffer"); batch_recycle(v, b); return -1;
     }
-    for (int i = 0; i < b->wait_count; i++)
-        b->wait_infos[i] = (VkSemaphoreSubmitInfo)VKS(SEMAPHORE_SUBMIT_INFO, .semaphore = b->waits[i], .stageMask = ST_ALL );
     VkCommandBufferSubmitInfo bufs[2] = {
         VKS(COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = b->pre ),
         VKS(COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = b->main ),
     };
     bool signal = export && b->signal && v->sync_fd;
     VkSemaphoreSubmitInfo sig = VKS(SEMAPHORE_SUBMIT_INFO, .semaphore = b->signal, .stageMask = ST_ALL );
-    VkSubmitInfo2 info = VKS(SUBMIT_INFO_2, .waitSemaphoreInfoCount = (uint32_t)b->wait_count, .pWaitSemaphoreInfos = b->wait_infos,
+    VkSubmitInfo2 info = VKS(SUBMIT_INFO_2, .waitSemaphoreInfoCount = b->wait_count, .pWaitSemaphoreInfos = b->wait_infos,
         .commandBufferInfoCount = 2, .pCommandBufferInfos = bufs,
         .signalSemaphoreInfoCount = signal ? 1 : 0, .pSignalSemaphoreInfos = &sig );
     VkResult res = v->lost ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(v->queue, 1, &info, b->fence);
@@ -1098,16 +1099,23 @@ bool render_wait(struct render *r, struct timeline *timeline, uint64_t point) {
 static bool wait_fd(struct vk *v, int fd) {
     struct batch *b = batch(v);
     if (!b) { close(fd); return false; }
+    VkSemaphoreSubmitInfo *waits = b->wait_infos;
     if (b->wait_count == b->wait_made) {
-        size_t cap = (size_t)b->wait_made + 1; VkSemaphore *grown = realloc(b->waits, cap * sizeof(*grown));
-        if (grown) b->waits = grown;
-        VkSemaphoreSubmitInfo *infos = grown ? realloc(b->wait_infos, cap * sizeof(*infos)) : NULL;
-        if (infos) b->wait_infos = infos;
-        VkSemaphoreCreateInfo ci = VKS0(SEMAPHORE_CREATE_INFO);
-        if (!grown || !infos || vkCreateSemaphore(v->dev, &ci, NULL, &b->waits[b->wait_made]) != VK_SUCCESS) { close(fd); return false; }
-        b->wait_made++;
+        size_t cap = b->wait_cap;
+        if (b->wait_made == cap) {
+            size_t next = cap > UINT32_MAX / 2 ? UINT32_MAX : cap * 2;
+            if (next == cap || next > SIZE_MAX / sizeof(*waits)) { close(fd); return false; }
+            bool spill = waits != b->waits_inline;
+            VkSemaphoreSubmitInfo *grown = spill ? realloc(waits, next * sizeof(*grown)) : malloc(next * sizeof(*grown));
+            if (!grown) { close(fd); return false; }
+            if (!spill) memcpy(grown, waits, cap * sizeof(*grown));
+            b->wait_infos = waits = grown; b->wait_cap = next;
+        }
+        VkSemaphoreCreateInfo ci = VKS0(SEMAPHORE_CREATE_INFO); VkSemaphore sem;
+        if (vkCreateSemaphore(v->dev, &ci, NULL, &sem) != VK_SUCCESS) { close(fd); return false; }
+        waits[b->wait_made++] = (VkSemaphoreSubmitInfo)VKS(SEMAPHORE_SUBMIT_INFO, .semaphore = sem, .stageMask = ST_ALL );
     }
-    VkImportSemaphoreFdInfoKHR imp = VKS(IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = b->waits[b->wait_count], .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+    VkImportSemaphoreFdInfoKHR imp = VKS(IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = waits[b->wait_count].semaphore, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = fd );
     if (v->import_semaphore(v->dev, &imp) != VK_SUCCESS) { close(fd); return false; }
     b->wait_count++; return true;
@@ -2195,7 +2203,7 @@ void gfx_close(struct render *r) {
     }
     if (v->instance) vkDestroyInstance(v->instance, NULL);
     if (current_vk == v) current_vk = NULL;
-    free(v->batches); free(v->pipeline_cache_path); free(v->scene.items);
+    free(v->pipeline_cache_path); free(v->scene.items);
     if (v->pools != v->pools_inline) free(v->pools);
     if (v->storage_pools != v->storage_pools_inline) free(v->storage_pools);
 }

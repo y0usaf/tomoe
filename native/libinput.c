@@ -250,13 +250,8 @@ static void scroll(struct input_device *device, struct libinput_event *event,
     input_pointer_frame(device);
 }
 
-static void handle(struct tomoe *s, struct libinput_event *event) {
-    enum libinput_event_type type = libinput_event_get_type(event);
-    struct libinput_device *handle = libinput_event_get_device(event);
-    if (type == LIBINPUT_EVENT_DEVICE_ADDED) {
-        device_added(s, handle);
-        return;
-    }
+static void handle_input(struct tomoe *s, struct libinput_event *event,
+        enum libinput_event_type type, struct libinput_device *handle) {
     struct input_device *device = libinput_device_get_user_data(handle);
     if (!device) return;
     struct libinput_event_pointer *pointer = type >= LIBINPUT_EVENT_POINTER_MOTION &&
@@ -265,9 +260,6 @@ static void handle(struct tomoe *s, struct libinput_event *event) {
     struct libinput_event_gesture *gesture = type >= LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN &&
         type <= LIBINPUT_EVENT_GESTURE_HOLD_END ? libinput_event_get_gesture_event(event) : NULL;
     switch (type) {
-    case LIBINPUT_EVENT_DEVICE_REMOVED:
-        input_device_destroy(device);
-        break;
     case LIBINPUT_EVENT_KEYBOARD_KEY: {
         struct libinput_event_keyboard *key = libinput_event_get_keyboard_event(event);
         input_key(device, msec(libinput_event_keyboard_get_time_usec(key)),
@@ -345,26 +337,34 @@ static void handle(struct tomoe *s, struct libinput_event *event) {
     s->timing.pointer_event_ns = 0;
 }
 
+static void handle_event(struct tomoe *s, struct libinput_event *event) {
+    enum libinput_event_type type = libinput_event_get_type(event);
+    struct libinput_device *device = libinput_event_get_device(event);
+    if (type == LIBINPUT_EVENT_DEVICE_ADDED) device_added(s, device);
+    else if (type == LIBINPUT_EVENT_DEVICE_REMOVED)
+        input_device_destroy(libinput_device_get_user_data(device));
+    else {
+        budget_hot_enter("libinput");
+        handle_input(s, event, type, device);
+        budget_hot_leave();
+    }
+    libinput_event_destroy(event);
+}
+
 static int dispatch(int fd, uint32_t mask, void *data) {
     struct tomoe *s = data;
     if (!s->libinput) return 0;
     struct libinput_event *event = s->libinput_held;
     s->libinput_held = NULL;
+    if (event) handle_event(s, event);
     budget_hot_enter("libinput");
-    if (event) {
-        handle(s, event);
-        libinput_event_destroy(event);
-    }
-    if (libinput_dispatch(s->libinput) != 0) {
-        budget_hot_leave();
+    int result = libinput_dispatch(s->libinput);
+    budget_hot_leave();
+    if (result != 0) {
         fail(s, "libinput dispatch failed");
         return 0;
     }
-    while ((event = libinput_get_event(s->libinput))) {
-        handle(s, event);
-        libinput_event_destroy(event);
-    }
-    budget_hot_leave();
+    while ((event = libinput_get_event(s->libinput))) handle_event(s, event);
     return 0;
 }
 
@@ -386,7 +386,7 @@ void input_latch(struct tomoe *s) {
                 dispatch_held, s);
             break;
         }
-        handle(s, event);
+        handle_input(s, event, type, libinput_event_get_device(event));
         libinput_event_destroy(event);
     }
     budget_hot_leave();
