@@ -841,6 +841,11 @@ static pv prim_present_sound(int argc, pv *argv) {
         real(argv[2])));
 }
 
+static pv prim_play_sound(int argc, pv *argv) {
+    tomoe_play_sound(server(), number(argv[0]));
+    return pv_nil();
+}
+
 static pv prim_sound_stats(int argc, pv *argv) {
     return data(tomoe_sound_stats(server()));
 }
@@ -996,6 +1001,7 @@ static const struct primitive {
     { "%motion-drag", prim_motion_drag, 5, 5 },
     { "%present-sounds", prim_present_sounds, 0, 0 },
     { "%present-sound", prim_present_sound, 3, 3 },
+    { "%play-sound", prim_play_sound, 1, 1 },
     { "%sound-stats", prim_sound_stats, 0, 0 },
     { "%native-errors", prim_native_errors, 0, 0 },
     { "%fence", prim_fence, 0, 0 },

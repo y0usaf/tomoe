@@ -1531,7 +1531,7 @@ runs for other non-modifier keys with :KEYSYM. The latest owner wins."
             (list :owner (spec-name (mounted-spec mounted))
                   :source-id (spec-id (mounted-spec mounted))
                   :call call :otherwise (and call (%call-wire call)))))))
-(defparameter +sound-events+ '(:key :button :open :close :bell))
+(defparameter +sound-events+ '(:key :button :open :close :bell :hover :focus :notify :workspace :ambient))
 (defun sound (event files &key (gain 0))
   "Own the sound for EVENT: :KEY plays on every key press, :BUTTON on every
 pointer button press, :OPEN when a window first maps, :CLOSE when it closes,
@@ -1549,6 +1549,12 @@ sound; omission restores the preceding owner."
       (error "A sound needs 1 through 16 file paths."))
     (unless (and (%finite-real-p gain) (<= -60 gain 12)) (error "Sound gain must lie within -60 and 12 dB."))
     (%effect :sound (list event (mapcar #'copy-seq files) (%double-float gain)))))
+
+(defun play-sound (event)
+  (let ((code (position event +sound-events+)))
+    (unless (and code (not (eq event :ambient)))
+      (error "Unknown playable sound event ~S." event))
+    (%command :play-sound (list code))))
 
 (%define-effect :sound
   (lambda (args effect)

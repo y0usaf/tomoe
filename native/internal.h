@@ -950,7 +950,7 @@ struct presentation {
     struct motion_plan motion;
 };
 void settings_publish(struct tomoe *s, struct presentation *plan);
-enum sound_event { SOUND_KEY, SOUND_BUTTON, SOUND_OPEN, SOUND_CLOSE, SOUND_BELL, SOUND_EVENTS };
+enum sound_event { SOUND_KEY, SOUND_BUTTON, SOUND_OPEN, SOUND_CLOSE, SOUND_BELL, SOUND_HOVER, SOUND_FOCUS, SOUND_NOTIFY, SOUND_WORKSPACE, SOUND_AMBIENT, SOUND_EVENTS };
 void sound_play(struct tomoe *s, enum sound_event event);
 void sound_publish(struct tomoe *s, struct presentation *plan);
 void sound_bank_free(struct sound_bank *bank);
