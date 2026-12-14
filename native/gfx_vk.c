@@ -398,11 +398,6 @@ static void staging_pop_fence(struct vk *v) {
     memmove(v->staging.serial, v->staging.serial + 1, sizeof(uint64_t) * (size_t)v->staging.fences);
     memmove(v->staging.limit, v->staging.limit + 1, sizeof(uint64_t) * (size_t)v->staging.fences);
 }
-static bool staging_trim_idle(struct vk *v) {
-    struct upload *u = v->base.upload;
-    if (!v->staging.chunk || v->staging.chunk->size <= (1 << 20) || v->staging.fences || v->staging.unfenced || !u || !upload_idle(u) || upload_pending(u)) return false;
-    staging_free(v); u->resume = UPLOAD_MIN_STAGING; u->stats.trims++; return true;
-}
 static void retire(struct vk *v, bool wait) {
     for (size_t i = 0; i < v->batch_count; i++) {
         struct batch *b = &v->batches[i];
@@ -425,12 +420,8 @@ static void retire(struct vk *v, bool wait) {
         if (b->serial > v->done) v->done = b->serial;
         batch_recycle(v, b);
     }
-    graves_sweep(v, false); bool freed_staging = false;
-    if (!wait && v->staging.chunk && v->staging.chunk->size > (1 << 20)) {
-        while (v->staging.fences > 0 && v->staging.serial[0] <= v->done) { staging_pop_fence(v); }
-        freed_staging = staging_trim_idle(v);
-    }
-    if (!wait && (v->need_trim || freed_staging)) { v->need_trim = false; heap_trim(); }
+    graves_sweep(v, false);
+    if (!wait && v->need_trim) { v->need_trim = false; heap_trim(); }
 }
 static VkSemaphore sync_fd_semaphore_new(struct vk *v) {
     VkExportSemaphoreCreateInfo ex = VKS(EXPORT_SEMAPHORE_CREATE_INFO, .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT );
@@ -953,7 +944,7 @@ void gfx_upload_latch(struct render *r) {
     struct vk *v = V(r);
     if (latch_jobs(v, true) && v->open && !v->target) submit(v, false);
     else idle_submit(v);
-    if (staging_trim_idle(v)) heap_trim(); else staging_resize(v);
+    staging_resize(v);
 }
 static bool stage(struct vk_texture *t, struct buffer *buffer, const struct region *damage) {
     struct vk *v = t->v;
@@ -2221,9 +2212,9 @@ void gfx_upload_trim(struct render *r) {
 static void common_trim(struct vk *v, bool idle) {
     struct render *r = &v->base;
     retire(v, false); graves_sweep(v, false); level_pool_drain(v);
-    if (v->staging.chunk && !v->staging.fences && (idle || !v->staging.unfenced) && (!r->upload || (upload_idle(r->upload) && !upload_pending(r->upload)))) {
+    if (idle && v->staging.chunk && !v->staging.fences && (!r->upload || (upload_idle(r->upload) && !upload_pending(r->upload)))) {
         staging_free(v);
-        if (r->upload) { r->upload->resume = UPLOAD_MIN_STAGING; r->upload->stats.trims++; }
+        if (r->upload) r->upload->stats.trims++;
     }
     spare_drain(v, !idle);
     if (v->scene.count == 0 && v->scene.cap > SCENE_RESERVE) {
