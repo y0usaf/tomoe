@@ -323,6 +323,7 @@ POOL_DEFINE(chunk, struct chunk, chunk_free_list, next)
 POOL_DEFINE(image, struct vk_image, image_free_list, pool_next)
 POOL_DEFINE(tex, struct vk_texture, tex_free_list, pool_next)
 static void chunk_free(struct vk *v, struct chunk *c) {
+    if (!c) return;
     if (c->ubo) vkFreeDescriptorSets(v->dev, v->ubo_pool, 1, &c->ubo);
     if (c->map) vkUnmapMemory(v->dev, c->memory);
     vkDestroyBuffer(v->dev, c->buffer, NULL); vkFreeMemory(v->dev, c->memory, NULL); chunk_release_obj(v, c);
@@ -856,6 +857,7 @@ static void staging_retire(struct vk *v) {
     if (!v->staging.chunk) return;
     staging_poll(v, false);
     struct chunk *old = v->staging.chunk;
+    if (!old) return;
     bool busy = v->staging.fences > 0 || v->staging.unfenced;
     v->staging.chunk = NULL; v->staging.fences = 0; v->staging.unfenced = false;
     if (v->base.upload) upload_set_staging(v->base.upload, NULL, 0);
@@ -897,7 +899,7 @@ static bool latch_jobs(struct vk *v, bool ready) {
     for (struct upload_job *job; (job = upload_latch_next(u, ready));) {
         struct vk_texture *t = wl_container_of(job->texture, t, base);
         struct batch *b = v->staging.chunk ? batch(v) : NULL;
-        if (!b) continue;
+        if (!b || !v->staging.chunk) continue;
         rendering_end(v); VkDeviceSize at = (VkDeviceSize)(job->src - u->base);
         VkBufferImageCopy copies[UPLOAD_RECTS]; uint32_t n = 0; size_t total_px = 0;
         for (int i = 0; i < job->count && i < UPLOAD_RECTS; i++) {
