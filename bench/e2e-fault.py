@@ -1595,7 +1595,7 @@ def shm_window(path, title):
         if e[0] == wm and e[1] == 0:
             wl.send(wm, 3, e[2][:4])
     wl.send(xs, 4, ev[2][:4])
-    w, h = size if size[0] > 0 and size[1] > 0 else (640, 400)
+    w, h = size if size[0] > 0 and size[1] > 0 else (1024, 512)
     return wl, shm, surf, w, h
 
 
