@@ -302,10 +302,6 @@ resolved to themselves and nothing retires."
     (ecase (command-kind command)
       (:reply (destructuring-bind (value) args (ipc-reply value)))
       (:broadcast (destructuring-bind (name value) args (broadcast name value)))
-      (:play-sound (destructuring-bind (code) args
-                     (let ((ev (and (integerp code) (<= 0 code) (< code (length +sound-events+)) (nth code +sound-events+))))
-                       (unless ev (error "Invalid sound event code ~S." code))
-                       (play-sound ev))))
       (:launch (apply #'launch args))
       (:spawn (destructuring-bind (launch cwd env focus) args
                 (let* ((result (spawn launch :cwd cwd :env env :focus focus))
@@ -390,10 +386,7 @@ message when it failed, leaving MOUNTED's state and effects as they were."
                     (error "More than ~D effects." (%limit :effects)))
                   (when (> (length commands) (%limit :commands))
                     (error "More than ~D commands." (%limit :commands)))
-                  (when (and (some (lambda (cmd)
-                                     (not (and (consp cmd) (eq (first cmd) :command)
-                                               (eq (second cmd) :play-sound))))
-                                   commands)
+                  (when (and commands
                              (not (or (member (getf event :type)
                                               '(:command :button :timer :watch :exec :request
                                                 :screenshot :screencast :ipc :ui))
@@ -1362,7 +1355,6 @@ native outputs and grab still as committed. Only dispatch counts can differ."
                (getf call :replied) t))))
     (:broadcast (%json-broadcast (first (command-arguments command))
                                  (second (command-arguments command))))
-    (:play-sound (%play-sound (first (command-arguments command))))
     (:launch (%launch (list :argv (command-arguments command) :focus t :input *command-input*)))
     (:spawn (destructuring-bind (launch cwd env focus) (command-arguments command)
               (%spawn (list :argv launch :cwd cwd :env env :focus focus

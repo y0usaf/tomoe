@@ -53,8 +53,6 @@ struct sound {
     _Atomic uint64_t played, dropped;
     _Atomic uint32_t pause_frames;
     _Atomic bool parked;
-    uint32_t ambient_pos;
-    float ambient_env;
     uint64_t silent;
     bool reported;
 };
@@ -228,8 +226,6 @@ static void sound_process(void *data, struct pwn_buffer *buffer) {
     struct sound_bank *next = atomic_exchange(&sound->pending, NULL);
     if (next) {
         memset(sound->voices, 0, sizeof(sound->voices));
-        sound->ambient_pos = 0;
-        sound->ambient_env = 0.0f;
         struct sound_bank *old = sound->playing;
         if (old) {
             old->next = atomic_load(&sound->retired);
@@ -240,10 +236,7 @@ static void sound_process(void *data, struct pwn_buffer *buffer) {
     struct sound_bank *bank = sound->playing;
     uint32_t head = atomic_load_explicit(&sound->head, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(&sound->tail, memory_order_relaxed);
-    bool has_ambient = bank && bank->cues[SOUND_AMBIENT].count > 0 &&
-                       bank->cues[SOUND_AMBIENT].first < bank->sample_count &&
-                       bank->samples[bank->cues[SOUND_AMBIENT].first].count > 0;
-    bool sounding = tail != head || has_ambient;
+    bool sounding = tail != head;
     for (size_t i = 0; i < SOUND_VOICES && !sounding; i++) sounding = sound->voices[i].sample != NULL;
     for (; tail != head; tail++) {
         const struct sound_trigger *trigger = &sound->triggers[tail % SOUND_TRIGGERS];
@@ -284,28 +277,6 @@ static void sound_process(void *data, struct pwn_buffer *buffer) {
         }
         voice->position += n;
         if (voice->position == voice->sample->count) voice->sample = NULL;
-    }
-    if (has_ambient && count > 0) {
-        const struct sound_cue *amb = &bank->cues[SOUND_AMBIENT];
-        const struct sound_sample *sample = &bank->samples[amb->first];
-        const int16_t *source = sample->frames;
-        uint32_t scount = sample->count;
-        uint32_t pos = sound->ambient_pos % scount;
-        float env = sound->ambient_env;
-        float step = 1.0f / (0.25f * (float)SOUND_RATE);
-        float base_scale = amb->gain * (1.0f / 32768.0f);
-        for (uint32_t f = 0; f < count; f++) {
-            if (env < 1.0f) {
-                env += step;
-                if (env > 1.0f) env = 1.0f;
-            }
-            float gain = base_scale * env;
-            if (buffer->frames[0]) buffer->frames[0][f] += (float)source[pos * 2] * gain;
-            if (buffer->frames[1]) buffer->frames[1][f] += (float)source[pos * 2 + 1] * gain;
-            if (++pos >= scount) pos = 0;
-        }
-        sound->ambient_pos = pos;
-        sound->ambient_env = env;
     }
     for (unsigned c = 0; c < 2; c++) {
         if (!buffer->chunk[c]) continue;
@@ -404,11 +375,6 @@ void sound_play(struct tomoe *s, enum sound_event event) {
     atomic_store(&sound->head, head + 1);
     atomic_fetch_add(&sound->played, 1);
     if (atomic_load(&sound->parked)) pwn_wake(sound->client);
-}
-
-void tomoe_play_sound(struct tomoe *s, int event) {
-    if (!s || event < 0 || event >= SOUND_AMBIENT) return;
-    sound_play(s, (enum sound_event)event);
 }
 
 const char *tomoe_sound_stats(struct tomoe *s) {

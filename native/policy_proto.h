@@ -187,7 +187,6 @@ enum tpl_class { TPL_SYNC = 0, TPL_PIPE = 1, TPL_PIPE1 = 2, TPL_CHECK = 3 };
     X(MOTION_DRAG, "%motion-drag", 5, 5, TPL_CHECK) \
     X(PRESENT_SOUNDS, "%present-sounds", 0, 0, TPL_CHECK) \
     X(PRESENT_SOUND, "%present-sound", 3, 3, TPL_SYNC) \
-    X(PLAY_SOUND, "%play-sound", 1, 1, TPL_PIPE) \
     X(SOUND_STATS, "%sound-stats", 0, 0, TPL_SYNC) \
     X(NATIVE_ERRORS, "%native-errors", 0, 0, TPL_SYNC) \
     X(PRESENT_APPLY, "%present-apply", 0, 0, TPL_SYNC) \

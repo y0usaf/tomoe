@@ -106,7 +106,6 @@ int tomoe_present_setting(struct tomoe *server, const char *key, double value);
 int tomoe_present_setting_text(struct tomoe *server, const char *key, const char *text);
 int tomoe_present_sounds(struct tomoe *server);
 const char *tomoe_present_sound(struct tomoe *server, int event, const char *path, double gain);
-void tomoe_play_sound(struct tomoe *server, int event);
 const char *tomoe_sound_stats(struct tomoe *server);
 const char *tomoe_native_errors(void);
 int tomoe_motion(struct tomoe *server, int fast, int hover, int regions, int edges, int distance);
