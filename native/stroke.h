@@ -22,14 +22,11 @@ typedef px_status_t cairo_status_t;
 typedef px_status_t cairo_int_status_t;
 typedef int cairo_bool_t;
 typedef int32_t cairo_int64_t;
-typedef uint32_t cairo_uint64_t;
-typedef uint64_t cairo_uint128_t;
 
 #define CAIRO_STATUS_SUCCESS 0
 #define CAIRO_STATUS_NO_MEMORY 1
 #define CAIRO_INT_STATUS_SUCCESS 0
 #define CAIRO_INT_STATUS_UNSUPPORTED 2
-#define CAIRO_INT_STATUS_NOTHING_TO_DO 3
 
 #define TRUE 1
 #define FALSE 0
@@ -39,12 +36,10 @@ typedef uint64_t cairo_uint128_t;
 #define CAIRO_INJECT_FAULT() 0
 
 #define _cairo_error(status) (status)
-#define _cairo_error_throw(status) ((void)(status))
 #define CAIRO_FIXED_ERROR_DOUBLE (1. / (2 * 256.))
 #define _cairo_malloc_ab(n, s) malloc((size_t)(n) * (size_t)(s))
 #define _cairo_malloc_ab_plus_c(n, s, c) malloc((size_t)(n) * (size_t)(s) + (size_t)(c))
 #define _cairo_realloc_ab(p, n, s) realloc((p), (size_t)(n) * (size_t)(s))
-#define _cairo_malloc(n) malloc(n)
 
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -67,39 +62,13 @@ typedef px_fill_rule_t cairo_fill_rule_t;
 typedef px_antialias_t cairo_antialias_t;
 
 #define CAIRO_FILL_RULE_WINDING PX_FILL_RULE_WINDING
-#define CAIRO_FILL_RULE_EVEN_ODD PX_FILL_RULE_EVEN_ODD
 #define CAIRO_ANTIALIAS_DEFAULT PX_ANTIALIAS_DEFAULT
 #define CAIRO_ANTIALIAS_NONE PX_ANTIALIAS_NONE
 #define CAIRO_ANTIALIAS_GRAY PX_ANTIALIAS_GRAY
-#define CAIRO_ANTIALIAS_SUBPIXEL PX_ANTIALIAS_SUBPIXEL
-#define CAIRO_ANTIALIAS_FAST PX_ANTIALIAS_FAST
-#define CAIRO_ANTIALIAS_GOOD PX_ANTIALIAS_GOOD
-#define CAIRO_ANTIALIAS_BEST PX_ANTIALIAS_BEST
 
 typedef struct {
     cairo_point_t p1, p2;
 } cairo_line_t;
-
-typedef struct {
-    cairo_line_t left, right;
-    cairo_fixed_t top, bottom;
-} cairo_trapezoid_t;
-
-typedef struct {
-    cairo_trapezoid_t *traps;
-    int num_traps;
-    int size;
-    cairo_status_t status;
-    cairo_box_t extents;
-    const cairo_box_t *limits;
-    int num_limits;
-    cairo_bool_t is_rectilinear;
-    cairo_bool_t is_rectangular;
-} cairo_traps_t;
-
-typedef struct {
-    int x, y, width, height;
-} cairo_rectangle_int_t;
 
 typedef enum {
     CAIRO_LINE_CAP_BUTT,
@@ -121,8 +90,6 @@ typedef struct {
     double *dash;
     unsigned int num_dashes;
     double dash_offset;
-    cairo_bool_t is_hairline;
-    double pre_hairline_line_width;
 } cairo_stroke_style_t;
 
 typedef struct {
@@ -162,7 +129,6 @@ typedef struct {
     cairo_spline_knots_t knots;
     cairo_slope_t initial_slope;
     cairo_slope_t final_slope;
-    cairo_bool_t has_point;
     cairo_point_t last_point;
 } cairo_spline_t;
 
@@ -202,11 +168,6 @@ struct _cairo_contour_chain {
 };
 typedef struct _cairo_contour_chain cairo_contour_chain_t;
 
-typedef struct _cairo_contour_iter {
-    cairo_point_t *point;
-    cairo_contour_chain_t *chain;
-} cairo_contour_iter_t;
-
 typedef struct {
     int direction;
     cairo_contour_chain_t chain, *tail;
@@ -231,48 +192,6 @@ _cairo_fixed_to_double (cairo_fixed_t f)
     return (double) f / 256.0;
 }
 
-static inline cairo_fixed_t
-_cairo_fixed_from_int (int i)
-{
-    return (cairo_fixed_t) i << CAIRO_FIXED_FRAC_BITS;
-}
-
-static inline cairo_fixed_t
-_cairo_fixed_floor (cairo_fixed_t f)
-{
-    return f & ~CAIRO_FIXED_FRAC_MASK;
-}
-
-static inline cairo_fixed_t
-_cairo_fixed_ceil (cairo_fixed_t f)
-{
-    return _cairo_fixed_floor (f + CAIRO_FIXED_FRAC_MASK);
-}
-
-static inline int
-_cairo_fixed_is_integer (cairo_fixed_t f)
-{
-    return (f & CAIRO_FIXED_FRAC_MASK) == 0;
-}
-
-static inline cairo_fixed_t
-_cairo_fixed_integer_part (cairo_fixed_t f)
-{
-    return f >> CAIRO_FIXED_FRAC_BITS;
-}
-
-static inline int
-_cairo_fixed_fractional_part (cairo_fixed_t f)
-{
-    return f & CAIRO_FIXED_FRAC_MASK;
-}
-
-static inline cairo_fixed_t
-_cairo_fixed_mul_div (cairo_fixed_t a, cairo_fixed_t b, cairo_fixed_t c)
-{
-    return (cairo_fixed_t) (((int64_t) a * (int64_t) b) / (int64_t) c);
-}
-
 static inline int
 _cairo_int64_lt (cairo_int64_t a, cairo_int64_t b)
 {
@@ -285,20 +204,8 @@ _cairo_int64_cmp (cairo_int64_t a, cairo_int64_t b)
     return (a > b) - (a < b);
 }
 
-static inline cairo_int64_t
-_cairo_int64_add (cairo_int64_t a, cairo_int64_t b)
-{
-    return a + b;
-}
-
 #define CAIRO_STACK_BUFFER_SIZE (512 * sizeof(int))
 #define CAIRO_STACK_ARRAY_LENGTH(T) ((int)(CAIRO_STACK_BUFFER_SIZE / sizeof(T)))
-
-static inline int
-_cairo_int64_negative (cairo_int64_t a)
-{
-    return a < 0;
-}
 
 static inline cairo_int64_t
 _cairo_int32x32_64_mul (int32_t a, int32_t b)
@@ -334,26 +241,12 @@ _cairo_matrix_has_unity_scale (const cairo_matrix_t *matrix)
 }
 
 static inline void
-_cairo_matrix_transform_point (const cairo_matrix_t *matrix, double *x, double *y)
-{
-    double tx = *x, ty = *y;
-    *x = tx * matrix->xx + ty * matrix->xy + matrix->x0;
-    *y = tx * matrix->yx + ty * matrix->yy + matrix->y0;
-}
-
-static inline void
 _cairo_matrix_transform_distance (const cairo_matrix_t *matrix, double *dx, double *dy)
 {
     double ndx = *dx * matrix->xx + *dy * matrix->xy;
     double ndy = *dx * matrix->yx + *dy * matrix->yy;
     *dx = ndx;
     *dy = ndy;
-}
-
-static inline void
-cairo_matrix_transform_point (const cairo_matrix_t *matrix, double *x, double *y)
-{
-    _cairo_matrix_transform_point (matrix, x, y);
 }
 
 static inline void
@@ -410,13 +303,6 @@ _cairo_slope_init (cairo_slope_t *slope, const cairo_point_t *a, const cairo_poi
 
 int _cairo_slope_compare (const cairo_slope_t *a, const cairo_slope_t *b);
 
-static inline int
-_cairo_slope_compare_sgn (const cairo_slope_t *a, const cairo_slope_t *b)
-{
-    int cmp = _cairo_slope_compare (a, b);
-    return cmp < 0 ? -1 : cmp > 0 ? 1 : 0;
-}
-
 cairo_status_t _cairo_pen_init (cairo_pen_t *pen, double radius, double tolerance,
     const cairo_matrix_t *ctm);
 void _cairo_pen_fini (cairo_pen_t *pen);
@@ -451,17 +337,6 @@ static inline cairo_point_t *
 _cairo_contour_last_point (cairo_contour_t *c)
 {
     return &c->tail->points[c->tail->num_points - 1];
-}
-
-static inline double cairo_matrix_compute_determinant (const cairo_matrix_t *m)
-{
-    return m->xx * m->yy - m->xy * m->yx;
-}
-
-static inline int cairo_matrix_is_identity (const cairo_matrix_t *m)
-{
-    return m->xx == 1. && m->yy == 1. && m->xy == 0. && m->yx == 0. &&
-        m->x0 == 0. && m->y0 == 0.;
 }
 
 cairo_bool_t _cairo_spline_intersects (const cairo_point_t *a, const cairo_point_t *b,
@@ -548,15 +423,6 @@ _cairo_fixed_integer_floor (cairo_fixed_t f)
 {
     if (f >= 0) return f >> CAIRO_FIXED_FRAC_BITS;
     return -(((-f - 1) >> CAIRO_FIXED_FRAC_BITS)) - 1;
-}
-
-static inline void
-_cairo_box_from_integers (cairo_box_t *box, int x, int y, int w, int h)
-{
-    box->p1.x = _cairo_fixed_from_int (x);
-    box->p1.y = _cairo_fixed_from_int (y);
-    box->p2.x = _cairo_fixed_from_int (x + w);
-    box->p2.y = _cairo_fixed_from_int (y + h);
 }
 
 static inline cairo_bool_t

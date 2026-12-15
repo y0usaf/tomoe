@@ -39,20 +39,6 @@ static inline struct rect position_bounds(const struct pass *pass, const float *
     }
     return pixel_bounds(pass, x0, y0, x1, y1);
 }
-static inline bool bounds_overlap(const struct rect *bounds, const struct rect *clip) {
-    return bounds->x1 < bounds->x2 && bounds->y1 < bounds->y2 &&
-        bounds->x1 < clip->x2 && bounds->x2 > clip->x1 &&
-        bounds->y1 < clip->y2 && bounds->y2 > clip->y1;
-}
-static inline uint64_t quad_pixels(const struct pass *pass, const float pos[8], const struct rect *clip) {
-    struct rect b = position_bounds(pass, pos, 4);
-    int32_t l = b.x1, r = b.x2, t = b.y1, bot = b.y2;
-    if (clip) {
-        l = clip->x1 > l ? clip->x1 : l; t = clip->y1 > t ? clip->y1 : t;
-        r = clip->x2 < r ? clip->x2 : r; bot = clip->y2 < bot ? clip->y2 : bot;
-    }
-    return (r <= l || bot <= t) ? 0 : (uint64_t)(r - l) * (uint64_t)(bot - t);
-}
 struct gfx_shader_params {
     struct fbox box; double time, mouse_x, mouse_y;
     int frame, trail_count, data_count, window_count;

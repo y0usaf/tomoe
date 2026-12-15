@@ -39,12 +39,6 @@ void *wl_array_add(struct wl_array *a, size_t size) {
     a->size += size;
     return p;
 }
-int wl_array_copy(struct wl_array *a, struct wl_array *src) {
-    if (a->size < src->size) { if (!wl_array_add(a, src->size - a->size)) return -1; }
-    else a->size = src->size;
-    if (src->size) memcpy(a->data, src->data, src->size);
-    return 0;
-}
 bool wire_grow(void **array, uint32_t *cap, uint32_t need, size_t size) {
     if (need <= *cap) return true;
     uint32_t next = *cap ? *cap * 2 : 16;

@@ -1928,19 +1928,6 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
          (%persist-state)
          failure)))))
 
-(defun TOMOE-LOAD (sources changed-source)
-  (let ((*pending-writes* nil) (failure nil))
-    (%catch (lambda () (configure sources changed-source))
-            (lambda (text) (setf failure text)))
-    (%persist-state)
-    failure))
-
-(defun TOMOE-UNMOUNT (name)
-  (let ((*pending-writes* nil) (failure nil))
-    (%catch (lambda () (unmount name)) (lambda (text) (setf failure text)))
-    (%persist-state)
-    failure))
-
 (defun TOMOE-DISPATCH (events &optional serials)
   (let ((*pending-writes* nil))
   (dolist (event events)
@@ -1997,13 +1984,6 @@ stays, and the log says what was refused and why before the caller hears it."
     (if failure
         (error "~A" failure)
         reply)))
-
-(defun TOMOE-COMMAND (name arguments origin)
-  (declare (ignore origin))
-  (let ((*pending-writes* nil) (report (run-command name arguments)))
-    (withdraw-runaways)
-    (%persist-state)
-    report))
 
 (defun TOMOE-INSPECT ()
   (describe-runtime))

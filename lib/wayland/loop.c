@@ -241,7 +241,6 @@ int wl_event_loop_dispatch(struct wl_event_loop *l, int timeout) {
     dispatch_idle(l);
     return 0;
 }
-int wl_event_loop_get_fd(struct wl_event_loop *l) { return l->epoll_fd; }
 void wl_event_loop_set_clock(struct wl_event_loop *l, bool enabled) { l->clock = enabled; }
 void wl_event_loop_set_wake(struct wl_event_loop *l, wl_event_loop_wake_func_t fn, void *data) {
     l->wake = fn; l->wake_data = data;

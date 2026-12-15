@@ -223,7 +223,6 @@ void wl_resource_destroy(struct wl_resource *r) {
 void wl_resource_set_implementation(struct wl_resource *r, const void *impl, void *data, wl_resource_destroy_func_t d) {
     r->implementation = impl; r->data = data; r->destroy = d;
 }
-uint32_t wl_resource_get_id(struct wl_resource *r) { return r->id; }
 struct wl_list *wl_resource_get_link(struct wl_resource *r) { return &r->link; }
 struct wl_resource *wl_resource_from_link(struct wl_list *l) { return wl_container_of(l, (struct wl_resource *)NULL, link); }
 struct wl_client *wl_resource_get_client(struct wl_resource *r) { return r->client; }

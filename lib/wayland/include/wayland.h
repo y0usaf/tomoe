@@ -83,7 +83,6 @@ static inline void wl_array_release(struct wl_array *array) {
 }
 
 void *wl_array_add(struct wl_array *array, size_t size);
-int wl_array_copy(struct wl_array *array, struct wl_array *source);
 
 #define wl_array_for_each(pos, array) \
     for (pos = (array)->data; (array)->size != 0 && \
@@ -97,10 +96,6 @@ static inline double wl_fixed_to_double(wl_fixed_t f) {
 
 static inline wl_fixed_t wl_fixed_from_double(double d) {
     return (wl_fixed_t)round(d * 256.0);
-}
-
-static inline int wl_fixed_to_int(wl_fixed_t f) {
-    return f / 256;
 }
 
 static inline wl_fixed_t wl_fixed_from_int(int i) {
@@ -157,7 +152,6 @@ void wl_event_loop_set_clock(struct wl_event_loop *loop, bool enabled);
 typedef void (*wl_event_loop_wake_func_t)(void *data, uint64_t sleep_ns, uint64_t wake_ns,
     uint64_t sleep_cpu_ns, uint64_t wake_cpu_ns);
 void wl_event_loop_set_wake(struct wl_event_loop *loop, wl_event_loop_wake_func_t fn, void *data);
-int wl_event_loop_get_fd(struct wl_event_loop *loop);
 
 struct wl_listener;
 typedef void (*wl_notify_func_t)(struct wl_listener *listener, void *data);
@@ -177,13 +171,6 @@ static inline void wl_signal_init(struct wl_signal *signal) {
 
 static inline void wl_signal_add(struct wl_signal *signal, struct wl_listener *listener) {
     wl_list_insert(signal->listener_list.prev, &listener->link);
-}
-
-static inline struct wl_listener *wl_signal_get(struct wl_signal *signal, wl_notify_func_t notify) {
-    struct wl_listener *l;
-    wl_list_for_each(l, &signal->listener_list, link)
-        if (l->notify == notify) return l;
-    return NULL;
 }
 
 void wl_signal_emit_mutable(struct wl_signal *signal, void *data);
@@ -230,7 +217,6 @@ void wl_resource_destroy(struct wl_resource *resource);
 void wl_resource_post_event(struct wl_resource *resource, uint32_t opcode, ...);
 void wl_resource_post_error(struct wl_resource *resource, uint32_t code, const char *msg, ...) WL_PRINTF(3, 4);
 void wl_resource_post_no_memory(struct wl_resource *resource);
-uint32_t wl_resource_get_id(struct wl_resource *resource);
 struct wl_list *wl_resource_get_link(struct wl_resource *resource);
 struct wl_resource *wl_resource_from_link(struct wl_list *link);
 struct wl_client *wl_resource_get_client(struct wl_resource *resource);
@@ -288,7 +274,6 @@ int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void),
 void wl_proxy_set_user_data(struct wl_proxy *proxy, void *user_data);
 void *wl_proxy_get_user_data(struct wl_proxy *proxy);
 uint32_t wl_proxy_get_version(struct wl_proxy *proxy);
-uint32_t wl_proxy_get_id(struct wl_proxy *proxy);
 
 struct wl_display *wl_display_connect(const char *name);
 void wl_display_disconnect(struct wl_display *display);
@@ -300,6 +285,5 @@ int wl_display_flush(struct wl_display *display);
 int wl_display_prepare_read(struct wl_display *display);
 int wl_display_read_events(struct wl_display *display);
 void wl_display_cancel_read(struct wl_display *display);
-int wl_display_get_error(struct wl_display *display);
 
 #endif

@@ -117,7 +117,6 @@ int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data) {
 void wl_proxy_set_user_data(struct wl_proxy *p, void *data) { p->user_data = data; }
 void *wl_proxy_get_user_data(struct wl_proxy *p) { return p->user_data; }
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { return p->version; }
-uint32_t wl_proxy_get_id(struct wl_proxy *p) { return p->id; }
 
 static int connect_socket(const char *name) {
     struct sockaddr_un addr = { .sun_family = AF_LOCAL };
@@ -161,7 +160,6 @@ void wl_display_disconnect(struct wl_display *d) {
     free(d->objects); free(d->free_ids); free(d->server_objects); free(d);
 }
 int wl_display_get_fd(struct wl_display *d) { return d->wire.fd; }
-int wl_display_get_error(struct wl_display *d) { return d->last_error; }
 
 static void protocol_error(struct wl_display *d, struct wl_proxy *obj, uint32_t code, const char *text) {
     int err = EPROTO;

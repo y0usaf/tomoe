@@ -272,12 +272,10 @@ struct lisp_runtime {
     uint64_t region_limit;
     uint64_t heap_used;
     struct lisp_region *regions;
-    struct lisp_region *free_regions;
     struct lisp_region arena;
     struct lisp_region system;
     struct lisp_region *cur_region;
     struct lisp_region *generations;
-    uint32_t next_generation_id;
     uint64_t persistent_used;
     bool persistent_dirty;
     uint64_t persistent_high_water;
@@ -301,7 +299,6 @@ struct lisp_runtime {
     int ctl_top;
     lisp_value mv[LISP_MAX_MV];
     int mv_count;
-    struct lisp_region *keep_target;
     uint64_t rng_state;
     bool initialised;
     void *cache_reservation;

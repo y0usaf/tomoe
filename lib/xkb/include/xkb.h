@@ -102,7 +102,6 @@ txkb_keysym_t txkb_keysym_to_upper(txkb_keysym_t ks);
 txkb_keysym_t txkb_keysym_to_lower(txkb_keysym_t ks);
 
 struct txkb_context *txkb_context_new(enum txkb_context_flags flags);
-struct txkb_context *txkb_context_ref(struct txkb_context *context);
 void txkb_context_unref(struct txkb_context *context);
 
 struct txkb_keymap *txkb_keymap_new_from_names(struct txkb_context *context,
@@ -115,21 +114,13 @@ char *txkb_keymap_get_as_string(struct txkb_keymap *keymap,
 
 txkb_keycode_t txkb_keymap_min_keycode(struct txkb_keymap *keymap);
 txkb_keycode_t txkb_keymap_max_keycode(struct txkb_keymap *keymap);
-txkb_mod_index_t txkb_keymap_num_mods(struct txkb_keymap *keymap);
-const char *txkb_keymap_mod_get_name(struct txkb_keymap *keymap, txkb_mod_index_t idx);
 txkb_mod_index_t txkb_keymap_mod_get_index(struct txkb_keymap *keymap, const char *name);
-txkb_layout_index_t txkb_keymap_num_layouts(struct txkb_keymap *keymap);
-const char *txkb_keymap_layout_get_name(struct txkb_keymap *keymap, txkb_layout_index_t idx);
-txkb_led_index_t txkb_keymap_num_leds(struct txkb_keymap *keymap);
-const char *txkb_keymap_led_get_name(struct txkb_keymap *keymap, txkb_led_index_t idx);
 txkb_led_index_t txkb_keymap_led_get_index(struct txkb_keymap *keymap, const char *name);
 int txkb_keymap_key_get_syms_by_level(struct txkb_keymap *keymap,
         txkb_keycode_t key, txkb_layout_index_t layout, txkb_layout_index_t level,
         const txkb_keysym_t **syms_out);
-int txkb_keymap_key_repeats(struct txkb_keymap *keymap, txkb_keycode_t key);
 
 struct txkb_state *txkb_state_new(struct txkb_keymap *keymap);
-struct txkb_state *txkb_state_ref(struct txkb_state *state);
 void txkb_state_unref(struct txkb_state *state);
 enum txkb_state_component txkb_state_update_key(struct txkb_state *state,
         txkb_keycode_t key, enum txkb_key_direction direction);

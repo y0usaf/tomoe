@@ -9,11 +9,6 @@ struct txkb_context *txkb_context_new(enum txkb_context_flags flags) {
     return ctx;
 }
 
-struct txkb_context *txkb_context_ref(struct txkb_context *ctx) {
-    if (ctx) ctx->refcnt++;
-    return ctx;
-}
-
 void txkb_context_unref(struct txkb_context *ctx) {
     if (!ctx) return;
     if (--ctx->refcnt <= 0) free(ctx);
@@ -86,39 +81,12 @@ txkb_keycode_t txkb_keymap_max_keycode(struct txkb_keymap *km) {
     return km ? km->max_keycode : TXKB_KEYCODE_INVALID;
 }
 
-txkb_mod_index_t txkb_keymap_num_mods(struct txkb_keymap *km) {
-    return km ? (txkb_mod_index_t)km->num_mods : 0U;
-}
-
-const char *txkb_keymap_mod_get_name(struct txkb_keymap *km, txkb_mod_index_t idx) {
-    if (!km || idx >= km->num_mods) return NULL;
-    return km->mods[idx].name;
-}
-
 txkb_mod_index_t txkb_keymap_mod_get_index(struct txkb_keymap *km, const char *name) {
     if (!km || !name) return TXKB_MOD_INVALID;
     for (size_t i = 0; i < km->num_mods; i++) {
         if (strcmp(km->mods[i].name, name) == 0) return (txkb_mod_index_t)i;
     }
     return TXKB_MOD_INVALID;
-}
-
-txkb_layout_index_t txkb_keymap_num_layouts(struct txkb_keymap *km) {
-    return km ? km->num_groups : 0U;
-}
-
-const char *txkb_keymap_layout_get_name(struct txkb_keymap *km, txkb_layout_index_t idx) {
-    if (!km || idx >= km->num_group_names) return NULL;
-    return km->group_names[idx];
-}
-
-txkb_led_index_t txkb_keymap_num_leds(struct txkb_keymap *km) {
-    return km ? (txkb_led_index_t)km->num_leds : 0U;
-}
-
-const char *txkb_keymap_led_get_name(struct txkb_keymap *km, txkb_led_index_t idx) {
-    if (!km || idx >= km->num_leds) return NULL;
-    return km->leds[idx].name;
 }
 
 txkb_led_index_t txkb_keymap_led_get_index(struct txkb_keymap *km, const char *name) {
@@ -165,11 +133,6 @@ int txkb_keymap_key_get_syms_by_level(struct txkb_keymap *km,
     if (lv->num_syms == 0) return 0;
     if (syms_out) *syms_out = lv->syms;
     return (int)lv->num_syms;
-}
-
-int txkb_keymap_key_repeats(struct txkb_keymap *km, txkb_keycode_t key) {
-    if (!km || key < km->min_keycode || key > km->max_keycode || key >= km->keys_cap) return 0;
-    return km->keys[key].repeats ? 1 : 0;
 }
 
 #define SYNTHETIC_KEYCODE_LATCH 0xfffffffeU
@@ -755,11 +718,6 @@ struct txkb_state *txkb_state_new(struct txkb_keymap *km) {
     st->upper_scratch = st->inline_upper;
     st->upper_cap = sizeof(st->inline_upper) / sizeof(st->inline_upper[0]);
     state_update_derived(st);
-    return st;
-}
-
-struct txkb_state *txkb_state_ref(struct txkb_state *st) {
-    if (st) st->refcnt++;
     return st;
 }
 

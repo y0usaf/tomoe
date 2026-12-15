@@ -42,9 +42,3 @@
 (defun %plist-remove (key plist)
   (loop for (item value) on plist by #'cddr
         unless (equal item key) append (list item value)))
-
-(defun %error-text (thunk)
-  "THUNK's error message, or NIL when it returned."
-  (let ((message nil))
-    (%catch thunk (lambda (text) (setf message text)))
-    message))

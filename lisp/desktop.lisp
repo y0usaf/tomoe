@@ -553,19 +553,6 @@ carry alone, so the pointer never waits for Lisp while a window follows it.")
                              :theme (state-value snapshot :theme))))
             commands)))
 
-(defun %wallpaper-directory (directory)
-  "DIRECTORY without its trailing slashes."
-  (let ((path directory))
-    (loop while (and (plusp (length path))
-                     (char= (char path (1- (length path))) #\/))
-          do (setf path (subseq path 0 (1- (length path)))))
-    path))
-
-(defun %wallpaper-file-p (path)
-  (or (and (search ".png" path :start2 (max 0 (- (length path) 4)) :test #'string-equal) t)
-      (and (search ".jpg" path :start2 (max 0 (- (length path) 4)) :test #'string-equal) t)
-      (and (search ".jpeg" path :start2 (max 0 (- (length path) 5)) :test #'string-equal) t)))
-
 (defun wallpaper--pick (directory current)
   "A random PNG or JPEG under DIRECTORY other than CURRENT, or CURRENT when there is no other."
   (let ((files (remove current
@@ -1032,21 +1019,6 @@ void mainImage(out vec4 color, in vec2 p) {
                        (and (<= ox cx (+ ox ow)) (<= oy cy (+ oy oh)))))
                    outputs)))
       (first outputs)))
-
-(defun agent-overlay--action-label (state)
-  (let ((action (getf state :action))
-        (detail (getf state :detail))
-        (x (getf state :x 0d0))
-        (y (getf state :y 0d0)))
-    (cond
-      ((or (null action) (zerop (length action))) "leased")
-      ((member action '("click" "double_click" "move") :test #'equal)
-       (format nil "~A ~D,~D"
-               (if (equal action "double_click") "dblclick" action)
-               (round x) (round y)))
-      ((and (stringp detail) (plusp (length detail)))
-       (agent-overlay--clip (format nil "~A ~A" action detail) 22))
-      (t (agent-overlay--clip action 22)))))
 
 (defun agent-overlay--toast-text (reason)
   (case reason
