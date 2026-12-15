@@ -32,6 +32,92 @@ static int find_acc(struct loop_acc *accs, int na, lisp_value var)
 }
 
 
+static bool loop_fail(bool error_on_fail, const char *message)
+{
+    if (!error_on_fail)
+        return false;
+    lisp_error("%s", message);
+}
+
+static bool loop_fail_tokens(bool error_on_fail, lisp_value *tokens, int start, int n,
+        const char *problem, const char *subject)
+{
+    if (!error_on_fail)
+        return false;
+    char shown[600];
+    size_t used = 0;
+    shown[0] = '\0';
+    for (int j = start; j < n && used < sizeof(shown) - 1; j++)
+        used += (size_t)lisp_print(tokens[j], true, shown + used, sizeof(shown) - used);
+    if (subject)
+        lisp_error("%s %s in %s", problem, subject, shown);
+    lisp_error("%s in %s", problem, shown);
+}
+
+static int acc_kind_of(const char *name)
+{
+    static const char *const names[] = {
+        "COLLECT", "APPEND", "NCONC", "SUM", "COUNT", "MAXIMIZE", "MINIMIZE"
+    };
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
+        if (strcmp(name, names[i]) == 0)
+            return i;
+    return -1;
+}
+
+static struct loop_act *new_act(struct loop_plan *plan)
+{
+    if (plan->nb >= 64)
+        return NULL;
+    struct loop_act *act = &plan->acts[plan->nb++];
+    memset(act, 0, sizeof(*act));
+    act->guard = NIL_VAL;
+    act->expr = NIL_VAL;
+    act->forms = NIL_VAL;
+    return act;
+}
+
+static lisp_value do_forms(lisp_value *tokens, int n, int *i)
+{
+    lisp_value forms = LIST1(tokens[(*i)++]);
+    lisp_value tail = forms;
+    while (*i < n && consp(tokens[*i]) && !clause_keyword(tokens[*i])) {
+        CDR(tail) = LIST1(tokens[(*i)++]);
+        tail = CDR(tail);
+    }
+    return forms;
+}
+
+static bool parse_acc_action(struct loop_plan *plan, lisp_value *tokens, int n, int *i,
+        bool error_on_fail, int kind, struct loop_act *act)
+{
+    act->kind = kind;
+    act->expr = tokens[(*i)++];
+    lisp_value var = NIL_VAL;
+    if (*i < n && name_is(tokens[*i], "INTO")) {
+        (*i)++;
+        if (*i >= n)
+            return loop_fail(error_on_fail, "LOOP: missing INTO variable");
+        var = tokens[(*i)++];
+    }
+    int found = var ? find_acc(plan->accs, plan->na, var) : -1;
+    if (found < 0) {
+        if (plan->na >= 16)
+            return loop_fail(error_on_fail, "LOOP: too many accumulators");
+        found = plan->na++;
+        plan->accs[found].kind = (enum loop_acc_kind)kind;
+        plan->accs[found].var = var;
+        plan->accs[found].value = NIL_VAL;
+        plan->accs[found].tail = NIL_VAL;
+        plan->accs[found].anonymous = nilp(var);
+        plan->accs[found].used = false;
+        plan->accs[found].slot = -1;
+    }
+    act->acc = found;
+    return true;
+}
+
+
 bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
 {
     memset(plan, 0, sizeof(*plan));
@@ -44,11 +130,8 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
         tokens[n++] = CAR(p);
         p = CDR(p);
     }
-    if (consp(p)) {
-        if (error_on_fail)
-            lisp_error("LOOP: too many clauses");
-        return false;
-    }
+    if (consp(p))
+        return loop_fail(error_on_fail, "LOOP: too many clauses");
     int i = 0;
     while (i < n) {
         lisp_value token = tokens[i++];
@@ -60,26 +143,17 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
                 lisp_print(token, true, shown, sizeof(shown));
                 lisp_error("LOOP: unsupported clause %s", shown);
             }
-            if (plan->nb >= 64) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many clauses");
-                return false;
-            }
-            struct loop_act *act = &plan->acts[plan->nb++];
-            memset(act, 0, sizeof(*act));
-            act->guard = NIL_VAL;
-            act->expr = NIL_VAL;
+            struct loop_act *act = new_act(plan);
+            if (!act)
+                return loop_fail(error_on_fail, "LOOP: too many clauses");
             act->forms = LIST1(token);
             act->kind = ACT_DO;
             continue;
         }
         const char *name = SYM(token)->name;
         if (strcmp(name, "IF") == 0) {
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: IF needs a test");
-                return false;
-            }
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: IF needs a test");
             lisp_value guard = tokens[i];
             tokens[i - 1] = VAL(symbol_intern(PKG_TOMOE, "WHEN", 4, false));
             int else_at = -1;
@@ -89,11 +163,8 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
                     break;
                 }
             if (else_at >= 0) {
-                if (n + 1 > 512) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: too many clauses");
-                    return false;
-                }
+                if (n + 1 > 512)
+                    return loop_fail(error_on_fail, "LOOP: too many clauses");
                 for (int j = n - 1; j > else_at; j--)
                     tokens[j + 1] = tokens[j];
                 n += 1;
@@ -104,16 +175,10 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
             continue;
         }
         if (strcmp(name, "FOR") == 0 || strcmp(name, "AS") == 0) {
-            if (plan->nf >= 16) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many FOR clauses");
-                return false;
-            }
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: FOR needs a variable");
-                return false;
-            }
+            if (plan->nf >= 16)
+                return loop_fail(error_on_fail, "LOOP: too many FOR clauses");
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: FOR needs a variable");
             struct loop_for *clause = &plan->fors[plan->nf];
             memset(clause, 0, sizeof(*clause));
             clause->pattern = tokens[i++];
@@ -139,134 +204,78 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
             else if (i < n && (name_is(tokens[i], "BELOW") || name_is(tokens[i], "TO") ||
                                name_is(tokens[i], "DOWNTO")))
                 kind = LF_FROM;
-            else {
-                if (!error_on_fail)
-                    return false;
-                char shown[600];
-                size_t used = 0;
-                shown[0] = '\0';
-                for (int j = 0; j < n && used < sizeof(shown) - 1; j++)
-                    used += (size_t)lisp_print(tokens[j], true, shown + used, sizeof(shown) - used);
-                lisp_error("LOOP: bad FOR clause in %s", shown);
-            }
+            else
+                return loop_fail_tokens(error_on_fail, tokens, 0, n,
+                    "LOOP: bad FOR clause", NULL);
             clause->kind = kind;
             if (kind == LF_IN || kind == LF_ON || kind == LF_ACROSS) {
                 i++;
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing list");
-                    return false;
-                }
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing list");
                 clause->expr = tokens[i++];
             } else if (kind == LF_EQ) {
                 i++;
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing initial value");
-                    return false;
-                }
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing initial value");
                 clause->expr = tokens[i++];
                 if (i < n && name_is(tokens[i], "THEN")) {
                     i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing THEN value");
-                        return false;
-                    }
+                    if (i >= n)
+                        return loop_fail(error_on_fail, "LOOP: missing THEN value");
                     clause->then_expr = tokens[i++];
                 }
             } else {
                 clause->from_expr = make_int(0);
                 if (name_is(tokens[i], "FROM")) {
                     i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing start");
-                        return false;
-                    }
+                    if (i >= n)
+                        return loop_fail(error_on_fail, "LOOP: missing start");
                     clause->from_expr = tokens[i++];
                 }
-                if (i < n && name_is(tokens[i], "TO")) {
-                    clause->bound_kind = LB_TO;
+                if (i < n && (name_is(tokens[i], "TO") || name_is(tokens[i], "BELOW") ||
+                              name_is(tokens[i], "DOWNTO"))) {
+                    clause->bound_kind = name_is(tokens[i], "TO") ? LB_TO :
+                        name_is(tokens[i], "BELOW") ? LB_BELOW : LB_DOWNTO;
                     i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing bound");
-                        return false;
-                    }
-                    clause->bound = tokens[i++];
-                } else if (i < n && name_is(tokens[i], "BELOW")) {
-                    clause->bound_kind = LB_BELOW;
-                    i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing bound");
-                        return false;
-                    }
-                    clause->bound = tokens[i++];
-                } else if (i < n && name_is(tokens[i], "DOWNTO")) {
-                    clause->bound_kind = LB_DOWNTO;
-                    i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing bound");
-                        return false;
-                    }
+                    if (i >= n)
+                        return loop_fail(error_on_fail, "LOOP: missing bound");
                     clause->bound = tokens[i++];
                 }
             }
             if (i < n && name_is(tokens[i], "BY")) {
                 i++;
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing BY value");
-                    return false;
-                }
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing BY value");
                 clause->by = tokens[i++];
             }
             plan->nf++;
             continue;
         }
         if (strcmp(name, "WITH") == 0) {
-            if (plan->nw >= 32) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many WITH clauses");
-                return false;
-            }
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: WITH needs a variable");
-                return false;
-            }
+            if (plan->nw >= 32)
+                return loop_fail(error_on_fail, "LOOP: too many WITH clauses");
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: WITH needs a variable");
             plan->with_vars[plan->nw] = tokens[i++];
             plan->with_inits[plan->nw] = NIL_VAL;
             if (i < n && name_is(tokens[i], "=")) {
                 i++;
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing WITH value");
-                    return false;
-                }
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing WITH value");
                 plan->with_inits[plan->nw] = tokens[i++];
             }
             plan->nw++;
             continue;
         }
         if (strcmp(name, "REPEAT") == 0) {
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: REPEAT needs a count");
-                return false;
-            }
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: REPEAT needs a count");
             plan->repeat_expr = tokens[i++];
             continue;
         }
         if (strcmp(name, "WHILE") == 0) {
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: WHILE needs a test");
-                return false;
-            }
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: WHILE needs a test");
             if (plan->nf > 0)
                 plan->while_after_for = true;
             plan->while_expr = tokens[i++];
@@ -274,124 +283,35 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
         }
         if (strcmp(name, "WHEN") == 0 || strcmp(name, "UNLESS") == 0) {
             bool negate = strcmp(name, "UNLESS") == 0;
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: WHEN needs a test");
-                return false;
-            }
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: WHEN needs a test");
             lisp_value guard = tokens[i++];
-            if (i >= n) {
-                if (!error_on_fail)
-                    return false;
-                char shown[600];
-                size_t used = 0;
-                shown[0] = '\0';
-                for (int j = 0; j < n && used < sizeof(shown) - 1; j++)
-                    used += (size_t)lisp_print(tokens[j], true, shown + used, sizeof(shown) - used);
-                lisp_error("LOOP: WHEN needs a clause in %s", shown);
-            }
-            lisp_value sub = tokens[i++];
-            if (!symbolp(sub)) {
-                if (!error_on_fail)
-                    return false;
-                char shown[600];
-                size_t used = 0;
-                shown[0] = '\0';
-                for (int j = 0; j < n && used < sizeof(shown) - 1; j++)
-                    used += (size_t)lisp_print(tokens[j], true, shown + used, sizeof(shown) - used);
-                lisp_error("LOOP: WHEN needs a clause, saw %s in %s", "value", shown);
-            }
-            const char *subname = SYM(sub)->name;
-            if (plan->nb >= 64) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many clauses");
-                return false;
-            }
-            struct loop_act *act = &plan->acts[plan->nb++];
-            memset(act, 0, sizeof(*act));
+            if (i >= n || !symbolp(tokens[i]))
+                return loop_fail_tokens(error_on_fail, tokens, 0, n,
+                    i >= n ? "LOOP: WHEN needs a clause" : "LOOP: WHEN needs a clause, saw",
+                    i >= n ? NULL : "value");
+            const char *subname = SYM(tokens[i++])->name;
+            struct loop_act *act = new_act(plan);
+            if (!act)
+                return loop_fail(error_on_fail, "LOOP: too many clauses");
             act->guard = guard;
             act->negate = negate;
-            act->expr = NIL_VAL;
-            act->forms = NIL_VAL;
-            if (strcmp(subname, "COLLECT") == 0 || strcmp(subname, "APPEND") == 0 ||
-                strcmp(subname, "NCONC") == 0 || strcmp(subname, "SUM") == 0 ||
-                strcmp(subname, "COUNT") == 0 || strcmp(subname, "MAXIMIZE") == 0 ||
-                strcmp(subname, "MINIMIZE") == 0) {
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing expression");
+            int kind = acc_kind_of(subname);
+            if (kind >= 0) {
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing expression");
+                if (!parse_acc_action(plan, tokens, n, &i, error_on_fail, kind, act))
                     return false;
-                }
-                act->expr = tokens[i++];
-                int kind = ACC_COLLECT;
-                int actkind = ACT_COLLECT;
-                if (strcmp(subname, "APPEND") == 0) {
-                    kind = ACC_APPEND;
-                    actkind = ACT_APPEND;
-                } else if (strcmp(subname, "NCONC") == 0) {
-                    kind = ACC_NCONC;
-                    actkind = ACT_NCONC;
-                } else if (strcmp(subname, "SUM") == 0) {
-                    kind = ACC_SUM;
-                    actkind = ACT_SUM;
-                } else if (strcmp(subname, "COUNT") == 0) {
-                    kind = ACC_COUNT;
-                    actkind = ACT_COUNT;
-                } else if (strcmp(subname, "MAXIMIZE") == 0) {
-                    kind = ACC_MAX;
-                    actkind = ACT_MAX;
-                } else if (strcmp(subname, "MINIMIZE") == 0) {
-                    kind = ACC_MIN;
-                    actkind = ACT_MIN;
-                }
-                act->kind = actkind;
-                lisp_value var = NIL_VAL;
-                if (i < n && name_is(tokens[i], "INTO")) {
-                    i++;
-                    if (i >= n) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: missing INTO variable");
-                        return false;
-                    }
-                    var = tokens[i++];
-                }
-                int found = var ? find_acc(plan->accs, plan->na, var) : -1;
-                if (found < 0) {
-                    if (plan->na >= 16) {
-                        if (error_on_fail)
-                            lisp_error("LOOP: too many accumulators");
-                        return false;
-                    }
-                    found = plan->na++;
-                    plan->accs[found].kind = kind;
-                    plan->accs[found].var = var;
-                    plan->accs[found].value = NIL_VAL;
-                    plan->accs[found].tail = NIL_VAL;
-                    plan->accs[found].anonymous = nilp(var);
-                    plan->accs[found].used = false;
-                    plan->accs[found].slot = -1;
-                }
-                act->acc = found;
             } else if (strcmp(subname, "DO") == 0 || strcmp(subname, "RETURN") == 0 ||
                        strcmp(subname, "THEREIS") == 0) {
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing form");
-                    return false;
-                }
-                lisp_value first = tokens[i++];
+                if (i >= n)
+                    return loop_fail(error_on_fail, "LOOP: missing form");
                 if (strcmp(subname, "DO") == 0) {
                     act->kind = ACT_DO;
-                    lisp_value forms = LIST1(first);
-                    lisp_value tail = forms;
-                    while (i < n && consp(tokens[i]) && !clause_keyword(tokens[i])) {
-                        CDR(tail) = LIST1(tokens[i++]);
-                        tail = CDR(tail);
-                    }
-                    act->forms = forms;
+                    act->forms = do_forms(tokens, n, &i);
                 } else {
                     act->kind = strcmp(subname, "RETURN") == 0 ? ACT_RETURN : ACT_THEREIS;
-                    act->expr = first;
+                    act->expr = tokens[i++];
                 }
             } else {
                 if (error_on_fail)
@@ -400,120 +320,34 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
             }
             continue;
         }
-        if (strcmp(name, "COLLECT") == 0 || strcmp(name, "APPEND") == 0 ||
-            strcmp(name, "NCONC") == 0 || strcmp(name, "SUM") == 0 ||
-            strcmp(name, "COUNT") == 0 || strcmp(name, "MAXIMIZE") == 0 ||
-            strcmp(name, "MINIMIZE") == 0) {
-            if (plan->nb >= 64) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many clauses");
+        int acc_kind = acc_kind_of(name);
+        if (acc_kind >= 0) {
+            if (plan->nb >= 64)
+                return loop_fail(error_on_fail, "LOOP: too many clauses");
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: missing expression");
+            struct loop_act *act = new_act(plan);
+            if (!act || !parse_acc_action(plan, tokens, n, &i, error_on_fail, acc_kind, act))
                 return false;
-            }
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: missing expression");
-                return false;
-            }
-            struct loop_act *act = &plan->acts[plan->nb++];
-            memset(act, 0, sizeof(*act));
-            act->guard = NIL_VAL;
-            act->expr = NIL_VAL;
-            act->forms = NIL_VAL;
-            int kind = ACC_COLLECT;
-            int actkind = ACT_COLLECT;
-            if (strcmp(name, "APPEND") == 0) {
-                kind = ACC_APPEND;
-                actkind = ACT_APPEND;
-            } else if (strcmp(name, "NCONC") == 0) {
-                kind = ACC_NCONC;
-                actkind = ACT_NCONC;
-            } else if (strcmp(name, "SUM") == 0) {
-                kind = ACC_SUM;
-                actkind = ACT_SUM;
-            } else if (strcmp(name, "COUNT") == 0) {
-                kind = ACC_COUNT;
-                actkind = ACT_COUNT;
-            } else if (strcmp(name, "MAXIMIZE") == 0) {
-                kind = ACC_MAX;
-                actkind = ACT_MAX;
-            } else if (strcmp(name, "MINIMIZE") == 0) {
-                kind = ACC_MIN;
-                actkind = ACT_MIN;
-            }
-            act->kind = actkind;
-            act->expr = tokens[i++];
-            lisp_value var = NIL_VAL;
-            if (i < n && name_is(tokens[i], "INTO")) {
-                i++;
-                if (i >= n) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: missing INTO variable");
-                    return false;
-                }
-                var = tokens[i++];
-            }
-            int found = var ? find_acc(plan->accs, plan->na, var) : -1;
-            if (found < 0) {
-                if (plan->na >= 16) {
-                    if (error_on_fail)
-                        lisp_error("LOOP: too many accumulators");
-                    return false;
-                }
-                found = plan->na++;
-                plan->accs[found].kind = kind;
-                plan->accs[found].var = var;
-                plan->accs[found].value = NIL_VAL;
-                plan->accs[found].tail = NIL_VAL;
-                plan->accs[found].anonymous = nilp(var);
-                plan->accs[found].used = false;
-                plan->accs[found].slot = -1;
-            }
-            act->acc = found;
             continue;
         }
         if (strcmp(name, "DO") == 0) {
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: DO needs a form");
-                return false;
-            }
-            if (plan->nb >= 64) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many clauses");
-                return false;
-            }
-            struct loop_act *act = &plan->acts[plan->nb++];
-            memset(act, 0, sizeof(*act));
-            act->guard = NIL_VAL;
-            act->expr = NIL_VAL;
-            act->forms = NIL_VAL;
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: DO needs a form");
+            struct loop_act *act = new_act(plan);
+            if (!act)
+                return loop_fail(error_on_fail, "LOOP: too many clauses");
             act->kind = ACT_DO;
-            lisp_value forms = LIST1(tokens[i++]);
-            lisp_value tail = forms;
-            while (i < n && consp(tokens[i]) && !clause_keyword(tokens[i])) {
-                CDR(tail) = LIST1(tokens[i++]);
-                tail = CDR(tail);
-            }
-            act->forms = forms;
+            act->forms = do_forms(tokens, n, &i);
             continue;
         }
         if (strcmp(name, "RETURN") == 0 || strcmp(name, "THEREIS") == 0 ||
             strcmp(name, "ALWAYS") == 0) {
-            if (i >= n) {
-                if (error_on_fail)
-                    lisp_error("LOOP: missing expression");
-                return false;
-            }
-            if (plan->nb >= 64) {
-                if (error_on_fail)
-                    lisp_error("LOOP: too many clauses");
-                return false;
-            }
-            struct loop_act *act = &plan->acts[plan->nb++];
-            memset(act, 0, sizeof(*act));
-            act->guard = NIL_VAL;
-            act->expr = NIL_VAL;
-            act->forms = NIL_VAL;
+            if (i >= n)
+                return loop_fail(error_on_fail, "LOOP: missing expression");
+            struct loop_act *act = new_act(plan);
+            if (!act)
+                return loop_fail(error_on_fail, "LOOP: too many clauses");
             act->kind = strcmp(name, "RETURN") == 0 ? ACT_RETURN :
                         strcmp(name, "ALWAYS") == 0 ? ACT_ALWAYS : ACT_THEREIS;
             act->expr = tokens[i++];
@@ -531,18 +365,11 @@ bool loop_parse(lisp_value clauses, struct loop_plan *plan, bool error_on_fail)
         }
         if (strcmp(name, "END") == 0)
             continue;
-        if (!error_on_fail)
-            return false;
-        char shown[600];
-        size_t used = 0;
-        shown[0] = '\0';
-        for (int j = i - 1; j < n && used < sizeof(shown) - 1; j++)
-            used += (size_t)lisp_print(tokens[j], true, shown + used, sizeof(shown) - used);
-        lisp_error("LOOP: unsupported clause %s in %s", name, shown);
+        return loop_fail_tokens(error_on_fail, tokens, i - 1, n,
+            "LOOP: unsupported clause", name);
     }
     for (int k = 0; k < plan->nb; k++)
         if (plan->acts[k].kind == ACT_ALWAYS)
             plan->always_used = true;
     return true;
 }
-

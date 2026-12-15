@@ -2,7 +2,6 @@
 
 
 #include "stroke.h"
-#include "stroke.h"
 
 static void
 _cairo_pen_compute_slopes (cairo_pen_t *pen);
@@ -15,11 +14,6 @@ _cairo_pen_init (cairo_pen_t	*pen,
 {
     int i;
     int reflect;
-
-    if (CAIRO_INJECT_FAULT ())
-	return _cairo_error (CAIRO_STATUS_NO_MEMORY);
-
-    VG (VALGRIND_MAKE_MEM_UNDEFINED (pen, sizeof (cairo_pen_t)));
 
     pen->radius = radius;
     pen->tolerance = tolerance;
@@ -62,7 +56,6 @@ _cairo_pen_fini (cairo_pen_t *pen)
     if (pen->vertices != pen->vertices_embedded)
 	free (pen->vertices);
 
-    VG (VALGRIND_MAKE_MEM_UNDEFINED (pen, sizeof (cairo_pen_t)));
 }
 
 

@@ -3,9 +3,6 @@
 
 #include "stroke.h"
 
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
 
 void
 _cairo_boxes_init (cairo_boxes_t *boxes)

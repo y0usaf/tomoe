@@ -37,18 +37,6 @@ struct drect { int x0, y0, x1, y1; };
 int32_t dp_fixed_from_double(double d);
 double dp_fixed_to_double(int32_t f);
 
-struct dp_span_entry { int x; unsigned char coverage; };
-
-struct dp_span_band { int y, height, first, count, end; };
-
-struct dp_spans {
-    struct dp_span_band *bands;
-    int band_count, band_capacity;
-    struct dp_span_entry *entries;
-    int entry_count, entry_capacity;
-    struct drect extents;
-};
-
 struct dp_edge {
     px_point_t p1, p2;
     px_fixed_t top, bottom;
@@ -68,19 +56,8 @@ struct dp_polygon {
 
 void dp_polygon_init(struct dp_polygon *polygon);
 void dp_polygon_set_limit(struct dp_polygon *polygon, px_box_t limit);
-void dp_polygon_intersect_with_boxes(struct dp_polygon *polygon, const px_box_t *boxes,
-    int num_boxes);
 void dp_polygon_add_edge(struct dp_polygon *polygon, px_point_t p1, px_point_t p2, int dir);
-void dp_polygon_add_line(struct dp_polygon *polygon, px_point_t p1, px_point_t p2,
-    int32_t top, int32_t bottom, int dir);
 void dp_polygon_fini(struct dp_polygon *polygon);
-bool dp_path_fill_to_polygon(const struct dpath *path, const px_box_t *limit,
-    struct dp_polygon *polygon);
-int dp_path_rect_boxes(const struct dpath *path, px_box_t *boxes, int max);
-bool dp_polygon_fill_mask(const struct dp_polygon *polygon, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, struct dp_spans *spans);
-bool dp_box_mask(px_box_t box, struct drect clip, unsigned char *mask, int stride,
-    int mask_x, int mask_y, struct dp_spans *spans);
 
 void dpath_init(struct dpath *path);
 void dpath_fini(struct dpath *path);
@@ -100,10 +77,6 @@ uint32_t dp_component_add(uint32_t x, uint32_t y);
 
 bool dp_fill_mask(const struct dpath *path, struct drect clip,
     unsigned char *mask, int stride, int mask_x, int mask_y, int antialias);
-bool dp_fill_mask_spans(const struct dpath *path, struct drect clip,
-    unsigned char *mask, int stride, int mask_x, int mask_y, int antialias,
-    struct dp_spans *spans);
-void dp_spans_fini(struct dp_spans *spans);
 
 bool dp_stroke_mask(const struct dpath *path, double width, int cap, int join,
     double miter_limit, struct drect clip,
@@ -113,38 +86,17 @@ struct dmatrix { double xx, yx, xy, yy, x0, y0; };
 
 struct dp_pattern { double xx, yx, xy, yy, x0, y0; };
 
-struct dp_pattern dp_surface_pattern(double tx, double ty, double sx, double sy,
-    double x, double y);
-
-struct drect dp_path_extents(const struct dpath *path);
-
-enum { DP_IMAGE_ARGB32, DP_IMAGE_RGB24, DP_IMAGE_RGBA_FLOAT, DP_IMAGE_RGB_FLOAT };
-enum { DP_FILTER_NEAREST, DP_FILTER_BILINEAR, DP_FILTER_GOOD };
 enum { DP_EXTEND_NONE, DP_EXTEND_PAD, DP_EXTEND_REPEAT, DP_EXTEND_REFLECT };
-enum { DP_OP_OVER, DP_OP_SOURCE };
-
-struct dp_image {
-    const void *pixels;
-    int width, height, stride, format;
-};
 
 struct dp_coverage {
     const unsigned char *pixels;
     int stride, x, y;
-    const struct dp_spans *spans;
 };
-
-void dp_paint_surface(uint32_t *dst, int dst_stride, struct drect clip,
-    const struct dp_image *src, const struct dp_pattern *pattern,
-    int filter, int extend, int op, const struct dp_coverage *coverage,
-    int dst_w, int dst_h, int extents_x, int extents_y, int extents_w, int extents_h);
 
 enum { DP_GRADIENT_LINEAR, DP_GRADIENT_RADIAL };
 enum { DP_GRADIENT_STOPS = 16 };
 
 struct dp_gradient_stop { double offset; uint32_t rgba; };
-
-struct dp_gradient_stop16 { double offset; uint16_t a, r, g, b; };
 
 struct dp_gradient {
     int radial, stop_count, extend;
@@ -152,19 +104,6 @@ struct dp_gradient {
     struct dp_pattern matrix;
     struct dp_gradient_stop stops[DP_GRADIENT_STOPS];
 };
-
-bool dp_gradient_extents(const struct dp_gradient *gradient, struct drect *extents);
-
-struct dp_gradient16 {
-    int radial, stop_count, extend;
-    double p1x, p1y, p2x, p2y, r1, r2;
-    struct dp_pattern matrix;
-    struct dp_gradient_stop16 stops[DP_GRADIENT_STOPS];
-};
-
-void dp_paint_gradient16(uint32_t *dst, int dst_stride, struct drect clip,
-    const struct dp_gradient16 *gradient, const struct dp_coverage *coverage,
-    int dst_w, int dst_h, int extents_x, int extents_y, int extents_w, int extents_h);
 
 void dp_paint_gradient(uint32_t *dst, int dst_stride, struct drect clip,
     const struct dp_gradient *gradient, const struct dp_coverage *coverage,

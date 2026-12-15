@@ -154,30 +154,17 @@ void ui_asset_shader_built(struct tomoe *s, uint64_t build, const void *spirv, s
     ui_backdrops_ready(s);
 }
 
-static bool spirv_valid(const unsigned char *bytes, size_t length) {
-    uint32_t magic;
-    if (length < 20 || (length & 3) || length > TPL_SHADER_SPIRV_MAX) return false;
-    memcpy(&magic, bytes, sizeof(magic));
-    return magic == 0x07230203u;
-}
-
-static uint64_t shader_fnv(uint64_t h, const void *data, size_t len) {
-    const unsigned char *p = data;
-    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
-    return h;
-}
-
 static uint64_t shader_source_hash(const unsigned char *src, size_t len) {
-    uint64_t h = shader_fnv(UINT64_C(0xcbf29ce484222325), tomoe_vk_prelude,
+    uint64_t h = tomoe_fnv64(UINT64_C(0xcbf29ce484222325), tomoe_vk_prelude,
         sizeof(tomoe_vk_prelude) - 1);
-    h = shader_fnv(h, src, len);
-    return shader_fnv(h, tomoe_vk_main, sizeof(tomoe_vk_main) - 1);
+    h = tomoe_fnv64(h, src, len);
+    return tomoe_fnv64(h, tomoe_vk_main, sizeof(tomoe_vk_main) - 1);
 }
 
 static enum asset_status shader_finish_spirv(struct tomoe *s, struct ui_asset *asset,
         const unsigned char *bytes, size_t length, uint64_t available) {
     if (length > available) return ASSET_HARD;
-    if (!s->renderer || !gfx_spirv_shaders(s->renderer) || !spirv_valid(bytes, length))
+    if (!s->renderer || !gfx_spirv_shaders(s->renderer) || !tomoe_spirv_valid(bytes, length, TPL_SHADER_SPIRV_MAX))
         return ASSET_MISSING;
     asset->shader = gfx_user_shader(s->renderer, bytes, length);
     if (!asset->shader) return ASSET_MISSING;
@@ -239,7 +226,7 @@ static enum asset_status shader_start(struct tomoe *s, struct ui_asset *asset,
         status = read_asset(asset->path, TPL_SHADER_SPIRV_MAX, &data);
     }
     if (status != ASSET_OK) return status;
-    if (!glsl && spirv_valid(data.bytes, data.length)) {
+    if (!glsl && tomoe_spirv_valid(data.bytes, data.length, TPL_SHADER_SPIRV_MAX)) {
         status = shader_finish_spirv(s, asset, data.bytes, data.length, available);
         free(data.bytes);
         return status;

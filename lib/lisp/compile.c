@@ -815,6 +815,56 @@ static void cc_declare_pattern_vars(struct cc_fn *cc, lisp_value pat, uint16_t *
     }
 }
 
+static bool cc_emit_and_or(struct cc_fn *cc, lisp_value args, bool want_mv, bool tail, bool is_and)
+{
+    if (nilp(args)) {
+        cc_emit(cc, INST(is_and ? OP_T : OP_NIL, 0, 0));
+        if (want_mv)
+            cc_emit(cc, INST(OP_MV1, 0, 0));
+        return !cc->failed;
+    }
+    int jmps[128];
+    int nj = 0;
+    for (lisp_value p = args; consp(p); p = CDR(p)) {
+        bool last = nilp(CDR(p));
+        if (!cc_emit_expr(cc, CAR(p), last ? want_mv : false, last ? tail : false))
+            return false;
+        if (!last) {
+            if (nj >= 128)
+                return false;
+            jmps[nj++] = cc_emit_jmp(cc, is_and ? OP_JMP_NIL_KEEP : OP_JMP_NOT_NIL_KEEP);
+        }
+    }
+    int j_end = cc_emit_jmp(cc, OP_JMP);
+    for (int i = 0; i < nj; i++)
+        cc_patch_jmp(cc, jmps[i]);
+    if (want_mv)
+        cc_emit(cc, INST(OP_MV1, 0, 0));
+    cc_patch_jmp(cc, j_end);
+    return !cc->failed;
+}
+
+static int cc_loop_enter(struct cc_fn *cc)
+{
+    if (cc->loop_depth >= CC_MAX_LOOPS)
+        return -1;
+    int idx = cc->loop_depth++;
+    cc->loops[idx].break_count = 0;
+    cc->loops[idx].dyn_depth = cc->dyn_depth;
+    cc->loops[idx].stack_depth = cc->stack_depth;
+    return idx;
+}
+
+static bool cc_loop_leave(struct cc_fn *cc, int loop_idx, uint32_t saved_vars, uint16_t saved_slot)
+{
+    for (int i = 0; i < cc->loops[loop_idx].break_count; i++)
+        cc_patch_jmp(cc, cc->loops[loop_idx].breaks[i]);
+    cc->loop_depth--;
+    cc->var_count = saved_vars;
+    cc->next_slot = saved_slot;
+    return !cc->failed;
+}
+
 static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
 {
     struct loop_plan plan;
@@ -943,14 +993,11 @@ static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
         cc_declare_pattern_vars(cc, f->pattern, for_var_slots[i], &for_var_counts[i]);
     }
 
-    if (cc->loop_depth >= CC_MAX_LOOPS) {
+    int loop_idx = cc_loop_enter(cc);
+    if (loop_idx < 0) {
         cc->failed = true;
         return false;
     }
-    int loop_idx = cc->loop_depth++;
-    cc->loops[loop_idx].break_count = 0;
-    cc->loops[loop_idx].dyn_depth = cc->dyn_depth;
-    cc->loops[loop_idx].stack_depth = cc->stack_depth;
 
     int exit_jmps[64];
     int exit_jmp_count = 0;
@@ -1220,13 +1267,7 @@ static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
 
     for (int i = 0; i < early_return_count; i++)
         cc_patch_jmp(cc, early_return_jmps[i]);
-    for (int i = 0; i < cc->loops[loop_idx].break_count; i++)
-        cc_patch_jmp(cc, cc->loops[loop_idx].breaks[i]);
-
-    cc->loop_depth--;
-    cc->var_count = saved_vars;
-    cc->next_slot = saved_slot;
-    return !cc->failed;
+    return cc_loop_leave(cc, loop_idx, saved_vars, saved_slot);
 }
 
 static bool cc_try_inline_builtin(struct cc_fn *cc, struct lisp_symbol *sym, lisp_value args, uint32_t argc,
@@ -1797,60 +1838,10 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
             cc_emit(cc, INST(OP_MV_RESTORE, 0, 0));
         return !cc->failed;
     }
-    case SF_AND: {
-        if (nilp(args)) {
-            cc_emit(cc, INST(OP_T, 0, 0));
-            if (want_mv)
-                cc_emit(cc, INST(OP_MV1, 0, 0));
-            return !cc->failed;
-        }
-        int jmps[128];
-        int nj = 0;
-        for (lisp_value p = args; consp(p); p = CDR(p)) {
-            bool last = nilp(CDR(p));
-            if (!cc_emit_expr(cc, CAR(p), last ? want_mv : false, last ? tail : false))
-                return false;
-            if (!last) {
-                if (nj >= 128)
-                    return false;
-                jmps[nj++] = cc_emit_jmp(cc, OP_JMP_NIL_KEEP);
-            }
-        }
-        int j_end = cc_emit_jmp(cc, OP_JMP);
-        for (int i = 0; i < nj; i++)
-            cc_patch_jmp(cc, jmps[i]);
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
-        cc_patch_jmp(cc, j_end);
-        return !cc->failed;
-    }
-    case SF_OR: {
-        if (nilp(args)) {
-            cc_emit(cc, INST(OP_NIL, 0, 0));
-            if (want_mv)
-                cc_emit(cc, INST(OP_MV1, 0, 0));
-            return !cc->failed;
-        }
-        int jmps[128];
-        int nj = 0;
-        for (lisp_value p = args; consp(p); p = CDR(p)) {
-            bool last = nilp(CDR(p));
-            if (!cc_emit_expr(cc, CAR(p), last ? want_mv : false, last ? tail : false))
-                return false;
-            if (!last) {
-                if (nj >= 128)
-                    return false;
-                jmps[nj++] = cc_emit_jmp(cc, OP_JMP_NOT_NIL_KEEP);
-            }
-        }
-        int j_end = cc_emit_jmp(cc, OP_JMP);
-        for (int i = 0; i < nj; i++)
-            cc_patch_jmp(cc, jmps[i]);
-        if (want_mv)
-            cc_emit(cc, INST(OP_MV1, 0, 0));
-        cc_patch_jmp(cc, j_end);
-        return !cc->failed;
-    }
+    case SF_AND:
+        return cc_emit_and_or(cc, args, want_mv, tail, true);
+    case SF_OR:
+        return cc_emit_and_or(cc, args, want_mv, tail, false);
     case SF_COND: {
         int end_jmps[128];
         int nend = 0;
@@ -2195,12 +2186,9 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
         cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, var_slot));
         if (boxed)
             cc_emit(cc, INST(OP_BOX_LOCAL, 0, var_slot));
-        if (cc->loop_depth >= CC_MAX_LOOPS)
+        int loop_idx = cc_loop_enter(cc);
+        if (loop_idx < 0)
             return false;
-        int loop_idx = cc->loop_depth++;
-        cc->loops[loop_idx].break_count = 0;
-        cc->loops[loop_idx].dyn_depth = cc->dyn_depth;
-        cc->loops[loop_idx].stack_depth = cc->stack_depth;
         int loop_start = (int)cc->ins_count;
         int j_exit = (int)cc->ins_count;
         cc_emit(cc, INST(OP_LOOP_STEP_IN, list_slot, 0));
@@ -2233,12 +2221,7 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
             if (want_mv)
                 cc_emit(cc, INST(OP_MV1, 0, 0));
         }
-        for (int i = 0; i < cc->loops[loop_idx].break_count; i++)
-            cc_patch_jmp(cc, cc->loops[loop_idx].breaks[i]);
-        cc->loop_depth--;
-        cc->var_count = saved_vars;
-        cc->next_slot = saved_slot;
-        return !cc->failed;
+        return cc_loop_leave(cc, loop_idx, saved_vars, saved_slot);
     }
     case SF_DOTIMES: {
         if (!consp(args) || !consp(CAR(args)) || !symbolp(CAR(CAR(args))) || !consp(CDR(CAR(args))))
@@ -2259,12 +2242,9 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
         cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, var_slot));
         if (boxed)
             cc_emit(cc, INST(OP_BOX_LOCAL, 0, var_slot));
-        if (cc->loop_depth >= CC_MAX_LOOPS)
+        int loop_idx = cc_loop_enter(cc);
+        if (loop_idx < 0)
             return false;
-        int loop_idx = cc->loop_depth++;
-        cc->loops[loop_idx].break_count = 0;
-        cc->loops[loop_idx].dyn_depth = cc->dyn_depth;
-        cc->loops[loop_idx].stack_depth = cc->stack_depth;
         int loop_start = (int)cc->ins_count;
         cc_emit(cc, INST(OP_STEP, 0, 0));
         cc_emit(cc, INST(boxed ? OP_GET_BOX : OP_GET_LOCAL, 0, var_slot));
@@ -2294,12 +2274,7 @@ static bool cc_emit_special(struct cc_fn *cc, lisp_value form, uint32_t id, bool
             if (want_mv)
                 cc_emit(cc, INST(OP_MV1, 0, 0));
         }
-        for (int i = 0; i < cc->loops[loop_idx].break_count; i++)
-            cc_patch_jmp(cc, cc->loops[loop_idx].breaks[i]);
-        cc->loop_depth--;
-        cc->var_count = saved_vars;
-        cc->next_slot = saved_slot;
-        return !cc->failed;
+        return cc_loop_leave(cc, loop_idx, saved_vars, saved_slot);
     }
     case SF_LOOP:
         return cc_emit_loop(cc, args, want_mv);
@@ -3124,6 +3099,27 @@ void lisp_compile_closure(struct lisp_function *fn)
 
 static lisp_value vm_run(uint32_t stop_fp);
 
+static lisp_value vm_default_arg(const struct lisp_code *code, struct lisp_function *fn,
+    lisp_value *base)
+{
+    struct lisp_function tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.h.type = LT_FUNCTION;
+    tmp.kind = FN_CLOSURE;
+    tmp.code = code;
+    tmp.gen = code->gen;
+    lisp_value up[CC_MAX_UPVALS];
+    if (code->upval_count) {
+        for (uint32_t u = 0; u < code->upval_count; u++) {
+            const struct vm_updesc *d = &code->updesc[u];
+            up[u] = d->is_local ? base[d->index] : fn->upvals[d->index];
+        }
+        tmp.upvals = up;
+        tmp.upval_count = code->upval_count;
+    }
+    return lisp_vm_apply(&tmp, 0, NULL);
+}
+
 static void vm_bind_complex(const struct lisp_code *code, struct lisp_function *fn,
     int argc, lisp_value *argv, uint32_t base_idx)
 {
@@ -3143,22 +3139,7 @@ static void vm_bind_complex(const struct lisp_code *code, struct lisp_function *
             if (sup) {
                 base[ps->slot] = argv[arg_i++];
             } else if (ps->default_code) {
-                struct lisp_function tmp;
-                memset(&tmp, 0, sizeof(tmp));
-                tmp.h.type = LT_FUNCTION;
-                tmp.kind = FN_CLOSURE;
-                tmp.code = ps->default_code;
-                tmp.gen = ps->default_code->gen;
-                lisp_value up[CC_MAX_UPVALS];
-                if (ps->default_code->upval_count) {
-                    for (uint32_t u = 0; u < ps->default_code->upval_count; u++) {
-                        const struct vm_updesc *d = &ps->default_code->updesc[u];
-                        up[u] = d->is_local ? base[d->index] : fn->upvals[d->index];
-                    }
-                    tmp.upvals = up;
-                    tmp.upval_count = ps->default_code->upval_count;
-                }
-                base[ps->slot] = lisp_vm_apply(&tmp, 0, NULL);
+                base[ps->slot] = vm_default_arg(ps->default_code, fn, base);
             } else {
                 base[ps->slot] = NIL_VAL;
             }
@@ -3183,24 +3164,8 @@ static void vm_bind_complex(const struct lisp_code *code, struct lisp_function *
                     break;
                 }
             }
-            if (!sup && ps->default_code) {
-                struct lisp_function tmp;
-                memset(&tmp, 0, sizeof(tmp));
-                tmp.h.type = LT_FUNCTION;
-                tmp.kind = FN_CLOSURE;
-                tmp.code = ps->default_code;
-                tmp.gen = ps->default_code->gen;
-                lisp_value up[CC_MAX_UPVALS];
-                if (ps->default_code->upval_count) {
-                    for (uint32_t u = 0; u < ps->default_code->upval_count; u++) {
-                        const struct vm_updesc *d = &ps->default_code->updesc[u];
-                        up[u] = d->is_local ? base[d->index] : fn->upvals[d->index];
-                    }
-                    tmp.upvals = up;
-                    tmp.upval_count = ps->default_code->upval_count;
-                }
-                val = lisp_vm_apply(&tmp, 0, NULL);
-            }
+            if (!sup && ps->default_code)
+                val = vm_default_arg(ps->default_code, fn, base);
             base[ps->slot] = val;
             if (ps->has_supplied)
                 base[ps->supplied_slot] = sup ? T_VAL : NIL_VAL;
@@ -3253,6 +3218,28 @@ lisp_value lisp_vm_apply(struct lisp_function *fn, int argc, lisp_value *argv)
 
 static inline lisp_value vm_getf(lisp_value plist, lisp_value key, lisp_value deflt);
 
+static lisp_value vm_plist_getf(lisp_value p, lisp_value key)
+{
+    uint32_t it = 0;
+    while (consp(p) && consp(CDR(p))) {
+        if ((++it & 63u) == 0)
+            check_steps();
+        if (CAR(p) == key)
+            return CAR(CDR(p));
+        p = CDR(CDR(p));
+    }
+    return NIL_VAL;
+}
+
+static lisp_value vm_nth_imm(lisp_value p, uint32_t k)
+{
+    while (k > 0 && consp(p)) {
+        p = CDR(p);
+        k--;
+    }
+    return k == 0 && consp(p) ? CAR(p) : NIL_VAL;
+}
+
 bool lisp_code_fast_apply1(const struct lisp_code *code, lisp_value arg, lisp_value *out)
 {
     if (!code->simple || code->min_args != 1 || code->box_mask_count != 0)
@@ -3261,30 +3248,11 @@ bool lisp_code_fast_apply1(const struct lisp_code *code, lisp_value arg, lisp_va
     if (n == 3 && OP_OF(code->ins[1]) == OP_MV1 && OP_OF(code->ins[2]) == OP_RET) {
         uint32_t op0 = OP_OF(code->ins[0]);
         if (op0 == OP_GET_LOCAL_GETF_CONST && A_OF(code->ins[0]) == 0) {
-            lisp_value key = code->consts[B_OF(code->ins[0])];
-            lisp_value p = arg;
-            lisp_value res = NIL_VAL;
-            uint32_t it = 0;
-            while (consp(p) && consp(CDR(p))) {
-                if ((++it & 63u) == 0)
-                    check_steps();
-                if (CAR(p) == key) {
-                    res = CAR(CDR(p));
-                    break;
-                }
-                p = CDR(CDR(p));
-            }
-            *out = res;
+            *out = vm_plist_getf(arg, code->consts[B_OF(code->ins[0])]);
             return true;
         }
         if (op0 == OP_GET_LOCAL_NTH_IMM && A_OF(code->ins[0]) == 0) {
-            uint32_t k = B_OF(code->ins[0]);
-            lisp_value p = arg;
-            while (k > 0 && consp(p)) {
-                p = CDR(p);
-                k--;
-            }
-            *out = (k == 0 && consp(p)) ? CAR(p) : NIL_VAL;
+            *out = vm_nth_imm(arg, B_OF(code->ins[0]));
             return true;
         }
         return false;
@@ -3294,30 +3262,11 @@ bool lisp_code_fast_apply1(const struct lisp_code *code, lisp_value arg, lisp_va
         return false;
     uint32_t op = OP_OF(code->ins[1]);
     if (op == OP_GETF_CONST) {
-        lisp_value key = code->consts[B_OF(code->ins[1])];
-        lisp_value p = arg;
-        lisp_value res = NIL_VAL;
-        uint32_t it = 0;
-        while (consp(p) && consp(CDR(p))) {
-            if ((++it & 63u) == 0)
-                check_steps();
-            if (CAR(p) == key) {
-                res = CAR(CDR(p));
-                break;
-            }
-            p = CDR(CDR(p));
-        }
-        *out = res;
+        *out = vm_plist_getf(arg, code->consts[B_OF(code->ins[1])]);
         return true;
     }
     if (op == OP_NTH_IMM) {
-        uint32_t k = A_OF(code->ins[1]);
-        lisp_value p = arg;
-        while (k > 0 && consp(p)) {
-            p = CDR(p);
-            k--;
-        }
-        *out = (k == 0 && consp(p)) ? CAR(p) : NIL_VAL;
+        *out = vm_nth_imm(arg, A_OF(code->ins[1]));
         return true;
     }
     if (op == OP_CAR) { *out = consp(arg) ? CAR(arg) : NIL_VAL; return true; }

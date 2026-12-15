@@ -271,13 +271,11 @@ static lisp_value ui_gradient(lisp_value value)
     int axes = linear ? 1 : 4;
     lisp_value scan = CDR(value);
     lisp_value head = NIL_VAL, last = NIL_VAL;
-#define UI_CONS(value) do { lisp_value cell_ = cons((value), NIL_VAL); \
-        if (nilp(head)) head = cell_; else CDR(last) = cell_; last = cell_; } while (0)
-    UI_CONS(kind);
+    cons_append(&head, &last, kind);
     for (int i = 0; i < axes; i++) {
         if (!consp(scan))
             lisp_fail_format("UI gradient is missing its axis.", 0, NULL);
-        UI_CONS(as_double(CAR(scan)));
+        cons_append(&head, &last, as_double(CAR(scan)));
         scan = CDR(scan);
     }
     int stops = 0;
@@ -306,13 +304,12 @@ static lisp_value ui_gradient(lisp_value value)
         if (at < previous)
             lisp_fail_format("UI gradient stop positions must not decrease.", 0, NULL);
         previous = at;
-        UI_CONS(make_double(at));
-        UI_CONS(ui_color(color_value, false));
+        cons_append(&head, &last, make_double(at));
+        cons_append(&head, &last, ui_color(color_value, false));
     }
     if (!nilp(scan) || stops < 2)
         lisp_fail_format("UI gradients take at least 2 stops.", 0, NULL);
     return head;
-#undef UI_CONS
 }
 
 static lisp_value ui_points(lisp_value value)
@@ -329,9 +326,7 @@ static lisp_value ui_points(lisp_value value)
         lisp_fail_format("UI shape points are x/y pairs, at least three of them, in a proper list.", 0, NULL);
     lisp_value head = NIL_VAL, last = NIL_VAL;
     for (lisp_value scan = value; consp(scan); scan = CDR(scan)) {
-        lisp_value cell = cons(as_double(CAR(scan)), NIL_VAL);
-        if (nilp(head)) head = cell; else CDR(last) = cell;
-        last = cell;
+        cons_append(&head, &last, as_double(CAR(scan)));
     }
     return head;
 }
@@ -357,14 +352,10 @@ static lisp_value ui_shadow(lisp_value value)
             lisp_value number = as_double(CAR(numbers));
             if (i == 2 && DBLVAL(number) < 0.0)
                 lisp_fail_format("UI shadow blur is not negative.", 1, &number);
-            lisp_value cell = cons(number, NIL_VAL);
-            if (nilp(shadow)) shadow = cell; else CDR(tail) = cell;
-            tail = cell;
+            cons_append(&shadow, &tail, number);
             numbers = CDR(numbers);
         }
-        lisp_value color = cons(ui_color(CAR(numbers), false), NIL_VAL);
-        CDR(tail) = color;
-        tail = color;
+        cons_append(&shadow, &tail, ui_color(CAR(numbers), false));
         numbers = CDR(numbers);
         if (consp(numbers)) {
             lisp_value mode = CAR(numbers);
@@ -375,9 +366,7 @@ static lisp_value ui_shadow(lisp_value value)
         }
         if (inset)
             CDR(tail) = cons(ui.words[UW_INSET], NIL_VAL);
-        lisp_value wrapper = cons(shadow, NIL_VAL);
-        if (nilp(head)) head = wrapper; else CDR(last) = wrapper;
-        last = wrapper;
+        cons_append(&head, &last, shadow);
     }
     return head;
 }
@@ -508,12 +497,7 @@ static lisp_value normalize(struct ui_walk *walk, int kind, int key, lisp_value 
         ui_list(value, 512, ui.children_text);
         lisp_value head = NIL_VAL, last = NIL_VAL;
         for (lisp_value scan = value; consp(scan); scan = CDR(scan)) {
-            lisp_value cell = cons(walk_node(walk, CAR(scan), depth + 1), NIL_VAL);
-            if (nilp(head))
-                head = cell;
-            else
-                CDR(last) = cell;
-            last = cell;
+            cons_append(&head, &last, walk_node(walk, CAR(scan), depth + 1));
         }
         return head;
     }

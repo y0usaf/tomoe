@@ -395,13 +395,7 @@ static lisp_value read_list(struct lisp_reader *rd, bool data_mode)
             CDR(tail) = dotted;
             return head;
         }
-        lisp_value item = read_form(rd, data_mode);
-        lisp_value cell = cons(item, NIL_VAL);
-        if (nilp(head))
-            head = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&head, &tail, read_form(rd, data_mode));
     }
 }
 

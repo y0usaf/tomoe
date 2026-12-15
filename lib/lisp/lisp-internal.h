@@ -663,6 +663,15 @@ void print_double(struct lisp_buf *buf, double value);
 void print_integer(struct lisp_buf *buf, int64_t value);
 
 lisp_value cons(lisp_value car, lisp_value cdr);
+static inline void cons_append(lisp_value *head, lisp_value *tail, lisp_value value)
+{
+    lisp_value cell = cons(value, NIL_VAL);
+    if (nilp(*head))
+        *head = cell;
+    else
+        CDR(*tail) = cell;
+    *tail = cell;
+}
 lisp_value make_int_boxed(int64_t v);
 static inline lisp_value make_int(int64_t v)
 {

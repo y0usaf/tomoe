@@ -2,7 +2,6 @@
 
 
 #include "stroke.h"
-#include "stroke.h"
 
 cairo_bool_t
 _cairo_spline_intersects (const cairo_point_t *a,
@@ -31,16 +30,6 @@ _cairo_spline_intersects (const cairo_point_t *a,
     {
 	return FALSE;
     }
-
-#if 0
-    bounds.p2 = bounds.p1 = *a;
-    _cairo_box_add_curve_to (&bounds, b, c, d);
-    if (bounds.p2.x <= box->p1.x || bounds.p1.x >= box->p2.x ||
-	bounds.p2.y <= box->p1.y || bounds.p1.y >= box->p2.y)
-    {
-	return FALSE;
-    }
-#endif
 
     return TRUE;
 }

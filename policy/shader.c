@@ -54,15 +54,6 @@ static size_t queued_count, running_count;
 static uint64_t temp_serial;
 static bool hang_test;
 
-static uint64_t fnv(uint64_t hash, const void *data, size_t length) {
-    const unsigned char *bytes = data;
-    for (size_t i = 0; i < length; i++) {
-        hash ^= bytes[i];
-        hash *= UINT64_C(0x100000001b3);
-    }
-    return hash;
-}
-
 static bool cache_dir(char *out, size_t size) {
     const char *base = getenv("XDG_CACHE_HOME");
     int n;
@@ -89,13 +80,6 @@ static bool cache_path(char *out, size_t size, const char *prefix, uint64_t key)
     return n > 0 && (size_t)n < size;
 }
 
-static bool spirv_valid(const uint8_t *bytes, size_t length) {
-    uint32_t magic;
-    if (length < 20 || length % 4 || length > TPL_SHADER_SPIRV_MAX) return false;
-    memcpy(&magic, bytes, sizeof(magic));
-    return magic == 0x07230203u;
-}
-
 static uint8_t *read_spirv(const char *path, size_t *length) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return NULL;
@@ -111,7 +95,7 @@ static uint8_t *read_spirv(const char *path, size_t *length) {
             if (n <= 0) break;
             have += (size_t)n;
         }
-        if (bytes && (have != want || !spirv_valid(bytes, have))) {
+        if (bytes && (have != want || !tomoe_spirv_valid(bytes, have, TPL_SHADER_SPIRV_MAX))) {
             free(bytes);
             bytes = NULL;
         }
@@ -188,7 +172,7 @@ static void reply_last_good(struct shader_job *job, const char *why) {
     uint8_t *code = NULL;
     size_t length = 0;
     char path[PATH_MAX];
-    if (*job->name && cache_path(path, sizeof(path), "last-", fnv(UINT64_C(0xcbf29ce484222325),
+    if (*job->name && cache_path(path, sizeof(path), "last-", tomoe_fnv64(UINT64_C(0xcbf29ce484222325),
             job->name, strlen(job->name))))
         code = read_spirv(path, &length);
     policy_log("ERROR", "tomoe-policy: shader %s: %s%s", *job->name ? job->name : "(inline)", why,
@@ -201,7 +185,7 @@ static void reply_last_good(struct shader_job *job, const char *why) {
 static void remember(struct shader_job *job, const uint8_t *code, size_t length) {
     char path[PATH_MAX];
     if (cache_path(path, sizeof(path), "", job->hash)) write_atomic(path, code, length);
-    if (*job->name && cache_path(path, sizeof(path), "last-", fnv(UINT64_C(0xcbf29ce484222325),
+    if (*job->name && cache_path(path, sizeof(path), "last-", tomoe_fnv64(UINT64_C(0xcbf29ce484222325),
             job->name, strlen(job->name))))
         write_atomic(path, code, length);
 }
@@ -429,8 +413,8 @@ void policy_shader_build(const uint8_t *payload, size_t length) {
     memcpy(job->source, tomoe_vk_prelude, prelude);
     memcpy(job->source + prelude, source, head.source_length);
     memcpy(job->source + prelude + head.source_length, tomoe_vk_main, tail + 1);
-    uint64_t hash = fnv(UINT64_C(0xcbf29ce484222325), TOMOE_GLSLANG, sizeof(TOMOE_GLSLANG));
-    job->hash = fnv(hash, job->source, job->length);
+    uint64_t hash = tomoe_fnv64(UINT64_C(0xcbf29ce484222325), TOMOE_GLSLANG, sizeof(TOMOE_GLSLANG));
+    job->hash = tomoe_fnv64(hash, job->source, job->length);
     char path[PATH_MAX];
     size_t cached_length = 0;
     uint8_t *cached = !hang_test && cache_path(path, sizeof(path), "", job->hash) ?

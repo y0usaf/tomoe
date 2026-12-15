@@ -1699,7 +1699,7 @@ static bool shape_gradient(struct ui_canvas *canvas, const struct ui_op *op, str
     bool ok = dp_fill_mask(&path, area, coverage, span, area.x0, area.y0, PX_ANTIALIAS_GRAY);
     dpath_fini(&path);
     if (ok) {
-        struct dp_coverage mask = { coverage, span, area.x0, area.y0, NULL };
+        struct dp_coverage mask = { coverage, span, area.x0, area.y0 };
         dp_paint_gradient((uint32_t *)canvas->pixels, (int)(canvas->stride / 4), area,
             &gradient, &mask, canvas->width, canvas->height,
             area.x0, area.y0, span, height);

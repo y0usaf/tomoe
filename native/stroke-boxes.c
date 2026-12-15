@@ -4,12 +4,6 @@
 #define _DEFAULT_SOURCE
 #include "stroke.h"
 
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
 
 typedef struct _segment_t {
     cairo_point_t p1, p2;
@@ -115,9 +109,6 @@ _cairo_rectilinear_stroker_add_segment (cairo_rectilinear_stroker_t *stroker,
 					const cairo_point_t	*p2,
 					unsigned		 flags)
 {
-    if (CAIRO_INJECT_FAULT ())
-	return _cairo_error (CAIRO_STATUS_NO_MEMORY);
-
     if (stroker->num_segments == stroker->segments_size) {
 	int new_size = stroker->segments_size * 2;
 	segment_t *new_segments;

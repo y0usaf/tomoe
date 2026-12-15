@@ -31,10 +31,6 @@ typedef int32_t cairo_int64_t;
 #define TRUE 1
 #define FALSE 0
 
-#define VG(x)
-#define VALGRIND_MAKE_MEM_UNDEFINED(a, b)
-#define CAIRO_INJECT_FAULT() 0
-
 #define _cairo_error(status) (status)
 #define CAIRO_FIXED_ERROR_DOUBLE (1. / (2 * 256.))
 #define _cairo_malloc_ab(n, s) malloc((size_t)(n) * (size_t)(s))

@@ -292,12 +292,7 @@ lisp_value list_append2(lisp_value a, lisp_value b)
     lisp_value head = NIL_VAL, tail = NIL_VAL;
     while (consp(a)) {
         check_steps();
-        lisp_value cell = cons(CAR(a), NIL_VAL);
-        if (nilp(head))
-            head = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&head, &tail, CAR(a));
         a = CDR(a);
     }
     CDR(tail) = b;

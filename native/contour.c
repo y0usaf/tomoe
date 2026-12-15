@@ -2,10 +2,6 @@
 
 
 #include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
-#include "stroke.h"
 
 void
 _cairo_contour_init (cairo_contour_t *contour,

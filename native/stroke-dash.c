@@ -3,7 +3,6 @@
 
 #include "stroke.h"
 
-#include "stroke.h"
 
 void
 _cairo_stroker_dash_start (cairo_stroker_dash_t *dash)

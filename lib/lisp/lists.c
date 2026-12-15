@@ -470,12 +470,7 @@ lisp_value builtin_remove_duplicates(int argc, lisp_value *argv)
         list = CDR(list);
         if (contains(out, value, &kw))
             continue;
-        lisp_value cell = cons(value, NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, value);
     }
     return out;
 }
@@ -489,12 +484,7 @@ static lisp_value copy_tree(lisp_value value, int depth)
     lisp_value out = NIL_VAL, tail = NIL_VAL;
     while (consp(value)) {
         check_steps();
-        lisp_value cell = cons(copy_tree(CAR(value), depth + 1), NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, copy_tree(CAR(value), depth + 1));
         value = CDR(value);
     }
     CDR(tail) = value;

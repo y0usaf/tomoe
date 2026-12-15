@@ -1,6 +1,11 @@
 #ifndef TOMOE_SHADER_VK_H
 #define TOMOE_SHADER_VK_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
 #ifdef TOMOE_VK_SOURCES
 static const char tomoe_vk_prelude[] =
     "#version 450\n"
@@ -52,6 +57,19 @@ static const char tomoe_vk_main[] =
     "    mainImage(tomoe_color, vec2(v_local.x, iResolution.y - v_local.y));\n"
     "}\n";
 #endif
+
+static inline uint64_t tomoe_fnv64(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
+    return h;
+}
+
+static inline bool tomoe_spirv_valid(const void *bytes, size_t length, size_t max) {
+    uint32_t magic;
+    if (length < 20 || (length & 3) || length > max) return false;
+    memcpy(&magic, bytes, sizeof(magic));
+    return magic == 0x07230203u;
+}
 
 enum tomoe_vk_member {
     TOMOE_VK_MOUSE = 0,

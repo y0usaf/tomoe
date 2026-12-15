@@ -182,12 +182,7 @@ lisp_value builtin_mapcar(int argc, lisp_value *argv)
         lisp_value list = lists[0];
         while (consp(list)) {
             lisp_value value = lisp_vm_call1(fn, CAR(list));
-            lisp_value cell = cons(value, NIL_VAL);
-            if (nilp(out))
-                out = cell;
-            else
-                CDR(tail) = cell;
-            tail = cell;
+            cons_append(&out, &tail, value);
             list = CDR(list);
         }
         return out;
@@ -205,12 +200,7 @@ lisp_value builtin_mapcar(int argc, lisp_value *argv)
         if (any_empty)
             break;
         lisp_value value = lists_count == 2 ? lisp_vm_call2(fn, args[0], args[1]) : apply_function(fn, lists_count, args);
-        lisp_value cell = cons(value, NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, value);
         for (int i = 0; i < lists_count; i++)
             lists[i] = CDR(lists[i]);
     }
@@ -243,12 +233,7 @@ static lisp_value builtin_map_like(int argc, lisp_value *argv, int mode)
             break;
         lisp_value value = apply_function(fn, lists_count, args);
         if (mode == 0) {
-            lisp_value cell = cons(value, NIL_VAL);
-            if (nilp(out))
-                out = cell;
-            else
-                CDR(tail) = cell;
-            tail = cell;
+            cons_append(&out, &tail, value);
         } else if (mode == 1) {
             if (!nilp(value)) {
                 if (nilp(out)) {
@@ -324,12 +309,7 @@ lisp_value builtin_remove(int argc, lisp_value *argv)
         lisp_value key = lisp_kw_key(&kw, value);
         if (lisp_kw_test(&kw, item, key))
             continue;
-        lisp_value cell = cons(value, NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, value);
     }
     return out;
 }
@@ -370,12 +350,7 @@ static lisp_value filter_list(int argc, lisp_value *argv, int mode)
         bool keep = mode == 1 ? !hit : hit;
         if (!keep)
             continue;
-        lisp_value cell = cons(value, NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, value);
     }
     return out;
 }
@@ -1022,14 +997,8 @@ lisp_value builtin_subseq(int argc, lisp_value *argv)
     int64_t end = argc > 2 && !nilp(argv[2]) ? require_int(argv[2], "subseq end") : -1;
     while (consp(list) && (end < 0 || index < end)) {
         check_steps();
-        if (index >= start) {
-            lisp_value cell = cons(CAR(list), NIL_VAL);
-            if (nilp(out))
-                out = cell;
-            else
-                CDR(tail) = cell;
-            tail = cell;
-        }
+        if (index >= start)
+            cons_append(&out, &tail, CAR(list));
         list = CDR(list);
         index++;
     }
@@ -1114,12 +1083,7 @@ lisp_value builtin_substitute(int argc, lisp_value *argv)
         lisp_value value = CAR(seq);
         seq = CDR(seq);
         lisp_value store = lisp_kw_test(&kw, old, lisp_kw_key(&kw, value)) ? fresh : value;
-        lisp_value cell = cons(store, NIL_VAL);
-        if (nilp(out))
-            out = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&out, &tail, store);
     }
     return out;
 }
@@ -1956,12 +1920,7 @@ static lisp_value copy_walk(struct copy_budget *budget, lisp_value item, int dep
             } else {
                 car = copy_walk(budget, car, depth + 1);
             }
-            lisp_value cell = cons(car, NIL_VAL);
-            if (nilp(head))
-                head = cell;
-            else
-                CDR(last) = cell;
-            last = cell;
+            cons_append(&head, &last, car);
             tail = CDR(tail);
         }
         lisp_value end = copy_walk(budget, tail, depth + 1);
@@ -2119,12 +2078,7 @@ static lisp_value construction_copy(lisp_value value)
     case LT_CONS: {
         lisp_value head = NIL_VAL, last = NIL_VAL, tail = value;
         for (; consp(tail); tail = CDR(tail)) {
-            lisp_value cell = cons(construction_copy(CAR(tail)), NIL_VAL);
-            if (nilp(head))
-                head = cell;
-            else
-                CDR(last) = cell;
-            last = cell;
+            cons_append(&head, &last, construction_copy(CAR(tail)));
         }
         CDR(last) = construction_copy(tail);
         return head;
@@ -2185,12 +2139,7 @@ lisp_value builtin_effects_of_kind(int argc, lisp_value *argv)
             wanted = CAR(kinds) == kind;
         if (!wanted)
             continue;
-        lisp_value cell = cons(effect, NIL_VAL);
-        if (nilp(head))
-            head = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&head, &tail, effect);
     }
     return head;
 }
@@ -2202,12 +2151,7 @@ lisp_value builtin_changed_keys(int argc, lisp_value *argv)
         lisp_value key = CAR(keys);
         if (equal_value(keyword_get(argv[0], key, NIL_VAL), keyword_get(argv[1], key, NIL_VAL)))
             continue;
-        lisp_value cell = cons(key, NIL_VAL);
-        if (nilp(head))
-            head = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&head, &tail, key);
     }
     return head;
 }
@@ -2457,12 +2401,7 @@ lisp_value builtin_read_source(int argc, lisp_value *argv)
     lisp_value head = NIL_VAL, tail = NIL_VAL;
     while (!reader_done(&rd)) {
         lisp_value form = reader_next(&rd, false, NULL);
-        lisp_value cell = cons(form, NIL_VAL);
-        if (nilp(head))
-            head = cell;
-        else
-            CDR(tail) = cell;
-        tail = cell;
+        cons_append(&head, &tail, form);
     }
     return head;
 }

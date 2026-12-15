@@ -191,14 +191,13 @@ static pv convert_buffer(struct tomoe *s, const struct tomoe_event *e) {
 }
 
 static pv convert_geometry(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("geometry"));
-    list = put(list, "ID", pv_uint(e->id));
-    list = put(list, "WIDTH", pv_int((int32_t)e->x));
-    list = put(list, "HEIGHT", pv_int((int32_t)e->y));
-    list = put(list, "CLIENT-WIDTH", pv_int((int32_t)e->dx));
-    list = put(list, "CLIENT-HEIGHT", pv_int((int32_t)e->dy));
-    return pv_nreverse(list);
+    return pv_list(12,
+        pv_keyword("TYPE"), pv_keyword("geometry"),
+        pv_keyword("ID"), pv_uint(e->id),
+        pv_keyword("WIDTH"), pv_int((int32_t)e->x),
+        pv_keyword("HEIGHT"), pv_int((int32_t)e->y),
+        pv_keyword("CLIENT-WIDTH"), pv_int((int32_t)e->dx),
+        pv_keyword("CLIENT-HEIGHT"), pv_int((int32_t)e->dy));
 }
 
 static pv layer_name(int32_t layer) {
@@ -248,42 +247,37 @@ static pv convert_layer(struct tomoe *s, const struct tomoe_event *e) {
     const struct policy_layer_payload *payload = (const void *)
         policy_event_string_at(s, e->str[2], &size);
     if (!payload || size < sizeof(*payload)) return pv_nil();
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("layer"));
-    list = put(list, "ID", pv_uint(payload->id));
-    list = put(list, "NAMESPACE", text_of(s, e->str[0], ""));
-    list = put(list, "LAYER", layer_name((int32_t)payload->layer));
-    list = put(list, "ANCHORS", anchor_list(payload->anchor));
-    list = put(list, "EXCLUSIVE-ZONE", pv_int((int32_t)payload->exclusive_zone));
-    list = put(list, "MARGIN", pv_list(4,
-        pv_int(payload->margin[0]), pv_int(payload->margin[1]),
-        pv_int(payload->margin[2]), pv_int(payload->margin[3])));
-    list = put(list, "WIDTH", pv_uint(payload->width));
-    list = put(list, "HEIGHT", pv_uint(payload->height));
-    list = put(list, "KEYBOARD", keyboard_name((int32_t)payload->keyboard));
-    list = put(list, "SCALE-120", pv_int((int64_t)(payload->scale_120 + 0.5)));
-    list = put(list, "OUTPUT", text_of(s, e->str[1], ""));
-    pv request = pv_nil();
-    request = put(request, "WIDTH", pv_uint(payload->request_width));
-    request = put(request, "HEIGHT", pv_uint(payload->request_height));
-    request = put(request, "MARGIN", pv_list(4,
-        pv_int(payload->request_margin[0]), pv_int(payload->request_margin[1]),
-        pv_int(payload->request_margin[2]), pv_int(payload->request_margin[3])));
-    request = put(request, "EXCLUSIVE-ZONE",
-        pv_int((int32_t)payload->request_exclusive_zone));
-    request = put(request, "ANCHORS", anchor_list(payload->request_anchor));
-    request = put(request, "EXCLUSIVE-EDGE", edge_name(payload->request_exclusive_edge));
-    request = put(request, "LAYER", layer_name(payload->request_layer));
-    request = put(request, "KEYBOARD", keyboard_name(payload->request_keyboard));
-    list = put(list, "REQUEST", pv_nreverse(request));
-    return pv_nreverse(list);
+    pv request = pv_list(16,
+        pv_keyword("WIDTH"), pv_uint(payload->request_width),
+        pv_keyword("HEIGHT"), pv_uint(payload->request_height),
+        pv_keyword("MARGIN"), pv_list(4,
+            pv_int(payload->request_margin[0]), pv_int(payload->request_margin[1]),
+            pv_int(payload->request_margin[2]), pv_int(payload->request_margin[3])),
+        pv_keyword("EXCLUSIVE-ZONE"), pv_int((int32_t)payload->request_exclusive_zone),
+        pv_keyword("ANCHORS"), anchor_list(payload->request_anchor),
+        pv_keyword("EXCLUSIVE-EDGE"), edge_name(payload->request_exclusive_edge),
+        pv_keyword("LAYER"), layer_name(payload->request_layer),
+        pv_keyword("KEYBOARD"), keyboard_name(payload->request_keyboard));
+    return pv_list(26,
+        pv_keyword("TYPE"), pv_keyword("layer"),
+        pv_keyword("ID"), pv_uint(payload->id),
+        pv_keyword("NAMESPACE"), text_of(s, e->str[0], ""),
+        pv_keyword("LAYER"), layer_name((int32_t)payload->layer),
+        pv_keyword("ANCHORS"), anchor_list(payload->anchor),
+        pv_keyword("EXCLUSIVE-ZONE"), pv_int((int32_t)payload->exclusive_zone),
+        pv_keyword("MARGIN"), pv_list(4,
+            pv_int(payload->margin[0]), pv_int(payload->margin[1]),
+            pv_int(payload->margin[2]), pv_int(payload->margin[3])),
+        pv_keyword("WIDTH"), pv_uint(payload->width),
+        pv_keyword("HEIGHT"), pv_uint(payload->height),
+        pv_keyword("KEYBOARD"), keyboard_name((int32_t)payload->keyboard),
+        pv_keyword("SCALE-120"), pv_int((int64_t)(payload->scale_120 + 0.5)),
+        pv_keyword("OUTPUT"), text_of(s, e->str[1], ""),
+        pv_keyword("REQUEST"), request);
 }
 
 static pv convert_unmap(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("unmap"));
-    list = put(list, "ID", pv_uint(e->id));
-    return pv_nreverse(list);
+    return pv_list(4, pv_keyword("TYPE"), pv_keyword("unmap"), pv_keyword("ID"), pv_uint(e->id));
 }
 
 static pv key_state(uint32_t state) {
@@ -328,15 +322,14 @@ static pv convert_key(struct tomoe *s, const struct tomoe_event *e) {
 }
 
 static pv convert_button(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("button"));
-    list = put(list, "ID", pv_uint(e->id));
-    list = put(list, "BUTTON", pv_uint(e->button));
-    list = put(list, "STATE", key_state(e->state));
-    list = put(list, "X", pv_int((int32_t)e->x));
-    list = put(list, "Y", pv_int((int32_t)e->y));
-    list = put(list, "MODIFIERS", pv_uint(e->modifiers));
-    return pv_nreverse(list);
+    return pv_list(14,
+        pv_keyword("TYPE"), pv_keyword("button"),
+        pv_keyword("ID"), pv_uint(e->id),
+        pv_keyword("BUTTON"), pv_uint(e->button),
+        pv_keyword("STATE"), key_state(e->state),
+        pv_keyword("X"), pv_int((int32_t)e->x),
+        pv_keyword("Y"), pv_int((int32_t)e->y),
+        pv_keyword("MODIFIERS"), pv_uint(e->modifiers));
 }
 
 static pv convert_pointer(struct tomoe *s, const struct tomoe_event *e) {
@@ -380,22 +373,19 @@ static pv convert_pointer(struct tomoe *s, const struct tomoe_event *e) {
 
 static pv convert_grab(struct tomoe *s, const struct tomoe_event *e) {
     static const char *const modes[] = { "", "move", "resize", "pointer" };
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("grab"));
-    list = put(list, "ID", pv_uint(e->id));
-    list = put(list, "MODE", pv_keyword(e->x < 4 ? modes[e->x] : modes[0]));
-    list = put(list, "X", pv_int((int32_t)e->y));
-    list = put(list, "Y", pv_int((int32_t)e->dx));
-    list = put(list, "DX", pv_int((int32_t)e->fx));
-    list = put(list, "DY", pv_int((int32_t)e->fy));
-    return pv_nreverse(list);
+    return pv_list(14,
+        pv_keyword("TYPE"), pv_keyword("grab"),
+        pv_keyword("ID"), pv_uint(e->id),
+        pv_keyword("MODE"), pv_keyword(e->x < 4 ? modes[e->x] : modes[0]),
+        pv_keyword("X"), pv_int((int32_t)e->y),
+        pv_keyword("Y"), pv_int((int32_t)e->dx),
+        pv_keyword("DX"), pv_int((int32_t)e->fx),
+        pv_keyword("DY"), pv_int((int32_t)e->fy));
 }
 
 static pv convert_activity(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("activity"));
-    list = put(list, "HAND", pv_cstring(e->id ? "right" : "left"));
-    return pv_nreverse(list);
+    return pv_list(4, pv_keyword("TYPE"), pv_keyword("activity"),
+        pv_keyword("HAND"), pv_cstring(e->id ? "right" : "left"));
 }
 
 static pv convert_request(struct tomoe *s, const struct tomoe_event *e) {
@@ -428,10 +418,8 @@ static pv convert_request(struct tomoe *s, const struct tomoe_event *e) {
 }
 
 static pv convert_screenshot(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("screenshot"));
-    list = put(list, "PATH", text_of(s, e->str[0], ""));
-    return pv_nreverse(list);
+    return pv_list(4, pv_keyword("TYPE"), pv_keyword("screenshot"),
+        pv_keyword("PATH"), text_of(s, e->str[0], ""));
 }
 
 static const char *const selector_tools[] = { "select", "arrow", "text", "free" };
@@ -440,25 +428,25 @@ static const char *const selector_phases[] = { "aim", "selecting", "reselect", "
     "drawing", "typing", "typing" };
 
 static pv convert_selector(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("selector"));
-    list = put(list, "OPEN", boolean(e->id != 0));
-    if (e->id) {
-        list = put(list, "OUTPUT", text_of(s, e->str[0], ""));
-        list = put(list, "ANCHOR", pv_cons(pv_int(e->x), pv_cons(pv_int(e->y), pv_nil())));
-        list = put(list, "CORNER", pv_cons(pv_int(e->dx), pv_cons(pv_int(e->dy), pv_nil())));
-        list = put(list, "SELECTED", boolean(e->state & 1));
-        list = put(list, "DRAGGING", boolean(e->state & 2));
-        list = put(list, "FROZEN", boolean(e->state & 4));
-        list = put(list, "TYPING", boolean(e->state & 8));
-        list = put(list, "TOOL", pv_keyword(selector_tools[(e->state >> 4) & 3]));
-        list = put(list, "COLOUR", pv_int((e->state >> 8) & 63));
-        unsigned editing = (e->state >> 16) & 3;
-        list = put(list, "EDITING", editing ? pv_keyword(selector_marks[editing - 1]) : pv_nil());
-        list = put(list, "PHASE", pv_keyword(selector_phases[(e->state >> 20) & 7]));
-        list = put(list, "SIZE", pv_double(e->fx));
-    }
-    return pv_nreverse(list);
+    if (!e->id)
+        return pv_list(4, pv_keyword("TYPE"), pv_keyword("selector"),
+            pv_keyword("OPEN"), boolean(false));
+    unsigned editing = (e->state >> 16) & 3;
+    return pv_list(28,
+        pv_keyword("TYPE"), pv_keyword("selector"),
+        pv_keyword("OPEN"), boolean(true),
+        pv_keyword("OUTPUT"), text_of(s, e->str[0], ""),
+        pv_keyword("ANCHOR"), pv_cons(pv_int(e->x), pv_cons(pv_int(e->y), pv_nil())),
+        pv_keyword("CORNER"), pv_cons(pv_int(e->dx), pv_cons(pv_int(e->dy), pv_nil())),
+        pv_keyword("SELECTED"), boolean(e->state & 1),
+        pv_keyword("DRAGGING"), boolean(e->state & 2),
+        pv_keyword("FROZEN"), boolean(e->state & 4),
+        pv_keyword("TYPING"), boolean(e->state & 8),
+        pv_keyword("TOOL"), pv_keyword(selector_tools[(e->state >> 4) & 3]),
+        pv_keyword("COLOUR"), pv_int((e->state >> 8) & 63),
+        pv_keyword("EDITING"), editing ? pv_keyword(selector_marks[editing - 1]) : pv_nil(),
+        pv_keyword("PHASE"), pv_keyword(selector_phases[(e->state >> 20) & 7]),
+        pv_keyword("SIZE"), pv_double(e->fx));
 }
 
 static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
@@ -467,15 +455,6 @@ static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
     bool pointer_valid = (e->state & 4u) != 0;
     char kind[32] = "unlease";
     text_copy(s, e->str[0], kind, sizeof(kind));
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("agent"));
-    list = put(list, "ACTIVE", boolean(active));
-    list = put(list, "WINDOW", pv_uint(e->id));
-    list = put(list, "SUPERVISED", boolean(supervised));
-    list = put(list, "MODE", pv_cstring(!active ? "none" : (supervised ? "supervised" : "background")));
-    list = put(list, "KIND", pv_keyword(kind[0] ? kind : "unlease"));
-    list = put(list, "ACTION", text_of(s, e->str[1], ""));
-    list = put(list, "DETAIL", text_of(s, e->str[2], ""));
     char look[96] = "";
     text_copy(s, e->str[3], look, sizeof(look));
     char *name = look;
@@ -483,33 +462,40 @@ static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
     if (color) *color++ = 0;
     char *tip = color ? strchr(color, '|') : NULL;
     if (tip) *tip++ = 0;
-    list = put(list, "AGENT", pv_cstring(name));
-    list = put(list, "COLOR", pv_cstring(color ? color : ""));
-    list = put(list, "TIP", pv_cstring(tip ? tip : ""));
-    list = put(list, "POINTER-VALID", boolean(pointer_valid));
-    list = put(list, "X", pv_double(e->fx));
-    list = put(list, "Y", pv_double(e->fy));
-    list = put(list, "TIME", pv_double(e->delta));
-    list = put(list, "SEQ", pv_uint(e->keycode));
-    return pv_nreverse(list);
+    return pv_list(32,
+        pv_keyword("TYPE"), pv_keyword("agent"),
+        pv_keyword("ACTIVE"), boolean(active),
+        pv_keyword("WINDOW"), pv_uint(e->id),
+        pv_keyword("SUPERVISED"), boolean(supervised),
+        pv_keyword("MODE"), pv_cstring(!active ? "none" : (supervised ? "supervised" : "background")),
+        pv_keyword("KIND"), pv_keyword(kind[0] ? kind : "unlease"),
+        pv_keyword("ACTION"), text_of(s, e->str[1], ""),
+        pv_keyword("DETAIL"), text_of(s, e->str[2], ""),
+        pv_keyword("AGENT"), pv_cstring(name),
+        pv_keyword("COLOR"), pv_cstring(color ? color : ""),
+        pv_keyword("TIP"), pv_cstring(tip ? tip : ""),
+        pv_keyword("POINTER-VALID"), boolean(pointer_valid),
+        pv_keyword("X"), pv_double(e->fx),
+        pv_keyword("Y"), pv_double(e->fy),
+        pv_keyword("TIME"), pv_double(e->delta),
+        pv_keyword("SEQ"), pv_uint(e->keycode));
 }
 
 static pv convert_ui(struct tomoe *s, const struct tomoe_event *e) {
-    pv list = pv_nil();
-    list = put(list, "TYPE", pv_keyword("ui"));
-    list = put(list, "OWNER", text_of(s, e->str[0], ""));
-    list = put(list, "SOURCE-ID", pv_uint(e->source_id));
-    list = put(list, "CALLBACK-ID", pv_uint(e->binding_or_callback_id));
-    list = put(list, "SURFACE", text_of(s, e->str[1], ""));
-    list = put(list, "OUTPUT", text_of(s, e->str[2], ""));
-    list = put(list, "ELEMENT", text_of(s, e->str[3], ""));
-    list = put(list, "COMMAND", text_of(s, (uint32_t)e->time_us, ""));
-    list = put(list, "X", pv_double(e->fx));
-    list = put(list, "Y", pv_double(e->fy));
-    list = put(list, "BUTTON", pv_uint(e->button));
-    list = put(list, "MODIFIERS", pv_uint(e->modifiers));
-    list = put(list, "DELTA", pv_double(e->delta));
-    return pv_nreverse(list);
+    return pv_list(26,
+        pv_keyword("TYPE"), pv_keyword("ui"),
+        pv_keyword("OWNER"), text_of(s, e->str[0], ""),
+        pv_keyword("SOURCE-ID"), pv_uint(e->source_id),
+        pv_keyword("CALLBACK-ID"), pv_uint(e->binding_or_callback_id),
+        pv_keyword("SURFACE"), text_of(s, e->str[1], ""),
+        pv_keyword("OUTPUT"), text_of(s, e->str[2], ""),
+        pv_keyword("ELEMENT"), text_of(s, e->str[3], ""),
+        pv_keyword("COMMAND"), text_of(s, (uint32_t)e->time_us, ""),
+        pv_keyword("X"), pv_double(e->fx),
+        pv_keyword("Y"), pv_double(e->fy),
+        pv_keyword("BUTTON"), pv_uint(e->button),
+        pv_keyword("MODIFIERS"), pv_uint(e->modifiers),
+        pv_keyword("DELTA"), pv_double(e->delta));
 }
 
 static policy_converter converters[EV_TYPE_COUNT] = {
