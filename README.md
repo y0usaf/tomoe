@@ -274,7 +274,7 @@ reads the same property with `rules-for`. A launch from a key or pointer binding
 is a user action, so it still hands its child an activation token and may come
 forward; anything started from the command line carries none.
 
-### Scoped agent window leases and overlay
+### Scoped agent window leases
 
 An agent can inspect and drive one window without stealing human focus through
 the JSON-RPC socket (`$XDG_RUNTIME_DIR/tomoe.<name>.sock`, shared with
@@ -284,34 +284,41 @@ the JSON-RPC socket (`$XDG_RUNTIME_DIR/tomoe.<name>.sock`, shared with
 tomoe windows
 tomoe bindings
 tomoe lease 42                      # background lease (refused on human-focused window/client)
-tomoe lease --supervised 42         # shared lease; any physical input yields it
+tomoe lease --supervised 42         # shared lease; any physical input pauses it
 tomoe act 42 click 120 90
 tomoe act 42 type "hello"
 tomoe act 42 key Ctrl+l
 tomoe act 42 scroll 120 90 0 15
 tomoe act 42 --norm click 500 500
+tomoe act 42 resume
 tomoe capture 42 /tmp/win.png
 tomoe capture 42 --crop 250 250 500 500 --max-dim 800
-tomoe unlease
+tomoe unlease --window 42
 ```
 
 `act --norm` takes every position as an integer 0..1000 across the window's
-logical width and height, so the coordinates derived from a captured image do
-not depend on capture scaling. `capture --crop X Y W H` selects the same
-normalized rectangle before `--max-dim` downscaling.
+logical width and height, normalized on the server with one rounding rule, so
+coordinates derived from a captured image do not depend on capture scaling.
+`capture --crop X Y W H` selects the same normalized rectangle before
+`--max-dim` downscaling.
+
+A persistent JSON connection can bind an owner session with the `agent_session`
+method, optionally naming a client session id. `lease`, `act`, `unlease` and
+`lease_status` accept an optional `session` or `owner` field, and the CLI reads
+`TOMOE_SESSION`; a connection-bound session is used when the field is omitted.
+Leases are tagged with that session and released automatically when its client
+disconnects, dies or is killed, when the policy daemon exits, or when the leased
+window's Wayland client goes away. `unlease` targets its specified window,
+agent and session (or an explicit `all`) rather than releasing every lease.
+A paused lease stays paused until an explicit `act WINDOW resume`. Wire error
+replies carry stable `code` values: `not_leased`, `lease_paused`,
+`unknown_method` and `window_gone`. Lease changes are published as
+`lease_change` events with `agent`, `session`, `paused` and `reason` fields.
 
 Raw `zwp_virtual_keyboard` keys are not delivered to applications directly;
 scoped input goes through `lease` and `act` (physical keyboards and uinput
 devices are unaffected). `Ctrl+Alt+Super+BackSpace` or `SIGUSR1` runs panic
 reset (releases any lease, grabs, latches, and IME state).
-
-The shipped `agent-overlay` extension in `desktop` renders a GPU halo ring
-around the leased window (`:windows` + `:reach`), a floating agent pointer with
-action ripples on pointer/keyboard activity, and a top-edge status pill showing
-mode, target window, sanitized action readout (typed text is never echoed), and
-a clickable **Stop** button (also bound to the `agent-release` command), plus a
-2-second release toast that unmounts cleanly with zero idle cost. Policies can
-style it via `:theme` and `(publish-state :agent-look '(:font ...))`.
 
 ### Annotating a screenshot
 

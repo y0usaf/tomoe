@@ -33,6 +33,7 @@ struct ipc_client {
     struct ipc_server *server;
     struct loop_source *watch;
     int fd;
+    char *session;
     char *in;
     size_t in_length, in_capacity, in_start, in_scan;
     char *out;
@@ -66,7 +67,9 @@ struct ipc_server {
 
 static struct wl_list ipc_servers = { &ipc_servers, &ipc_servers };
 static bool ipc_request_read_only;
+static const char *ipc_request_session;
 static bool ipc_read_only_defined;
+static bool ipc_session_defined;
 
 static void ipc_log(const char *message) {
     fprintf(stderr, "tomoe: JSON IPC %s\n", message);
@@ -74,6 +77,10 @@ static void ipc_log(const char *message) {
 
 static lisp_value prim_ipc_read_only(int argc, lisp_value *argv) {
     return lisp_bool(ipc_request_read_only);
+}
+
+static lisp_value prim_ipc_session(int argc, lisp_value *argv) {
+    return ipc_request_session ? lisp_cstring(ipc_request_session) : lisp_nil();
 }
 
 static bool ipc_session_method(const char *method, size_t length) {
@@ -99,10 +106,30 @@ static void ipc_update_watch(struct ipc_client *client) {
     loop_update_fd(client->watch, mask);
 }
 
+static void ipc_release_session(struct ipc_client *client) {
+    char *session = client->session;
+    if (!session) return;
+    client->session = NULL;
+    lisp_value args[5] = {
+        lisp_nil(), lisp_int(0), lisp_cstring(session), lisp_nil(),
+        lisp_cstring("session")
+    };
+    lisp_value result = lisp_nil();
+    char error[256];
+    if (core_call(TPL_PRIM_AGENT_UNLEASE, 5, args, &result, error, sizeof(error))) {
+        char message[320];
+        snprintf(message, sizeof(message), "cannot release leases of session %s (%s)",
+            session, error);
+        ipc_log(message);
+    }
+    free(session);
+}
+
 static void ipc_kill(struct ipc_client *client) {
     client->dead = true;
     if (client->killed) return;
     client->killed = true;
+    ipc_release_session(client);
     core_unwatch_fd(client->core_watch);
     client->core_watch = 0;
     if (client->server) {
@@ -212,6 +239,28 @@ static bool ipc_blank(const char *text, size_t length) {
     return true;
 }
 
+static void ipc_set_subscription_events(struct ipc_client *client, lisp_value params) {
+    lisp_value events = lisp_nil();
+    if (!json_objectp(params) || !json_has(params, "events", &events)) return;
+    if (!json_arrayp(events)) return;
+    lisp_value items = json_second(events);
+    size_t count = 0;
+    for (lisp_value tail = items; lisp_consp(tail); tail = lisp_cdr(tail)) count++;
+    if (!count) return;
+    client->events = calloc(count, sizeof(*client->events));
+    if (!client->events) return;
+    for (lisp_value tail = items; lisp_consp(tail); tail = lisp_cdr(tail)) {
+        size_t name_length = 0;
+        const char *name = lisp_get_string(lisp_car(tail), &name_length);
+        if (!name) continue;
+        char *copy = malloc(name_length + 1);
+        if (!copy) continue;
+        memcpy(copy, name, name_length);
+        copy[name_length] = '\0';
+        client->events[client->event_count++] = copy;
+    }
+}
+
 static void ipc_apply_subscription(struct ipc_client *client, lisp_value result) {
     for (size_t i = 0; i < client->event_count; i++) free(client->events[i]);
     free(client->events);
@@ -258,12 +307,36 @@ static void ipc_reply(struct ipc_client *client, lisp_value id, lisp_value resul
     free(text);
 }
 
+static const char *ipc_error_split(const char *message, size_t *skip) {
+    static const char *const codes[] = {
+        "not_leased", "lease_paused", "unknown_method", "window_gone"
+    };
+    *skip = 0;
+    if (!message) return NULL;
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        size_t length = strlen(codes[i]);
+        if (strncmp(message, codes[i], length)) continue;
+        if (message[length] != ':' && message[length] != ' ') continue;
+        size_t consumed = length;
+        if (message[consumed] == ':') consumed++;
+        if (message[consumed] == ' ') consumed++;
+        *skip = consumed;
+        return codes[i];
+    }
+    return NULL;
+}
+
 static void ipc_error_reply(struct ipc_client *client, lisp_value id, const char *message) {
+    size_t skip = 0;
+    const char *code = ipc_error_split(message, &skip);
+    const char *detail = message ? message + skip : "request failed";
+    if (!*detail) detail = message ? message : "request failed";
     char buffer[4097];
-    snprintf(buffer, sizeof(buffer), "%.*s", 4096, message ? message : "request failed");
-    const char *keys[2] = { "id", "error" };
-    lisp_value values[2] = { id, lisp_cstring(buffer) };
-    lisp_value reply = json_build_object(2, keys, values);
+    snprintf(buffer, sizeof(buffer), "%.*s", 4096, detail);
+    const char *keys[3] = { "id", "error", "code" };
+    lisp_value values[3] = { id, lisp_cstring(buffer),
+        code ? lisp_cstring(code) : lisp_nil() };
+    lisp_value reply = json_build_object(code ? 3 : 2, keys, values);
     char error[256];
     char *text = json_write(reply, false, error, sizeof(error));
     if (!text) {
@@ -273,6 +346,79 @@ static void ipc_error_reply(struct ipc_client *client, lisp_value id, const char
     size_t length = strlen(text);
     if (ipc_queue(client, text, length)) ipc_queue(client, "\n", 1);
     free(text);
+}
+
+static void ipc_agent_session(struct ipc_client *client, bool has_id, lisp_value id,
+        lisp_value params) {
+    if (params && !lisp_nilp(params) && !json_objectp(params)) {
+        if (has_id) ipc_error_reply(client, id, "agent_session takes an object.");
+        return;
+    }
+    const char *requested = NULL;
+    size_t requested_length = 0;
+    if (json_objectp(params)) {
+        lisp_value value = lisp_nil();
+        bool found = json_has(params, "session", &value);
+        if (!found) found = json_has(params, "owner", &value);
+        if (found) {
+            if (!lisp_stringp(value)) {
+                if (has_id) ipc_error_reply(client, id, "agent_session session must be a string.");
+                return;
+            }
+            requested = lisp_get_string(value, &requested_length);
+            if (!requested || !requested_length || requested_length >= 64) {
+                if (has_id)
+                    ipc_error_reply(client, id, "agent_session session must be 1 to 63 characters.");
+                return;
+            }
+        }
+    }
+    char token[64];
+    if (requested) {
+        memcpy(token, requested, requested_length);
+        token[requested_length] = 0;
+    } else {
+        static unsigned long long sequence;
+        for (;;) {
+            snprintf(token, sizeof(token), "s%d-%llu", (int)getpid(), ++sequence);
+            bool used = false;
+            if (client->server) {
+                struct ipc_client *other;
+                wl_list_for_each(other, &client->server->clients, link)
+                    if (other != client && other->session && !strcmp(other->session, token))
+                        used = true;
+            }
+            if (!used) break;
+        }
+    }
+    if (client->session) {
+        if (strcmp(client->session, token)) {
+            if (has_id)
+                ipc_error_reply(client, id, "This connection already owns another session.");
+            return;
+        }
+    } else {
+        if (client->server) {
+            struct ipc_client *other;
+            wl_list_for_each(other, &client->server->clients, link)
+                if (other != client && other->session && !strcmp(other->session, token)) {
+                    if (has_id)
+                        ipc_error_reply(client, id,
+                            "That session is already bound to another connection.");
+                    return;
+                }
+        }
+        client->session = strdup(token);
+        if (!client->session) {
+            if (has_id) ipc_error_reply(client, id, "Cannot allocate the agent session.");
+            return;
+        }
+    }
+    if (has_id) {
+        const char *keys[2] = { "session", "owner" };
+        lisp_value values[2] = { lisp_cstring(token), lisp_cstring(token) };
+        ipc_reply(client, id, json_build_object(2, keys, values));
+    }
 }
 
 static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
@@ -306,11 +452,8 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
         return;
     }
     lisp_value params = json_get(request, "params");
-    if (method_length == 7 && !memcmp(method, "version", 7)) {
-        const char *version = getenv("TOMOE_VERSION");
-        const char *keys[2] = { "wire", "version" };
-        lisp_value values[2] = { lisp_int(3), lisp_cstring(version && *version ? version : "dev") };
-        if (has_id) ipc_reply(client, id, json_build_object(2, keys, values));
+    if (method_length == 13 && !memcmp(method, "agent_session", 13)) {
+        ipc_agent_session(client, has_id, id, params);
         return;
     }
     bool screencast = method_length == 17 && !memcmp(method, "screencast_select", 17);
@@ -327,12 +470,32 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
     lisp_set_limits(5000000, 1000000000ULL);
     char failure[4 * IPC_ERROR_CHARACTERS + 1];
     bool previous_read_only = ipc_request_read_only;
+    const char *previous_session = ipc_request_session;
+    bool subscribing = method_length == 9 && !memcmp(method, "subscribe", 9);
+    bool previous_subscribed = client->subscribed;
+    char **previous_events = client->events;
+    size_t previous_event_count = client->event_count;
+    if (subscribing) {
+        client->subscribed = true;
+        client->events = NULL;
+        client->event_count = 0;
+        ipc_set_subscription_events(client, params);
+    }
     ipc_request_read_only = server->read_only;
+    ipc_request_session = client->session;
     policy_hook_begin(true);
     int failed = policy_call(POLICY_HOOK_JSON, 2, arguments, &result, failure, sizeof(failure));
     policy_hook_end_keep();
     ipc_request_read_only = previous_read_only;
+    ipc_request_session = previous_session;
     if (failed) {
+        if (subscribing) {
+            for (size_t i = 0; i < client->event_count; i++) free(client->events[i]);
+            free(client->events);
+            client->events = previous_events;
+            client->event_count = previous_event_count;
+            client->subscribed = previous_subscribed;
+        }
         if (screencast) {
             server->screencast_active = false;
             free(server->screencast_early_reply);
@@ -388,8 +551,11 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
         }
         free(early);
     }
-    if (method_length == 9 && !memcmp(method, "subscribe", 9))
+    if (subscribing) {
         ipc_apply_subscription(client, result);
+        for (size_t i = 0; i < previous_event_count; i++) free(previous_events[i]);
+        free(previous_events);
+    }
     if (has_id) ipc_reply(client, id, result);
 }
 
@@ -469,6 +635,7 @@ static void ipc_read_client(struct ipc_server *server, struct ipc_client *client
         }
         if (!count) {
             client->read_eof = true;
+            ipc_release_session(client);
             return;
         }
         read_bytes += (size_t)count;
@@ -549,6 +716,7 @@ void ipc_serve(struct ipc_server *server) {
             ipc_reap(client);
             continue;
         }
+        if (client->read_eof || client->hangup) ipc_release_session(client);
         size_t written = ipc_flush(client, IPC_IO_QUOTA);
         ipc_read_client(server, client, deadline);
         if (!client->dead) ipc_flush(client, IPC_IO_QUOTA - written);
@@ -577,6 +745,10 @@ static struct ipc_server *ipc_server_create(int fd, bool read_only) {
     if (!ipc_read_only_defined) {
         lisp_define_primitive("%ipc-read-only-p", prim_ipc_read_only, 0, 0);
         ipc_read_only_defined = true;
+    }
+    if (!ipc_session_defined) {
+        lisp_define_primitive("%ipc-session", prim_ipc_session, 0, 0);
+        ipc_session_defined = true;
     }
     wl_list_insert(&ipc_servers, &result->link);
     return result;

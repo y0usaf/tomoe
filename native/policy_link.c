@@ -832,6 +832,7 @@ static void link_disconnect(struct policy_link *link, const char *reason) {
             "last scene and restarts it", (int)link->pid, reason);
     link_close(link);
     s->policy_accepting = false;
+    agent_unlease_reason(s, "session");
     if (tomoe_test_flag("policy-no-replay")) {
         inflight_drop(link);
         policy_ring_consume(s, s->event_count);

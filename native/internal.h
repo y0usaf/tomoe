@@ -1144,7 +1144,7 @@ struct agent_lease {
     bool active, supervised, paused, pointer_valid;
     uint32_t window_id;
     double pointer_x, pointer_y;
-    char name[32], color[16], tip[16];
+    char name[32], color[16], tip[16], session[64];
     struct surface *ptr_surface, *kbd_surface;
     struct wl_listener ptr_destroy, kbd_destroy;
 };

@@ -132,7 +132,7 @@ compositor's layout. The image is sent only when GENERATION changes."
   "Run the extension method METHOD for PARAMS, or its state value. Signals for a
 method no mount owns."
   (let ((record (ipc-method-record method)))
-    (unless record (error "unknown method: ~A" method))
+    (unless record (error "unknown_method: unknown method: ~A" method))
     (destructuring-bind (name spec mode-value) record
       (declare (ignore name))
       (ecase (first mode-value)
@@ -290,7 +290,8 @@ report a session command returned."
                (cons "mode" (or (getf lease :mode) "none"))
                (cons "agent" (or (getf lease :agent) ""))
                (cons "color" (or (getf lease :color) ""))
-               (cons "tip" (or (getf lease :tip) ""))))
+               (cons "tip" (or (getf lease :tip) ""))
+               (cons "session" (or (getf lease :session) ""))))
 
 (defun ipc-lease-json (status)
   (json-object (cons "active" (json-boolean (getf status :active)))
@@ -301,6 +302,7 @@ report a session command returned."
                (cons "agent" (or (getf status :agent) ""))
                (cons "color" (or (getf status :color) ""))
                (cons "tip" (or (getf status :tip) ""))
+               (cons "session" (or (getf status :session) ""))
                (cons "leases" (apply #'json-array
                                      (mapcar #'ipc-lease-entry
                                              (getf status :leases))))))
@@ -308,6 +310,18 @@ report a session command returned."
 (defun ipc-text-param (params key)
   (let ((value (and (json-object-p params) (json-get params key))))
     (if (stringp value) value "")))
+
+(defun ipc-owner-param (params)
+  (let ((value (cond
+                 ((and (json-object-p params) (stringp (json-get params "session")))
+                  (json-get params "session"))
+                 ((and (json-object-p params) (stringp (json-get params "owner")))
+                  (json-get params "owner"))
+                 (t nil))))
+    (cond
+      ((stringp value) value)
+      ((fboundp '%ipc-session) (or (%ipc-session) ""))
+      (t ""))))
 
 (defun ipc-lease (params)
   (unless (json-object-p params) (error "lease needs an object with window."))
@@ -320,7 +334,8 @@ report a session command returned."
     (setf status (%agent-lease window supervised
                                (ipc-text-param params "agent")
                                (ipc-text-param params "color")
-                               (ipc-text-param params "tip")))
+                               (ipc-text-param params "tip")
+                               (ipc-owner-param params)))
     (setf payload (ipc-lease-json status))
     payload))
 
@@ -328,11 +343,20 @@ report a session command returned."
   (let* ((all (and (json-object-p params)
                    (let ((value (json-get params "all")))
                      (and value (not (eq value +json-false+))))))
-         (agent (if all "" (ipc-text-param params "agent"))))
-    (ipc-lease-json (%agent-unlease agent))))
+         (agent (ipc-text-param params "agent"))
+         (window (let ((value (and (json-object-p params) (json-get params "window"))))
+                   (cond ((integerp value) value)
+                         ((and value (not (eq value +json-false+)))
+                          (error "unlease window must be an integer."))
+                         (t 0))))
+         (session (ipc-owner-param params)))
+    (if all
+        (ipc-lease-json (%agent-unlease "" 0 "" t))
+        (ipc-lease-json (%agent-unlease agent window session nil)))))
 
 (defun ipc-lease-status (params)
-  (ipc-lease-json (%agent-status (ipc-text-param params "agent"))))
+  (ipc-lease-json (%agent-status (ipc-text-param params "agent")
+                                 (ipc-owner-param params))))
 
 (defun ipc-number-param (params key &optional (default 0d0))
   (let ((value (json-get params key)))
@@ -343,7 +367,7 @@ report a session command returned."
   (let ((record (find window (runtime-client-geometries)
                       :key (lambda (entry) (getf entry :id)))))
     (unless (and record (plusp (getf record :width)) (plusp (getf record :height)))
-      (error "window ~D has no logical size." window))
+      (error "window_gone: window ~D has no logical size." window))
     (values (getf record :width) (getf record :height))))
 
 (defun ipc-norm-coordinate (value size)
@@ -366,10 +390,12 @@ report a session command returned."
          (count (let ((c (json-get params "count"))) (if (integerp c) c 1)))
          (text (or (and (stringp (json-get params "text")) (json-get params "text")) ""))
          (key (or (and (stringp (json-get params "key")) (json-get params "key")) ""))
-         (agent (ipc-text-param params "agent")))
+         (agent (ipc-text-param params "agent"))
+         (session (ipc-owner-param params)))
     (unless (integerp window) (error "act requires an integer window id."))
     (unless (stringp action) (error "act requires an action string."))
-    (when norm
+    (when (and norm (member action '("click" "double_click" "move" "scroll" "drag")
+                           :test #'equal))
       (multiple-value-bind (lw lh) (ipc-window-logical-size window)
         (cond
           ((member action '("click" "double_click" "move" "scroll") :test #'equal)
@@ -380,7 +406,7 @@ report a session command returned."
                  y (ipc-norm-coordinate (json-get params "y") lh)
                  dx (ipc-norm-coordinate (json-get params "dx") lw)
                  dy (ipc-norm-coordinate (json-get params "dy") lh))))))
-    (let ((res (%agent-act window action x y dx dy button count text key agent)))
+    (let ((res (%agent-act window action x y dx dy button count text key agent session)))
       (json-object (cons "ok" (json-boolean (getf res :ok)))
                    (cons "window" (getf res :window 0))
                    (cons "action" (or (getf res :action) action))

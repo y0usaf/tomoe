@@ -453,6 +453,7 @@ static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
     bool active = (e->state & 1u) != 0;
     bool supervised = (e->state & 2u) != 0;
     bool pointer_valid = (e->state & 4u) != 0;
+    bool paused = (e->state & 8u) != 0;
     char kind[32] = "unlease";
     text_copy(s, e->str[0], kind, sizeof(kind));
     char look[96] = "";
@@ -462,18 +463,20 @@ static pv convert_agent(struct tomoe *s, const struct tomoe_event *e) {
     if (color) *color++ = 0;
     char *tip = color ? strchr(color, '|') : NULL;
     if (tip) *tip++ = 0;
-    return pv_list(32,
+    return pv_list(36,
         pv_keyword("TYPE"), pv_keyword("agent"),
         pv_keyword("ACTIVE"), boolean(active),
         pv_keyword("WINDOW"), pv_uint(e->id),
         pv_keyword("SUPERVISED"), boolean(supervised),
         pv_keyword("MODE"), pv_cstring(!active ? "none" : (supervised ? "supervised" : "background")),
+        pv_keyword("PAUSED"), boolean(paused),
         pv_keyword("KIND"), pv_keyword(kind[0] ? kind : "unlease"),
         pv_keyword("ACTION"), text_of(s, e->str[1], ""),
         pv_keyword("DETAIL"), text_of(s, e->str[2], ""),
         pv_keyword("AGENT"), pv_cstring(name),
         pv_keyword("COLOR"), pv_cstring(color ? color : ""),
         pv_keyword("TIP"), pv_cstring(tip ? tip : ""),
+        pv_keyword("SESSION"), text_of(s, e->str[4], ""),
         pv_keyword("POINTER-VALID"), boolean(pointer_valid),
         pv_keyword("X"), pv_double(e->fx),
         pv_keyword("Y"), pv_double(e->fy),
@@ -894,22 +897,31 @@ static pv prim_agent_lease(int argc, pv *argv) {
     return agent_lease_pv(server(), (uint32_t)unsigned_integer(argv[0]), truth(argv[1]),
         argc > 2 ? nullable_string(argv[2]) : NULL,
         argc > 3 ? nullable_string(argv[3]) : NULL,
-        argc > 4 ? nullable_string(argv[4]) : NULL);
+        argc > 4 ? nullable_string(argv[4]) : NULL,
+        argc > 5 ? nullable_string(argv[5]) : NULL);
 }
 
 static pv prim_agent_unlease(int argc, pv *argv) {
-    return agent_unlease_pv(server(), argc > 0 ? nullable_string(argv[0]) : NULL);
+    const char *agent = argc > 0 ? nullable_string(argv[0]) : NULL;
+    uint32_t window = argc > 1 ? (uint32_t)unsigned_integer(argv[1]) : 0;
+    const char *session = argc > 2 ? nullable_string(argv[2]) : NULL;
+    bool all = argc > 3 ? truth(argv[3]) : argc == 0;
+    const char *reason = argc > 4 ? nullable_string(argv[4]) : NULL;
+    return agent_unlease_pv(server(), agent, window, session, all, reason);
 }
 
 static pv prim_agent_status(int argc, pv *argv) {
-    return agent_status_pv(server(), argc > 0 ? nullable_string(argv[0]) : NULL);
+    const char *agent = argc > 0 ? nullable_string(argv[0]) : NULL;
+    const char *session = argc > 1 ? nullable_string(argv[1]) : NULL;
+    return agent_status_pv(server(), agent, session);
 }
 
 static pv prim_agent_act(int argc, pv *argv) {
     return agent_act_pv(server(), (uint32_t)unsigned_integer(argv[0]), string(argv[1]),
         real(argv[2]), real(argv[3]), real(argv[4]), real(argv[5]),
         string(argv[6]), (int)integer(argv[7]), string(argv[8]), string(argv[9]),
-        argc > 10 ? nullable_string(argv[10]) : NULL);
+        argc > 10 ? nullable_string(argv[10]) : NULL,
+        argc > 11 ? nullable_string(argv[11]) : NULL);
 }
 
 static pv prim_capture_window(int argc, pv *argv) {
@@ -986,10 +998,10 @@ static const struct primitive {
     { "%native-errors", prim_native_errors, 0, 0 },
     { "%fence", prim_fence, 0, 0 },
     { "%memory", prim_memory, 0, 0 },
-    { "%agent-lease", prim_agent_lease, 2, 5 },
-    { "%agent-unlease", prim_agent_unlease, 0, 1 },
-    { "%agent-status", prim_agent_status, 0, 1 },
-    { "%agent-act", prim_agent_act, 10, 11 },
+    { "%agent-lease", prim_agent_lease, 2, 6 },
+    { "%agent-unlease", prim_agent_unlease, 0, 5 },
+    { "%agent-status", prim_agent_status, 0, 2 },
+    { "%agent-act", prim_agent_act, 10, 12 },
     { "%capture-window", prim_capture_window, 2, 7 },
     { "%present-apply", prim_present_apply, 0, 0 },
     { "%present-stack", prim_present_stack, 1, 1 },

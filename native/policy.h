@@ -50,7 +50,7 @@ enum tomoe_event_flag {
     EVF_INJECTED = 1u << 3
 };
 
-enum { EVENT_STRINGS = 4 };
+enum { EVENT_STRINGS = 5 };
 
 struct tomoe_event {
     uint16_t type;
@@ -188,12 +188,13 @@ int tomoe_service_run_begin(const char *runtime, int *cleared, char *error, size
 void tomoe_service_run_end(void);
 pv tomoe_memory_report(struct tomoe *server);
 pv agent_lease_pv(struct tomoe *server, uint32_t window_id, bool supervised,
-        const char *agent, const char *color, const char *tip);
-pv agent_unlease_pv(struct tomoe *server, const char *agent);
-pv agent_status_pv(struct tomoe *server, const char *agent);
+        const char *agent, const char *color, const char *tip, const char *session);
+pv agent_unlease_pv(struct tomoe *server, const char *agent, uint32_t window_id,
+        const char *session, bool all, const char *reason);
+pv agent_status_pv(struct tomoe *server, const char *agent, const char *session);
 pv agent_act_pv(struct tomoe *server, uint32_t window_id, const char *action,
         double x, double y, double dx, double dy, const char *button,
-        int count, const char *text, const char *key, const char *agent);
+        int count, const char *text, const char *key, const char *agent, const char *session);
 pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path, int max_dim,
         const int crop[4]);
 pv resources_describe(struct tomoe *server, const char *kind);
