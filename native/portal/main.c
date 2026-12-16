@@ -268,11 +268,20 @@ void portal_defer(struct portal *p, void (*run)(void *), void *data) {
     loop_signal(p->loop);
 }
 
+void portal_defer_cancel(struct portal *p, void *data) {
+    struct deferred *entry;
+    wl_list_for_each(entry, &p->deferred_list, link) {
+        if (entry->data == data)
+            entry->run = NULL;
+    }
+}
+
 void portal_defer_drain(struct portal *p) {
     struct deferred *entry, *next;
     wl_list_for_each_safe(entry, next, &p->deferred_list, link) {
         wl_list_remove(&entry->link);
-        entry->run(entry->data);
+        if (entry->run)
+            entry->run(entry->data);
         free(entry);
     }
 }

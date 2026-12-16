@@ -1367,6 +1367,7 @@ void stream_free(struct stream *s) {
     if (!s) return;
     s->dying = true;
     struct portal *p = s->portal;
+    portal_defer_cancel(p, s);
     struct pwv *pw = s->pw;
     s->pw = NULL;
     if (s->retry) loop_del_timer(p->loop, s->retry);

@@ -311,17 +311,29 @@ report a session command returned."
   (let ((value (and (json-object-p params) (json-get params key))))
     (if (stringp value) value "")))
 
+(defun ipc-bound-session ()
+  (let ((session (and (fboundp '%ipc-session) (%ipc-session))))
+    (and (stringp session) (plusp (length session)) session)))
+
 (defun ipc-owner-param (params)
-  (let ((value (cond
-                 ((and (json-object-p params) (stringp (json-get params "session")))
-                  (json-get params "session"))
-                 ((and (json-object-p params) (stringp (json-get params "owner")))
-                  (json-get params "owner"))
-                 (t nil))))
-    (cond
-      ((stringp value) value)
-      ((fboundp '%ipc-session) (or (%ipc-session) ""))
-      (t ""))))
+  (let* ((bound (ipc-bound-session))
+         (session (and (json-object-p params)
+                       (let ((value (json-get params "session")))
+                         (and (stringp value) value))))
+         (owner (and (json-object-p params)
+                     (let ((value (json-get params "owner")))
+                       (and (stringp value) value)))))
+    (if bound
+        (progn
+          (when (and session (not (equal session bound)))
+            (error "session does not match the bound session."))
+          (when (and owner (not (equal owner bound)))
+            (error "owner does not match the bound session."))
+          bound)
+        (cond
+          ((stringp session) session)
+          ((stringp owner) owner)
+          (t "")))))
 
 (defun ipc-lease (params)
   (unless (json-object-p params) (error "lease needs an object with window."))
@@ -339,10 +351,18 @@ report a session command returned."
     (setf payload (ipc-lease-json status))
     payload))
 
+(defun ipc-owner-supplied (params)
+  (and (json-object-p params)
+       (let ((value (json-get params "session")))
+         (cond ((stringp value) value)
+               (t (let ((owner (json-get params "owner")))
+                    (and (stringp owner) owner)))))))
+
 (defun ipc-unlease (params)
   (let* ((all (and (json-object-p params)
                    (let ((value (json-get params "all")))
                      (and value (not (eq value +json-false+))))))
+         (bound (ipc-bound-session))
          (agent (ipc-text-param params "agent"))
          (window (let ((value (and (json-object-p params) (json-get params "window"))))
                    (cond ((integerp value) value)
@@ -350,9 +370,15 @@ report a session command returned."
                           (error "unlease window must be an integer."))
                          (t 0))))
          (session (ipc-owner-param params)))
-    (if all
-        (ipc-lease-json (%agent-unlease "" 0 "" t))
-        (ipc-lease-json (%agent-unlease agent window session nil)))))
+    (cond
+      (all
+       (when bound
+         (error "unlease all is only allowed on an unbound connection."))
+       (ipc-lease-json (%agent-unlease "" 0 "" t)))
+      ((and (not bound) (ipc-owner-supplied params)
+            (plusp (length (ipc-owner-supplied params))))
+       (error "unlease by session requires a bound connection."))
+      (t (ipc-lease-json (%agent-unlease agent window session nil))))))
 
 (defun ipc-lease-status (params)
   (ipc-lease-json (%agent-status (ipc-text-param params "agent")

@@ -139,6 +139,7 @@ struct toplevel_info *portal_toplevel_by_identifier(struct portal *p, const char
 
 int portal_dbus_init(struct portal *p);
 void portal_defer(struct portal *p, void (*run)(void *), void *data);
+void portal_defer_cancel(struct portal *p, void *data);
 void portal_defer_drain(struct portal *p);
 void portal_defer_close(struct session *session, bool announce);
 

@@ -794,25 +794,36 @@ static bool cc_bind_simple_pattern_existing(struct cc_fn *cc, lisp_value pat, ui
     return !cc->failed;
 }
 
-static void cc_declare_pattern_vars(struct cc_fn *cc, lisp_value pat, uint16_t *slots, uint32_t *count)
+static bool cc_declare_pattern_vars(struct cc_fn *cc, lisp_value pat, uint16_t *slots, uint32_t *count)
 {
+    if (cc->failed)
+        return false;
     if (nilp(pat))
-        return;
+        return true;
     if (symbolp(pat)) {
+        if (*count >= 16) {
+            cc->failed = true;
+            return false;
+        }
         bool boxed = false;
         uint16_t slot = cc_push_var(cc, pat, BIND_VAR, &boxed);
+        if (cc->failed)
+            return false;
         cc_emit(cc, INST(OP_NIL, 0, 0));
         cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, slot));
         if (boxed)
             cc_emit(cc, INST(OP_BOX_LOCAL, 0, slot));
         slots[(*count)++] = slot;
-        return;
+        return !cc->failed;
     }
     for (lisp_value p = pat; consp(p); p = CDR(p)) {
-        cc_declare_pattern_vars(cc, CAR(p), slots, count);
+        if (!cc_declare_pattern_vars(cc, CAR(p), slots, count))
+            return false;
         if (!consp(CDR(p)) && !nilp(CDR(p)))
-            cc_declare_pattern_vars(cc, CDR(p), slots, count);
+            if (!cc_declare_pattern_vars(cc, CDR(p), slots, count))
+                return false;
     }
+    return !cc->failed;
 }
 
 static bool cc_emit_and_or(struct cc_fn *cc, lisp_value args, bool want_mv, bool tail, bool is_and)
@@ -870,6 +881,10 @@ static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
     struct loop_plan plan;
     if (!loop_parse(clauses, &plan, false))
         return false;
+    if (plan.nf < 0 || plan.nf > 16) {
+        cc->failed = true;
+        return false;
+    }
     for (int i = 0; i < plan.nw; i++)
         if (!symbolp(plan.with_vars[i]) || (SYM(plan.with_vars[i])->h.flags & SYM_SPECIAL))
             return false;
@@ -990,7 +1005,8 @@ static bool cc_emit_loop(struct cc_fn *cc, lisp_value clauses, bool want_mv)
                 cc_emit(cc, INST(OP_SET_LOCAL_POP, 0, for_bound[i]));
             }
         }
-        cc_declare_pattern_vars(cc, f->pattern, for_var_slots[i], &for_var_counts[i]);
+        if (!cc_declare_pattern_vars(cc, f->pattern, for_var_slots[i], &for_var_counts[i]))
+            return false;
     }
 
     int loop_idx = cc_loop_enter(cc);

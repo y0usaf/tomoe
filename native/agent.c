@@ -299,9 +299,9 @@ pv agent_unlease_pv(struct tomoe *s, const char *agent, uint32_t window_id,
         const char *session, bool all, const char *reason) {
     if (!s) return pv_nil();
     const char *why = (reason && *reason) ? reason : "unlease";
-    if (all || (!(agent && *agent) && !window_id && !(session && *session))) {
+    if (all) {
         agent_unlease_reason(s, why);
-    } else {
+    } else if ((agent && *agent) || window_id || (session && *session)) {
         for (size_t i = 0; i < TOMOE_AGENT_MAX; i++) {
             struct agent_lease *lease = &s->agent.leases[i];
             if (agent_lease_matches(lease, agent, window_id, session))

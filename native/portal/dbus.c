@@ -195,6 +195,7 @@ struct session *portal_session_new(struct portal *p, const char *path, const cha
 
 void portal_session_free(struct session *session, bool announce) {
     struct portal *p = session->portal;
+    portal_defer_cancel(p, session);
     wl_list_remove(&session->link);
     if (session->stream) {
         struct stream *stream = session->stream;
