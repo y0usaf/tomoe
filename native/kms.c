@@ -1343,7 +1343,7 @@ static bool cursor_upload(struct connector *c, struct buffer *buffer) {
         return true;
     }
     if (!buffer_begin_access(buffer, BUFFER_READ, &data, &format, &stride)) return false;
-    bool ok = format == DRM_FORMAT_ARGB8888;
+    bool ok = format == DRM_FORMAT_ARGB8888 && stride >= (size_t)buffer->width * 4;
     struct dumb *bo = &c->cursor_bo[slot];
     if (ok && !bo->map) {
         uint64_t offset = 0;

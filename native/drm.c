@@ -320,7 +320,14 @@ void drm_formats_blob_walk(const struct drm_blob *blob,
     if (!blob || blob->length < sizeof(struct drm_format_modifier_blob)) return;
     const struct drm_format_modifier_blob *header = blob->data;
     if (header->version != FORMAT_BLOB_CURRENT) return;
-    if (header->formats_offset > blob->length || header->modifiers_offset > blob->length) return;
+    uint64_t formats_bytes = (uint64_t)header->count_formats * sizeof(uint32_t);
+    uint64_t modifiers_bytes = (uint64_t)header->count_modifiers * sizeof(struct drm_format_modifier);
+    if (header->formats_offset > blob->length ||
+            formats_bytes > (uint64_t)blob->length - header->formats_offset ||
+            header->modifiers_offset > blob->length ||
+            modifiers_bytes > (uint64_t)blob->length - header->modifiers_offset) return;
+    if (header->formats_offset % _Alignof(uint32_t) != 0 ||
+            header->modifiers_offset % _Alignof(struct drm_format_modifier) != 0) return;
     const uint32_t *formats = (const uint32_t *)((const uint8_t *)blob->data +
         header->formats_offset);
     const struct drm_format_modifier *modifiers =

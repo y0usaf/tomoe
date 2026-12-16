@@ -285,18 +285,14 @@ lisp_value builtin_remove(int argc, lisp_value *argv)
     kw_parse(argc, argv, 2, &kw);
     if (stringp(seq)) {
         uint32_t len = PTR(seq, lisp_string)->len;
-        uint32_t cap = PTR(seq, lisp_string)->byte_len + 1;
+        size_t cap = (size_t)PTR(seq, lisp_string)->byte_len + 1;
         char *buffer = heap_alloc(cap);
         size_t at = 0;
         for (uint32_t i = 0; i < len; i++) {
-            lisp_value ch = make_char(string_char_at(seq, i));
+            uint32_t cp = string_char_at(seq, i);
+            lisp_value ch = make_char(cp);
             lisp_value key = lisp_kw_key(&kw, ch);
-            if (!lisp_kw_test(&kw, item, key)) {
-                char tmp[4];
-                size_t n = utf8_encode(string_char_at(seq, i), tmp);
-                memcpy(buffer + at, tmp, n);
-                at += n;
-            }
+            if (!lisp_kw_test(&kw, item, key)) string_buf_put(&buffer, &cap, &at, cp);
         }
         buffer[at] = '\0';
         return make_string_raw(buffer, at, utf8_strlen(buffer, at));
@@ -324,19 +320,16 @@ static lisp_value filter_list(int argc, lisp_value *argv, int mode)
     kw_parse(argc, argv, 2, &kw);
     if (stringp(seq)) {
         uint32_t len = PTR(seq, lisp_string)->len;
-        char *buffer = heap_alloc(PTR(seq, lisp_string)->byte_len + 1);
+        size_t cap = (size_t)PTR(seq, lisp_string)->byte_len + 1;
+        char *buffer = heap_alloc(cap);
         size_t at = 0;
         for (uint32_t i = 0; i < len; i++) {
-            lisp_value ch = make_char(string_char_at(seq, i));
+            uint32_t cp = string_char_at(seq, i);
+            lisp_value ch = make_char(cp);
             lisp_value args[1] = { ch };
             bool hit = truthy(apply_function(fn, 1, args));
             bool keep = mode == 1 ? !hit : hit;
-            if (!keep) {
-                char tmp[4];
-                size_t n = utf8_encode(string_char_at(seq, i), tmp);
-                memcpy(buffer + at, tmp, n);
-                at += n;
-            }
+            if (!keep) string_buf_put(&buffer, &cap, &at, cp);
         }
         buffer[at] = '\0';
         return make_string_raw(buffer, at, utf8_strlen(buffer, at));
@@ -833,7 +826,8 @@ lisp_value builtin_string_suffix_p(int argc, lisp_value *argv)
 static lisp_value string_map_chars(lisp_value input, int mode)
 {
     struct lisp_string *s = PTR(input, lisp_string);
-    char *buffer = heap_alloc(s->byte_len + 1);
+    size_t cap = (size_t)s->byte_len + 1;
+    char *buffer = heap_alloc(cap);
     size_t at = 0;
     for (uint32_t i = 0; i < s->len; i++) {
         uint32_t cp = string_char_at(input, i);
@@ -843,8 +837,7 @@ static lisp_value string_map_chars(lisp_value input, int mode)
             else
                 cp = (uint32_t)tolower((unsigned char)cp);
         }
-        size_t n = utf8_encode(cp, buffer + at);
-        at += n;
+        string_buf_put(&buffer, &cap, &at, cp);
     }
     buffer[at] = '\0';
     return make_string_raw(buffer, at, s->len);
@@ -946,11 +939,14 @@ lisp_value builtin_make_string(int argc, lisp_value *argv)
         fill = require_char(kw.initial_element, "initial element");
     char tmp[4];
     size_t bytes = utf8_encode(fill, tmp);
-    char *buffer = heap_alloc((size_t)n * bytes + 1);
+    if (n < 0 || (uint64_t)n > UINT32_MAX || (uint64_t)n * bytes > UINT32_MAX)
+        lisp_error("MAKE-STRING size out of range");
+    size_t total = (size_t)n * bytes;
+    char *buffer = heap_alloc(total + 1);
     for (int64_t i = 0; i < n; i++)
         memcpy(buffer + (size_t)i * bytes, tmp, bytes);
-    buffer[(size_t)n * bytes] = '\0';
-    return make_string_raw(buffer, (size_t)n * bytes, (uint32_t)n);
+    buffer[total] = '\0';
+    return make_string_raw(buffer, total, (uint32_t)n);
 }
 
 lisp_value builtin_search(int argc, lisp_value *argv)
@@ -1061,7 +1057,8 @@ lisp_value builtin_substitute(int argc, lisp_value *argv)
     kw_parse(argc, argv, 3, &kw);
     if (stringp(seq)) {
         uint32_t len = PTR(seq, lisp_string)->len;
-        char *buffer = heap_alloc(PTR(seq, lisp_string)->byte_len + 16);
+        size_t cap = (size_t)PTR(seq, lisp_string)->byte_len + 1;
+        char *buffer = heap_alloc(cap);
         size_t at = 0;
         for (uint32_t i = 0; i < len; i++) {
             uint32_t cp = string_char_at(seq, i);
@@ -1069,9 +1066,9 @@ lisp_value builtin_substitute(int argc, lisp_value *argv)
             if (lisp_kw_test(&kw, old, lisp_kw_key(&kw, ch))) {
                 if (!charp(fresh))
                     lisp_error("SUBSTITUTE: replacement is not a character");
-                at += utf8_encode(CHARVAL(fresh), buffer + at);
+                string_buf_put(&buffer, &cap, &at, CHARVAL(fresh));
             } else {
-                at += utf8_encode(cp, buffer + at);
+                string_buf_put(&buffer, &cap, &at, cp);
             }
         }
         buffer[at] = '\0';

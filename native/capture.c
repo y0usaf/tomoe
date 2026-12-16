@@ -372,6 +372,7 @@ static void image_frame_resource_destroy(struct wl_resource *resource) {
 }
 static void image_frame_attach(struct wl_client *c, struct wl_resource *resource, struct wl_resource *buffer) {
     struct image_frame *frame = wl_resource_get_user_data(resource);
+    if (!frame) return;
     if (frame->capturing) {
         wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED, "frame already captured");
         return;
@@ -525,6 +526,7 @@ static void serve_session(struct tomoe *s, struct session *session, struct outpu
         struct buffer *committed, bool scanout, const struct timespec *now);
 static void image_frame_capture(struct wl_client *client, struct wl_resource *resource) {
     struct image_frame *frame = wl_resource_get_user_data(resource);
+    if (!frame) return;
     if (frame->capturing) {
         wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED, "frame already captured");
         return;

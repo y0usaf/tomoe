@@ -710,6 +710,7 @@ double number_to_double(lisp_value v);
 bool number_finite(lisp_value v);
 void number_print(struct lisp_buf *buf, lisp_value v, bool readably);
 uint32_t utf8_decode(const char *s, size_t len, size_t *advance);
+void string_buf_put(char **buffer, size_t *cap, size_t *at, uint32_t cp);
 size_t utf8_encode(uint32_t cp, char *out);
 uint32_t utf8_strlen(const char *s, size_t len);
 uint32_t string_char_at(lisp_value str, uint32_t index);

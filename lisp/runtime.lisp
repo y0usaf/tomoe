@@ -1661,6 +1661,7 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
                          :key (lambda (m) (spec-name (mounted-spec m))))
                  (list :type :unmount :name name) nil)
     (sweep-source-packages))
+  (%r! :library-owners (remove name (%r :library-owners) :key #'car :test #'equal))
   (prune-lifetime-mount name)
   (bump-generation))
 

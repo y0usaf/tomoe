@@ -793,7 +793,8 @@ static void write_cursor_meta(struct stream *s, struct pwv_buffer *buffer) {
     size_t bitmap_size = sizeof(struct spa_meta_bitmap);
     size_t data_size = (size_t)s->bitmap_stride * (size_t)s->bitmap_height;
     uint32_t format = spa_format_of_shm(s->bitmap_format);
-    if (!data_size || !format || cursor_size + bitmap_size + data_size > meta->size) return;
+    if (!data_size || !format || meta->size < cursor_size + bitmap_size ||
+            data_size > meta->size - cursor_size - bitmap_size) return;
     struct spa_meta_bitmap *bitmap = (struct spa_meta_bitmap *)((uint8_t *)cursor + cursor_size);
     memcpy((uint8_t *)cursor + cursor_size + bitmap_size, s->bitmap, data_size);
     *bitmap = (struct spa_meta_bitmap){

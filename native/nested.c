@@ -40,6 +40,7 @@ struct nested_output {
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
     struct wl_callback *frame;
+    struct wl_list feedbacks;
     size_t seq;
 };
 
@@ -53,6 +54,7 @@ struct host_buffer {
 struct feedback {
     struct wp_presentation_feedback *feedback;
     struct nested_output *output;
+    struct wl_list link;
     size_t seq;
 };
 
@@ -139,14 +141,20 @@ static void feedback_presented(void *data, struct wp_presentation_feedback *feed
     struct screen_present event = { .commit_seq = f->seq, .presented = true,
         .when = { .tv_sec = (time_t)(((uint64_t)sec_hi << 32) | sec_lo), .tv_nsec = nsec },
         .seq = seq_lo, .refresh = (int)refresh, .flags = flags };
-    if (f->output) screen_send_present(&f->output->screen, &event);
+    if (f->output) {
+        wl_list_remove(&f->link);
+        screen_send_present(&f->output->screen, &event);
+    }
     wp_presentation_feedback_destroy(feedback);
     free(f);
 }
 
 static void feedback_discarded(void *data, struct wp_presentation_feedback *feedback) {
     struct feedback *f = data;
-    if (f->output) present(f->output, f->seq, false);
+    if (f->output) {
+        wl_list_remove(&f->link);
+        present(f->output, f->seq, false);
+    }
     wp_presentation_feedback_destroy(feedback);
     free(f);
 }
@@ -180,6 +188,7 @@ static bool output_commit(struct screen_update *updates, size_t count) {
             f->seq = o->seq;
             f->feedback = wp_presentation_feedback(nested->presentation, o->surface);
             wp_presentation_feedback_add_listener(f->feedback, &feedback_listener, f);
+            wl_list_insert(&o->feedbacks, &f->link);
         }
         wl_surface_commit(o->surface);
     }
@@ -189,6 +198,12 @@ static bool output_commit(struct screen_update *updates, size_t count) {
 
 static void output_destroy(struct screen *screen) {
     struct nested_output *o = wl_container_of(screen, o, screen);
+    struct feedback *f, *next;
+    wl_list_for_each_safe(f, next, &o->feedbacks, link) {
+        wl_list_remove(&f->link);
+        wl_list_init(&f->link);
+        f->output = NULL;
+    }
     if (o->frame) wl_callback_destroy(o->frame);
     if (o->decoration) zxdg_toplevel_decoration_v1_destroy(o->decoration);
     xdg_toplevel_destroy(o->toplevel);
@@ -550,6 +565,7 @@ int nested_create(struct tomoe *s) {
 bool nested_start(struct tomoe *s) {
     struct nested_output *o = calloc(1, sizeof(*o));
     if (!o) return false;
+    wl_list_init(&o->feedbacks);
     screen_init(&o->screen, s, &output_impl, SCREEN_NESTED, "WL-1");
     o->screen.width = 1280;
     o->screen.height = 720;

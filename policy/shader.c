@@ -340,7 +340,7 @@ static bool job_start(struct shader_job *job) {
         struct rlimit memory = { SHADER_MEMORY, SHADER_MEMORY };
         setrlimit(RLIMIT_CPU, &cpu);
         setrlimit(RLIMIT_AS, &memory);
-        int null = open("/dev/null", O_RDONLY);
+        int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (null >= 0) dup2(null, 0);
         dup2(pipefd[1], 1);
         dup2(pipefd[1], 2);

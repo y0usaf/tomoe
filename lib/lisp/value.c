@@ -573,6 +573,20 @@ size_t utf8_encode(uint32_t cp, char *out)
     return 4;
 }
 
+void string_buf_put(char **buffer, size_t *cap, size_t *at, uint32_t cp)
+{
+    if (*at + 4 >= *cap) {
+        size_t next = *cap * 2;
+        while (*at + 4 >= next)
+            next *= 2;
+        char *grown = heap_alloc(next);
+        memcpy(grown, *buffer, *at);
+        *buffer = grown;
+        *cap = next;
+    }
+    *at += utf8_encode(cp, *buffer + *at);
+}
+
 uint32_t utf8_strlen(const char *s, size_t len)
 {
     uint32_t n = 0;

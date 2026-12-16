@@ -109,11 +109,11 @@ lisp_value builtin_reverse(int argc, lisp_value *argv)
         return NIL_VAL;
     if (stringp(argv[0])) {
         uint32_t len = PTR(argv[0], lisp_string)->len;
-        uint32_t cap = PTR(argv[0], lisp_string)->byte_len + 1;
+        size_t cap = (size_t)PTR(argv[0], lisp_string)->byte_len + 1;
         char *buffer = heap_alloc(cap);
         size_t at = 0;
         for (uint32_t i = len; i > 0; i--)
-            at += utf8_encode(string_char_at(argv[0], i - 1), buffer + at);
+            string_buf_put(&buffer, &cap, &at, string_char_at(argv[0], i - 1));
         buffer[at] = '\0';
         return make_string_raw(buffer, at, len);
     }

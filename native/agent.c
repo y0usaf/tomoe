@@ -956,8 +956,10 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
     free(encoded);
     if (!written) {
         int err = errno;
+        char message[512];
+        snprintf(message, sizeof(message), "cannot write %s: %s", out_path, strerror(err));
         free(owned_path);
-        pv_error("cannot write %s: %s", out_path, strerror(err));
+        pv_error("%s", message);
     }
     int lw = surface->current.width > 0 ? surface->current.width : full_width;
     int lh = surface->current.height > 0 ? surface->current.height : full_height;

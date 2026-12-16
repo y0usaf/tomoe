@@ -500,17 +500,26 @@ static int handle_use_buffers(struct pwv *v, struct pww_parse *p) {
             if (pww_parse_id(p, &data_type[j]) || pww_parse_int(p, &data_id[j]) ||
                     pww_parse_int(p, &data_flags[j]) || pww_parse_int(p, &data_offset[j]) ||
                     pww_parse_int(p, &data_maxsize[j])) return -EPROTO;
+        size_t meta_offset = 0;
+        for (uint32_t j = 0; j < n_metas; j++) {
+            size_t aligned = ((size_t)meta_size[j] + 7u) & ~(size_t)7u;
+            if (meta_offset > size || aligned > (size_t)size - meta_offset) return -EPROTO;
+            meta_offset += aligned;
+        }
+        if (meta_offset > size || (size_t)n_datas * sizeof(struct spa_chunk) > (size_t)size - meta_offset)
+            return -EPROTO;
+        for (uint32_t j = 0; j < n_datas; j++)
+            if ((size_t)data_offset[j] > size ||
+                    (size_t)data_maxsize[j] > (size_t)size - data_offset[j]) return -EPROTO;
         void *base = NULL;
         if (pww_map_mem(&v->wire, mem_id, offset, size, 0, (int)PWV_PORT, &base, NULL) < 0)
             return -ENOMEM;
         struct pwv_slot *slot = &v->slots[i];
         memset(slot, 0, sizeof(*slot));
-        size_t meta_offset = 0;
         for (uint32_t j = 0; j < n_metas; j++) {
             slot->metas[j].type = meta_type[j];
             slot->metas[j].size = meta_size[j];
             slot->metas[j].data = (uint8_t *)base + meta_offset;
-            meta_offset += (meta_size[j] + 7u) & ~7u;
         }
         struct spa_chunk *chunk = (struct spa_chunk *)((uint8_t *)base + meta_offset);
         for (uint32_t j = 0; j < n_datas; j++) {

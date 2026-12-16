@@ -813,12 +813,23 @@ void lisp_release(lisp_value value)
     heap_reclaim_dropped();
 }
 
+static bool symbol_rooted(lisp_value value, const struct lisp_region *region)
+{
+    if (!is_heap_ptr(value))
+        return false;
+    return heap_region_of((void *)(uintptr_t)value) == region;
+}
+
 void heap_reclaim_dropped(void)
 {
     struct lisp_region *gen = lisp.generations;
     while (gen) {
         struct lisp_region *next = gen->next;
-        if (gen->dropped && gen->pin_count == 0)
+        bool rooted = false;
+        for (uint32_t i = 0; gen->dropped && gen->pin_count == 0 && i < lisp.symbol_count; i++)
+            if (symbol_rooted(lisp.symbols[i].value, gen) ||
+                    symbol_rooted(lisp.symbols[i].function, gen)) rooted = true;
+        if (gen->dropped && gen->pin_count == 0 && !rooted)
             region_destroy(gen);
         gen = next;
     }

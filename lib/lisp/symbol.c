@@ -214,8 +214,9 @@ void package_drop(uint32_t package)
         if (sym->package != package)
             continue;
         sym->function = NIL_VAL;
-        if (!(sym->h.flags & SYM_SPECIAL))
-            sym->value = VAL(lisp.sym_unbound);
+        sym->value = VAL(lisp.sym_unbound);
+        sym->h.flags = 0;
+        sym->special_id = 0;
     }
     if (package < LISP_MAX_PACKAGES)
         lisp.packages[package].used = false;

@@ -954,7 +954,7 @@ static bool stage(struct vk_texture *t, struct buffer *buffer, const struct regi
     size_t offset, stride; uint32_t format;
     struct wl_shm_view *view = buffer_shm_view(buffer, &offset, &format, &stride);
     if (view) {
-        bool ok = format == t->format && stride % 4 == 0 && buffer->width == (int)t->base.width && buffer->height == (int)t->base.height;
+        bool ok = format == t->format && stride % 4 == 0 && stride >= (size_t)buffer->width * 4 && buffer->width == (int)t->base.width && buffer->height == (int)t->base.height;
         if (ok && upload_full(u)) latch(v);
         if (ok && upload_stage(u, &t->base, buffer, view, offset, stride, damage, reclaim, v)) return true;
         wl_shm_view_unref(view);
@@ -987,7 +987,7 @@ bool texture_clear(struct texture *base) {
     full_barrier(v, b->main); base->serial = ++serials; idle_submit(v); return true;
 }
 bool texture_upload(struct texture *base, const void *data, uint32_t format, uint32_t stride, const struct rect *rects, int count) {
-    if (!base || !data || count <= 0 || stride % 4 != 0) return false;
+    if (!base || !data || count <= 0 || stride % 4 != 0 || stride < (size_t)base->width * 4) return false;
     struct vk_texture *t = texture_of(base);
     if (t->buffer || format != t->format) return false;
     bool ok = upload_rects(t, data, stride, rects, count);
@@ -1036,7 +1036,7 @@ bool texture_update(struct texture *base, struct buffer *buffer, const struct re
     if (stage(t, buffer, damage)) { base->serial = ++serials; return true; }
     void *data; uint32_t format; size_t stride;
     if (!buffer_begin_access(buffer, BUFFER_READ, &data, &format, &stride)) return false;
-    bool ok = format == t->format && stride % 4 == 0 && buffer->width == (int)base->width && buffer->height == (int)base->height;
+    bool ok = format == t->format && stride % 4 == 0 && stride >= (size_t)base->width * 4 && buffer->width == (int)base->width && buffer->height == (int)base->height;
     if (ok) {
         int count = 0; const struct rect *rects = region_rectangles(damage, &count); ok = upload_rects(t, data, stride, rects, count);
         if (ok) base->serial = ++serials;
@@ -1306,7 +1306,7 @@ static void scene_emit(struct pass *pass, const struct scene_quad *quad, const s
     item->image = quad->texture ? texture_of(quad->texture)->image : level_image(quad->level);
     item->filter = quad->filter == SCENE_FILTER_NEAREST ? 1 : 0; item->blend = quad->blend;
     if (quad->kind == SCENE_RECT && !quad->shader_clip) item->pipe = PIPE_SOLID;
-    else if (quad->kind == SCENE_TEXTURE && !quad->shader_clip && quad->alpha == 1.0f && quad->tint[3] <= 0.0f) {
+    else if (quad->kind == SCENE_TEXTURE && !quad->shader_clip && quad->tint[3] <= 0.0f) {
         item->pipe = (quad->opaque && !(item->image && item->image->alpha_one)) ? PIPE_TEX_OPAQUE : PIPE_TEX_PLAIN;
         if (!item->filter && item->image && v->target && quad_is_1to1(quad->pos, quad->tex, v->target->width, v->target->height,
                     item->image->width, item->image->height, NULL, NULL, NULL, NULL, NULL, NULL))
@@ -1337,9 +1337,9 @@ void pass_scene(struct pass *pass, const struct scene_quad *quad) {
     }
     if (clip == &both) region_fini(&both);
 }
-struct scene_run { size_t first, count; struct vk_image *image; int filter, blend, pipe; int32_t scissor[4]; };
+struct scene_run { size_t first, count; struct vk_image *image; int filter, blend, pipe; int32_t scissor[4]; float alpha; };
 static void run_draw(struct vk *v, VkCommandBuffer cb, struct target_pipelines *pipes, const struct scene_run *run, int *pipe_bound, int *blend, VkDescriptorSet *set,
-        int *filter, VkRect2D *last_scissor) {
+        int *filter, VkRect2D *last_scissor, float *push_alpha) {
     struct render *r = &v->base;
     if (*pipe_bound != run->pipe || *blend != run->blend) {
         VkPipeline p = scene_pipeline(v, pipes, run->pipe, run->blend);
@@ -1359,6 +1359,9 @@ static void run_draw(struct vk *v, VkCommandBuffer cb, struct target_pipelines *
         int32_t y2 = run->scissor[3] > v->target->height ? v->target->height : run->scissor[3];
         if (x2 <= x1 || y2 <= y1) return;
         scissor = (VkRect2D){ { x1, y1 }, { (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) } };
+    }
+    if (run->pipe == PIPE_TEX_PLAIN || run->pipe == PIPE_TEX_OPAQUE) {
+        if (*push_alpha != run->alpha) { vkCmdPushConstants(cb, v->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &run->alpha); *push_alpha = run->alpha; r->gl_calls++; }
     }
     if (memcmp(last_scissor, &scissor, sizeof(scissor))) { vkCmdSetScissor(cb, 0, 1, &scissor); *last_scissor = scissor; r->gl_calls++; }
     vkCmdDraw(cb, 6, (uint32_t)run->count, 0, (uint32_t)run->first); r->gl_calls++; r->runs++; r->quads += run->count;
@@ -1424,22 +1427,24 @@ static void flush_draw_segment(struct vk *v, struct target_pipelines *pipes, con
     if (!rendering_begin_area(v, v->target, area, load_op, clear)) return;
     VkCommandBuffer cb = v->open->main; vkCmdBindVertexBuffers(cb, 0, 1, &buffer, &offset); r->gl_calls++;
     int pipe_bound = -1, blend = -1, filter = -1; VkDescriptorSet set = VK_NULL_HANDLE;
-    VkRect2D last_scissor = { { -1, -1 }, { 0, 0 } };
+    VkRect2D last_scissor = { { -1, -1 }, { 0, 0 } }; float push_alpha = NAN;
     struct scene_run run = {0};
     for (size_t i = 0; i < n; i++) {
         const struct scene_item *in = &items[i]; bool need_tex = in->pipe != PIPE_SOLID && in->pipe != PIPE_SHADOW;
+        bool pulled = in->pipe == PIPE_TEX_PLAIN || in->pipe == PIPE_TEX_OPAQUE;
         bool joins = run.count && run.pipe == in->pipe && run.blend == in->blend &&
             (!need_tex || !in->image || !run.image || (run.image == in->image && run.filter == in->filter)) &&
+            (!pulled || run.alpha == in->in.params[0]) &&
             !memcmp(run.scissor, in->scissor, sizeof(run.scissor));
         if (joins) {
             if (need_tex && !run.image && in->image) { run.image = in->image; run.filter = in->filter; }
             run.count++; continue;
         }
-        if (run.count) run_draw(v, cb, pipes, &run, &pipe_bound, &blend, &set, &filter, &last_scissor);
-        run = (struct scene_run){ .first = i, .count = 1, .image = need_tex ? in->image : NULL, .filter = in->filter, .blend = in->blend, .pipe = in->pipe };
+        if (run.count) run_draw(v, cb, pipes, &run, &pipe_bound, &blend, &set, &filter, &last_scissor, &push_alpha);
+        run = (struct scene_run){ .first = i, .count = 1, .image = need_tex ? in->image : NULL, .filter = in->filter, .blend = in->blend, .pipe = in->pipe, .alpha = in->in.params[0] };
         memcpy(run.scissor, in->scissor, sizeof(run.scissor));
     }
-    if (run.count) run_draw(v, cb, pipes, &run, &pipe_bound, &blend, &set, &filter, &last_scissor);
+    if (run.count) run_draw(v, cb, pipes, &run, &pipe_bound, &blend, &set, &filter, &last_scissor, &push_alpha);
 }
 void pass_flush(struct pass *pass) {
     struct vk *v = V(pass->r);
@@ -1915,7 +1920,7 @@ static bool layouts_init(struct vk *v) {
     if (!set_layout_make(v, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fc, NULL, &v->image_layout) ||
             !set_layout_make(v, VK_DESCRIPTOR_TYPE_SAMPLER, fc, NULL, &v->sampler_layout)) return false;
     VkDescriptorSetLayout sets[2] = { v->image_layout, v->sampler_layout };
-    if (!pipe_layout_make(v, sets, 2, 0, 0, &v->layout) || !desc_pool_make(v, VK_DESCRIPTOR_TYPE_SAMPLER, 2, false, &v->sampler_pool)) return false;
+    if (!pipe_layout_make(v, sets, 2, VK_SHADER_STAGE_FRAGMENT_BIT, 4, &v->layout) || !desc_pool_make(v, VK_DESCRIPTOR_TYPE_SAMPLER, 2, false, &v->sampler_pool)) return false;
     for (int i = 0; i < 2; i++) {
         if (!desc_alloc(v, v->sampler_pool, v->sampler_layout, &v->sampler_sets[i])) return false;
         VkFilter f = i ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;

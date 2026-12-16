@@ -978,7 +978,9 @@ void policy_link_loading(bool on) {
 
 int policy_link_open(int fd) {
     link_fd = fd;
-    int flags = fcntl(fd, F_GETFL);
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    flags = fcntl(fd, F_GETFL);
     if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     if (!loop_watch_fd(NULL, fd, WL_EVENT_READABLE, link_ready, NULL)) return -1;
     return 0;
