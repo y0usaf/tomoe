@@ -8,7 +8,6 @@
 typedef uint32_t txkb_keysym_t;
 typedef uint32_t txkb_keycode_t;
 typedef uint32_t txkb_layout_index_t;
-typedef uint32_t txkb_layout_mask_t;
 typedef uint32_t txkb_mod_index_t;
 typedef uint32_t txkb_mod_mask_t;
 typedef uint32_t txkb_led_index_t;
@@ -27,7 +26,6 @@ typedef uint32_t txkb_led_mask_t;
 #define TXKB_MOD_NAME_CAPS "Lock"
 #define TXKB_MOD_NAME_CTRL "Control"
 #define TXKB_MOD_NAME_ALT "Mod1"
-#define TXKB_MOD_NAME_NUM "Mod2"
 #define TXKB_MOD_NAME_LOGO "Mod4"
 
 #define TXKB_KEY_NoSymbol 0x000000U

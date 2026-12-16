@@ -130,7 +130,6 @@ enum res_reload { RELOAD_KEEP_IF_UNCHANGED, RELOAD_ALWAYS_RESTART };
 struct res_process {
     char *owner;
     uint64_t token;
-    uint64_t history_stamp;
     char *name;
     int kind;
     bool session;
@@ -145,7 +144,6 @@ struct res_process {
     int run, restart, reload;
     bool focus, input;
     struct res_lease *lease;
-    bool starts;
     int status;
     int attempts;
     int code;

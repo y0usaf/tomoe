@@ -44,9 +44,6 @@ static lisp_value *handles;
 static uint32_t handle_count, handle_cap;
 static bool handles_on;
 static bool ready_sent;
-struct dirty_name {
-    char *name;
-};
 static char **dirty_names;
 static size_t dirty_count;
 static bool snapshot_reset_sent;

@@ -15,23 +15,6 @@ enum {
     CLIP_RECTS = 16,
 };
 
-static inline bool b_empty(const struct box *b) { return b->width <= 0 || b->height <= 0; }
-static inline bool b_eq(const struct box *a, const struct box *b) {
-    if (b_empty(a) || b_empty(b)) return b_empty(a) && b_empty(b);
-    return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
-}
-static inline bool b_inter(struct box *dst, const struct box *a, const struct box *b) {
-    if (b_empty(a) || b_empty(b)) { *dst = (struct box){0}; return false; }
-    int x1 = a->x > b->x ? a->x : b->x, y1 = a->y > b->y ? a->y : b->y;
-    int x2 = a->x + a->width < b->x + b->width ? a->x + a->width : b->x + b->width;
-    int y2 = a->y + a->height < b->y + b->height ? a->y + a->height : b->y + b->height;
-    if (x2 <= x1 || y2 <= y1) { *dst = (struct box){0}; return false; }
-    *dst = (struct box){ x1, y1, x2 - x1, y2 - y1 };
-    return true;
-}
-static inline struct rect b_rect(const struct box *b) {
-    return (struct rect){ b->x, b->y, b->x + b->width, b->y + b->height };
-}
 static inline uint64_t mix_u64(uint64_t hash, uint64_t word) {
     hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
     return hash ^ (hash >> 29);

@@ -1,8 +1,3 @@
-(defun full-workareas (outputs)
-  (loop for output in outputs collect
-    (list :name (getf output :name) :x (getf output :x) :y (getf output :y)
-          :width (getf output :width) :height (getf output :height))))
-
 (defun preview-native-layers (outputs layers overrides pending)
   "Resolve layer placement and usable output areas without sending configures, on the
 staged outputs when PENDING and on the committed ones otherwise."

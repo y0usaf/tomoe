@@ -29,7 +29,6 @@ struct tomoe_bus_property {
     int (*get)(struct tomoe_bus_message *reply, const char *property,
                void *userdata);
     size_t offset;
-    int changing;
 };
 
 struct tomoe_bus_signal {

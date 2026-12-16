@@ -32,7 +32,6 @@
 #define PLANES_MAX 4
 #define START_TIMEOUT_MS 10000
 #define FRAME_RETRY_MS 50
-#define FAILURE_BUDGET_MS 2000
 #define ALLOC_SHM 0
 #define ALLOC_VK 1
 #define ALLOC_UDMABUF 2

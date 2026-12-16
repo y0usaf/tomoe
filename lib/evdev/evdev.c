@@ -93,7 +93,6 @@ static void te_log_msg(const struct libevdev *dev,
 
 #define te_log_error(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_ERROR) te_log_msg(dev, LIBEVDEV_LOG_ERROR, __FILE__, __LINE__, __func__, __VA_ARGS__); } while (0)
 #define te_log_info(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_INFO) te_log_msg(dev, LIBEVDEV_LOG_INFO, __FILE__, __LINE__, __func__, __VA_ARGS__); } while (0)
-#define te_log_dbg(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_DEBUG) te_log_msg(dev, LIBEVDEV_LOG_DEBUG, __FILE__, __LINE__, __func__, __VA_ARGS__); } while (0)
 #define te_log_bug(dev, ...) do { if (te_log_priority(dev) >= LIBEVDEV_LOG_ERROR) te_log_msg(dev, LIBEVDEV_LOG_ERROR, __FILE__, __LINE__, __func__, "BUG: " __VA_ARGS__); } while (0)
 
 #define TE_REQUIRE_FD(dev) do { \

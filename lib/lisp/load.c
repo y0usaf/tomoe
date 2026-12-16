@@ -162,7 +162,7 @@ static int load_source_internal(const char *name, const char *text, size_t lengt
     for (int i = 0; i < count; i++) {
         lisp_set_error_location(name, lines[i]);
         if (analyse && analyse_on)
-            lisp_analyse_form(forms[i], NIL_VAL, NIL_VAL);
+            lisp_analyse_form(forms[i]);
         lisp_value value = eval(forms[i]);
         lisp_clear_location();
         list_append_cell(&results, &result_tail, value);

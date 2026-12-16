@@ -13,9 +13,9 @@ static int method_start(tomoe_bus_message *m, void *userdata);
 static int method_session_close(tomoe_bus_message *m, void *userdata);
 
 static const struct tomoe_bus_property screencast_properties[] = {
-    { "version", "u", NULL, offsetof(struct portal, version), 0 },
-    { "AvailableSourceTypes", "u", NULL, offsetof(struct portal, source_types), 0 },
-    { "AvailableCursorModes", "u", NULL, offsetof(struct portal, cursor_modes), 0 },
+    { "version", "u", NULL, offsetof(struct portal, version) },
+    { "AvailableSourceTypes", "u", NULL, offsetof(struct portal, source_types) },
+    { "AvailableCursorModes", "u", NULL, offsetof(struct portal, cursor_modes) },
 };
 
 static const struct tomoe_bus_method screencast_methods[] = {
@@ -25,7 +25,7 @@ static const struct tomoe_bus_method screencast_methods[] = {
 };
 
 static const struct tomoe_bus_property session_properties[] = {
-    { "version", "u", NULL, offsetof(struct session, version), 0 },
+    { "version", "u", NULL, offsetof(struct session, version) },
 };
 
 static const struct tomoe_bus_method session_methods[] = {

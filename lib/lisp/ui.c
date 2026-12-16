@@ -83,7 +83,7 @@ static struct {
     lisp_value separator_color, progress_color, track_color;
     lisp_value align_choices, justify_choices, orientation_choices, rotate_choices;
     lisp_value node_text, children_text, edges_text, properties_text;
-    lisp_value points_text, shadow_text, stops_text;
+    lisp_value shadow_text, stops_text;
 } ui;
 
 static lisp_value keyword(const char *name)
@@ -118,7 +118,6 @@ void lisp_ui_init(void)
     ui.children_text = make_string_len("UI children", 11);
     ui.edges_text = make_string_len("UI edges", 8);
     ui.properties_text = make_string_len("UI properties", 13);
-    ui.points_text = make_string_len("UI shape points", 15);
     ui.shadow_text = make_string_len("UI shape shadow", 15);
     ui.stops_text = make_string_len("UI gradient stops", 17);
 }

@@ -2,15 +2,6 @@
 
 #include "lisp-internal.h"
 
-void actx_init(struct lisp_actx *ctx, lisp_value file_funcs, lisp_value file_vars)
-{
-    ctx->var_top = 0;
-    ctx->func_top = 0;
-    ctx->file_funcs = file_funcs;
-    ctx->file_vars = file_vars;
-}
-
-
 void analyse_push_var(struct lisp_actx *ctx, lisp_value sym)
 {
     if (!symbolp(sym))
@@ -540,9 +531,8 @@ void loop_analyse(struct lisp_actx *ctx, lisp_value clauses)
     }
 }
 
-void lisp_analyse_form(lisp_value form, lisp_value file_functions, lisp_value file_variables)
+void lisp_analyse_form(lisp_value form)
 {
-    struct lisp_actx ctx;
-    actx_init(&ctx, file_functions, file_variables);
+    struct lisp_actx ctx = { 0 };
     analyse_expr(&ctx, form);
 }

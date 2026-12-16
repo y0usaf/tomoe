@@ -410,13 +410,6 @@ static char *res_keyword_text(pv value) {
     return res_dup(symbol);
 }
 
-static void res_error(char *error, size_t size, const char *format, ...) {
-    va_list arguments;
-    va_start(arguments, format);
-    vsnprintf(error, size, format, arguments);
-    va_end(arguments);
-}
-
 static void want_watch_free(struct want_watch *want) {
     free(want->owner); free(want->name); free(want->path); free(want->directory);
 }
@@ -442,34 +435,34 @@ static bool res_parse_timer(pv entry, struct want_timer *want, char *error,
         size_t size) {
     pv owner, arguments;
     if (!res_get(entry, "OWNER", &owner) || !pv_stringp(owner)) {
-        res_error(error, size, "Owned timer without an owner name.");
+        res_error_text(error, size, "Owned timer without an owner name.");
         return false;
     }
     size_t owner_length = 0;
     const char *owner_text = pv_get_string(owner, &owner_length);
     want->owner = res_dup_span(owner_text, owner_length);
     if (!res_get(entry, "ARGUMENTS", &arguments) || !pv_consp(arguments)) {
-        res_error(error, size, "Owned timer without arguments.");
+        res_error_text(error, size, "Owned timer without arguments.");
         return false;
     }
     pv name = pv_car(arguments);
     pv tail = pv_cdr(arguments);
     if (!pv_keywordp(name) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid owned timer.");
+        res_error_text(error, size, "Invalid owned timer.");
         return false;
     }
     want->name = res_keyword_text(name);
     pv milliseconds = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_consp(tail)) {
-        res_error(error, size, "Invalid owned timer.");
+        res_error_text(error, size, "Invalid owned timer.");
         return false;
     }
     want->repeat = !pv_nilp(pv_car(tail));
     if (pv_intp(milliseconds)) {
         int64_t value = pv_get_int(milliseconds);
         if (value < 0 || value > 2147483647) {
-            res_error(error, size, "Invalid timer period.");
+            res_error_text(error, size, "Invalid timer period.");
             return false;
         }
         want->declared = value;
@@ -486,11 +479,11 @@ static bool res_parse_timer(pv entry, struct want_timer *want, char *error,
             want->clock = TIMER_CLOCK_MINUTE;
             want->declared = 60000;
         } else {
-            res_error(error, size, "Invalid timer period.");
+            res_error_text(error, size, "Invalid timer period.");
             return false;
         }
     } else {
-        res_error(error, size, "Invalid timer period.");
+        res_error_text(error, size, "Invalid timer period.");
         return false;
     }
     return true;
@@ -502,48 +495,48 @@ static bool res_parse_watch(pv entry, struct want_watch *want, char *error,
     int64_t source = 0;
     if (res_get_int(entry, "SOURCE-ID", &source) && source > 0) want->source_id = (uint64_t)source;
     if (!res_get_string(entry, "DIRECTORY", &want->directory)) {
-        res_error(error, size, "Invalid file watch directory.");
+        res_error_text(error, size, "Invalid file watch directory.");
         return false;
     }
     if (!res_get(entry, "OWNER", &owner) || !pv_stringp(owner)) {
-        res_error(error, size, "File watch without an owner name.");
+        res_error_text(error, size, "File watch without an owner name.");
         return false;
     }
     size_t owner_length = 0;
     const char *owner_text = pv_get_string(owner, &owner_length);
     want->owner = res_dup_span(owner_text, owner_length);
     if (!res_get(entry, "ARGUMENTS", &arguments) || !pv_consp(arguments)) {
-        res_error(error, size, "File watch without arguments.");
+        res_error_text(error, size, "File watch without arguments.");
         return false;
     }
     pv name = pv_car(arguments);
     pv tail = pv_cdr(arguments);
     if (!pv_keywordp(name) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid file watch.");
+        res_error_text(error, size, "Invalid file watch.");
         return false;
     }
     want->name = res_keyword_text(name);
     pv path = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_stringp(path) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid file watch.");
+        res_error_text(error, size, "Invalid file watch.");
         return false;
     }
     size_t path_length = 0;
     const char *path_text = pv_get_string(path, &path_length);
     if (!path_length || path_length > 65536 || memchr(path_text, 0, path_length)) {
-        res_error(error, size, "Invalid file watch path.");
+        res_error_text(error, size, "Invalid file watch path.");
         return false;
     }
     want->path = res_dup_span(path_text, path_length);
     pv limit = pv_car(tail);
     if (!pv_intp(limit)) {
-        res_error(error, size, "Invalid file watch content limit.");
+        res_error_text(error, size, "Invalid file watch content limit.");
         return false;
     }
     int64_t value = pv_get_int(limit);
     if (value < 1 || value > 65536) {
-        res_error(error, size, "Invalid file watch content limit.");
+        res_error_text(error, size, "Invalid file watch content limit.");
         return false;
     }
     want->limit = (size_t)value;
@@ -554,56 +547,56 @@ static bool res_parse_exec(pv entry, struct want_exec *want, char *error,
         size_t size) {
     pv owner, arguments;
     if (!res_get(entry, "OWNER", &owner) || !pv_stringp(owner)) {
-        res_error(error, size, "Owned execution without an owner name.");
+        res_error_text(error, size, "Owned execution without an owner name.");
         return false;
     }
     size_t owner_length = 0;
     const char *owner_text = pv_get_string(owner, &owner_length);
     want->owner = res_dup_span(owner_text, owner_length);
     if (!res_get(entry, "ARGUMENTS", &arguments) || !pv_consp(arguments)) {
-        res_error(error, size, "Owned execution without arguments.");
+        res_error_text(error, size, "Owned execution without arguments.");
         return false;
     }
     pv name = pv_car(arguments);
     pv tail = pv_cdr(arguments);
     if (!pv_keywordp(name) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid owned execution.");
+        res_error_text(error, size, "Invalid owned execution.");
         return false;
     }
     want->name = res_keyword_text(name);
     pv command = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_stringp(command) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid async command string.");
+        res_error_text(error, size, "Invalid async command string.");
         return false;
     }
     size_t command_length = 0;
     const char *command_text = pv_get_string(command, &command_length);
     if (command_length > 65536 || memchr(command_text, 0, command_length)) {
-        res_error(error, size, "Invalid async command string.");
+        res_error_text(error, size, "Invalid async command string.");
         return false;
     }
     want->command = res_dup_span(command_text, command_length);
     pv timeout = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_intp(timeout) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid execution timeout.");
+        res_error_text(error, size, "Invalid execution timeout.");
         return false;
     }
     int64_t timeout_value = pv_get_int(timeout);
     if (timeout_value < 1 || timeout_value > 2147483647) {
-        res_error(error, size, "Invalid execution timeout.");
+        res_error_text(error, size, "Invalid execution timeout.");
         return false;
     }
     want->timeout = timeout_value;
     pv limit = pv_car(tail);
     if (!pv_intp(limit)) {
-        res_error(error, size, "Invalid execution output limit.");
+        res_error_text(error, size, "Invalid execution output limit.");
         return false;
     }
     int64_t limit_value = pv_get_int(limit);
     if (limit_value < 1 || limit_value > 65536) {
-        res_error(error, size, "Invalid execution output limit.");
+        res_error_text(error, size, "Invalid execution output limit.");
         return false;
     }
     want->limit = (size_t)limit_value;
@@ -623,19 +616,19 @@ static bool res_parse_vector(pv list, char ***out, size_t *count, size_t limit,
     size_t length = 0;
     for (pv cursor = list; pv_consp(cursor); cursor = pv_cdr(cursor)) length++;
     if (!length || length > limit) {
-        res_error(error, size, executable ? "Process argv must contain 1 through 128 strings."
+        res_error_text(error, size, executable ? "Process argv must contain 1 through 128 strings."
                                           : "More than 64 environment overrides.");
         return false;
     }
     char **vector = res_alloc((length + 1) * sizeof(char *));
-    if (!vector) { res_error(error, size, "Cannot allocate resources."); return false; }
+    if (!vector) { res_error_text(error, size, "Cannot allocate resources."); return false; }
     size_t index = 0;
     for (pv cursor = list; pv_consp(cursor); cursor = pv_cdr(cursor)) {
         char *entry = res_string_value(pv_car(cursor));
         if (!entry) {
             for (size_t done = 0; done < index; done++) free(vector[done]);
             free(vector);
-            res_error(error, size, executable ? "Process argv entries must be strings."
+            res_error_text(error, size, executable ? "Process argv entries must be strings."
                                               : "Environment entries must be strings.");
             return false;
         }
@@ -644,7 +637,7 @@ static bool res_parse_vector(pv list, char ***out, size_t *count, size_t limit,
     if (executable && !*vector[0]) {
         for (size_t done = 0; done < index; done++) free(vector[done]);
         free(vector);
-        res_error(error, size, "Empty process executable.");
+        res_error_text(error, size, "Empty process executable.");
         return false;
     }
     *out = vector;
@@ -657,18 +650,18 @@ static bool res_parse_environment(pv list, char ***out, size_t *count, char *err
     size_t length = 0;
     for (pv cursor = list; pv_consp(cursor); cursor = pv_cdr(cursor)) length++;
     if (length > 64) {
-        res_error(error, size, "More than 64 environment overrides.");
+        res_error_text(error, size, "More than 64 environment overrides.");
         return false;
     }
     char **vector = res_alloc((length + 1) * sizeof(char *));
-    if (!vector) { res_error(error, size, "Cannot allocate resources."); return false; }
+    if (!vector) { res_error_text(error, size, "Cannot allocate resources."); return false; }
     size_t index = 0;
     for (pv cursor = list; pv_consp(cursor); cursor = pv_cdr(cursor)) {
         pv pair = pv_car(cursor);
         if (!pv_consp(pair)) {
             for (size_t done = 0; done < index; done++) free(vector[done]);
             free(vector);
-            res_error(error, size, "Environment entries must be (name . value) pairs.");
+            res_error_text(error, size, "Environment entries must be (name . value) pairs.");
             return false;
         }
         char *name = res_string_value(pv_car(pair));
@@ -677,14 +670,14 @@ static bool res_parse_environment(pv list, char ***out, size_t *count, char *err
             free(name); free(value);
             for (size_t done = 0; done < index; done++) free(vector[done]);
             free(vector);
-            res_error(error, size, "Invalid environment name.");
+            res_error_text(error, size, "Invalid environment name.");
             return false;
         }
         for (size_t done = 0; done < index; done++) {
             const char *existing = vector[done];
             size_t name_length = strlen(name);
             if (!strncmp(existing, name, name_length) && existing[name_length] == '=') {
-                res_error(error, size, "Invalid or duplicate environment name: %s", name);
+                res_error_text(error, size, "Invalid or duplicate environment name: %s", name);
                 free(name); free(value);
                 for (size_t other = 0; other < index; other++) free(vector[other]);
                 free(vector);
@@ -697,7 +690,7 @@ static bool res_parse_environment(pv list, char ***out, size_t *count, char *err
             free(name); free(value);
             for (size_t done = 0; done < index; done++) free(vector[done]);
             free(vector);
-            res_error(error, size, "Cannot allocate resources.");
+            res_error_text(error, size, "Cannot allocate resources.");
             return false;
         }
         snprintf(entry, size_needed, "%s=%s", name, value);
@@ -724,34 +717,34 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
     int64_t token = 0;
     if (res_get_int(entry, "TOKEN", &token) && token > 0) want->token = (uint64_t)token;
     if (!res_get_string(entry, "DIRECTORY", &want->directory)) {
-        res_error(error, size, "Invalid process directory.");
+        res_error_text(error, size, "Invalid process directory.");
         return false;
     }
     if (!res_get(entry, "OWNER", &owner) || !pv_stringp(owner)) {
-        res_error(error, size, "Process declaration without an owner name.");
+        res_error_text(error, size, "Process declaration without an owner name.");
         return false;
     }
     size_t owner_length = 0;
     const char *owner_text = pv_get_string(owner, &owner_length);
     want->owner = res_dup_span(owner_text, owner_length);
     if (!res_get(entry, "ARGUMENTS", &arguments) || !pv_consp(arguments)) {
-        res_error(error, size, "Process declaration without arguments.");
+        res_error_text(error, size, "Process declaration without arguments.");
         return false;
     }
     pv kind = pv_car(arguments);
     pv tail = pv_cdr(arguments);
     if (!pv_keywordp(kind) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid process declaration.");
+        res_error_text(error, size, "Invalid process declaration.");
         return false;
     }
     const char *symbol = pv_symbol_name(kind);
     if (symbol && !strcmp(symbol, "ONCE")) want->kind = PROCESS_ONCE;
     else if (symbol && !strcmp(symbol, "SERVICE")) want->kind = PROCESS_SERVICE;
-    else { res_error(error, size, "Invalid process kind."); return false; }
+    else { res_error_text(error, size, "Invalid process kind."); return false; }
     pv name = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_keywordp(name) || !pv_consp(tail)) {
-        res_error(error, size, "Invalid process declaration.");
+        res_error_text(error, size, "Invalid process declaration.");
         return false;
     }
     want->name = res_keyword_text(name);
@@ -759,16 +752,16 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
     tail = pv_cdr(tail);
     if (pv_stringp(command)) {
         want->command = res_string_value(command);
-        if (!want->command) { res_error(error, size, "Invalid process command."); return false; }
+        if (!want->command) { res_error_text(error, size, "Invalid process command."); return false; }
         if (strlen(want->command) > 65536) {
-            res_error(error, size, "Invalid process command.");
+            res_error_text(error, size, "Invalid process command.");
             return false;
         }
     } else if (pv_consp(command)) {
         if (!res_parse_vector(command, &want->argv, &want->argc, 128, true, error, size))
             return false;
     } else {
-        res_error(error, size, "Invalid process command.");
+        res_error_text(error, size, "Invalid process command.");
         return false;
     }
     pv cwd = pv_car(tail);
@@ -776,15 +769,15 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
     if (!pv_nilp(cwd)) {
         want->cwd = res_string_value(cwd);
         if (!want->cwd || !*want->cwd) {
-            res_error(error, size, "Invalid process directory.");
+            res_error_text(error, size, "Invalid process directory.");
             return false;
         }
     }
-    if (!pv_consp(tail)) { res_error(error, size, "Invalid process declaration."); return false; }
+    if (!pv_consp(tail)) { res_error_text(error, size, "Invalid process declaration."); return false; }
     if (!res_parse_environment(pv_car(tail), &want->env, &want->env_count, error, size))
         return false;
     tail = pv_cdr(tail);
-    if (!pv_consp(tail)) { res_error(error, size, "Invalid process declaration."); return false; }
+    if (!pv_consp(tail)) { res_error_text(error, size, "Invalid process declaration."); return false; }
     pv run = pv_car(tail);
     tail = pv_cdr(tail);
     if (!pv_nilp(run)) {
@@ -792,9 +785,9 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
         if (run_symbol && !strcmp(run_symbol, "ONCE-PER-SESSION")) want->run = RUN_ONCE_PER_SESSION;
         else if (run_symbol && !strcmp(run_symbol, "ONCE-PER-CONFIG-VERSION"))
             want->run = RUN_ONCE_PER_CONFIG_VERSION;
-        else { res_error(error, size, "Invalid process run mode."); return false; }
+        else { res_error_text(error, size, "Invalid process run mode."); return false; }
     }
-    if (!pv_consp(tail)) { res_error(error, size, "Invalid process declaration."); return false; }
+    if (!pv_consp(tail)) { res_error_text(error, size, "Invalid process declaration."); return false; }
     pv restart = pv_car(tail);
     tail = pv_cdr(tail);
     const char *restart_symbol = pv_keywordp(restart) ? pv_symbol_name(restart) : NULL;
@@ -802,8 +795,8 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
     else if (restart_symbol && !strcmp(restart_symbol, "ON-FAILURE")) want->restart = RESTART_ON_FAILURE;
     else if (restart_symbol && !strcmp(restart_symbol, "ON-EXIT")) want->restart = RESTART_ON_EXIT;
     else if (pv_nilp(restart) && want->kind == PROCESS_ONCE) want->restart = RESTART_NEVER;
-    else { res_error(error, size, "Invalid process restart policy."); return false; }
-    if (!pv_consp(tail)) { res_error(error, size, "Invalid process declaration."); return false; }
+    else { res_error_text(error, size, "Invalid process restart policy."); return false; }
+    if (!pv_consp(tail)) { res_error_text(error, size, "Invalid process declaration."); return false; }
     pv reload = pv_car(tail);
     const char *reload_symbol = pv_keywordp(reload) ? pv_symbol_name(reload) : NULL;
     if (reload_symbol && !strcmp(reload_symbol, "KEEP-IF-UNCHANGED"))
@@ -812,7 +805,7 @@ static bool res_parse_process(pv entry, struct want_process *want, char *error,
         want->reload = RELOAD_ALWAYS_RESTART;
     else if (pv_nilp(reload) && want->kind == PROCESS_ONCE)
         want->reload = RELOAD_KEEP_IF_UNCHANGED;
-    else { res_error(error, size, "Invalid process reload policy."); return false; }
+    else { res_error_text(error, size, "Invalid process reload policy."); return false; }
     return true;
 }
 
@@ -911,20 +904,20 @@ static const char *res_plan_make(pv wanted, struct res_plan *plan, char *error, 
         pv entry = pv_car(cursor);
         const char *kind = NULL;
         if (!pv_consp(entry) || !res_get_keyword(entry, "KIND", &kind)) {
-            res_error(error, size, "Resource entry without a kind.");
+            res_error_text(error, size, "Resource entry without a kind.");
             ok = false;
             break;
         }
         if (!strcmp(kind, "TIMER")) {
             if (++plan->timer_count > 4096) {
-                res_error(error, size, "More than 4096 owned timers.");
+                res_error_text(error, size, "More than 4096 owned timers.");
                 ok = false;
                 break;
             }
             ok = res_parse_timer(entry, &plan->timers[plan->timer_count - 1], error, size);
         } else if (!strcmp(kind, "WATCH")) {
             if (++plan->watch_count > 256) {
-                res_error(error, size, "More than 256 owned file watches.");
+                res_error_text(error, size, "More than 256 owned file watches.");
                 ok = false;
                 break;
             }
@@ -932,27 +925,27 @@ static const char *res_plan_make(pv wanted, struct res_plan *plan, char *error, 
             for (size_t index = 0; ok && index + 1 < plan->watch_count; index++) {
                 if (!strcmp(plan->watches[index].owner, plan->watches[plan->watch_count - 1].owner) &&
                         !strcmp(plan->watches[index].name, plan->watches[plan->watch_count - 1].name)) {
-                    res_error(error, size, "Duplicate file watch: %s",
+                    res_error_text(error, size, "Duplicate file watch: %s",
                               plan->watches[plan->watch_count - 1].name);
                     ok = false;
                 }
             }
         } else if (!strcmp(kind, "EXEC")) {
             if (++plan->exec_count > 64) {
-                res_error(error, size, "More than 64 owned executions.");
+                res_error_text(error, size, "More than 64 owned executions.");
                 ok = false;
                 break;
             }
             ok = res_parse_exec(entry, &plan->execs[plan->exec_count - 1], error, size);
         } else if (!strcmp(kind, "PROCESS")) {
             if (++plan->process_count > 64) {
-                res_error(error, size, "More than 64 process declarations.");
+                res_error_text(error, size, "More than 64 process declarations.");
                 ok = false;
                 break;
             }
             ok = res_parse_process(entry, &plan->processes[plan->process_count - 1], error, size);
         } else {
-            res_error(error, size, "Unknown resource kind.");
+            res_error_text(error, size, "Unknown resource kind.");
             ok = false;
         }
     }

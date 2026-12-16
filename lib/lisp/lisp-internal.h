@@ -546,7 +546,7 @@ void lisp_set_error_location(const char *file, int line);
 void lisp_clear_location(void);
 bool lisp_loading(void);
 lisp_value lisp_analyse_and_eval(lisp_value form);
-void lisp_analyse_form(lisp_value form, lisp_value file_functions, lisp_value file_variables);
+void lisp_analyse_form(lisp_value form);
 
 struct kw {
     bool has_test, has_test_not, has_key, has_start, has_end, has_from_end, has_radix, has_junk;
@@ -565,11 +565,8 @@ struct lisp_actx {
     int var_top;
     lisp_value funcs[512];
     int func_top;
-    lisp_value file_funcs;
-    lisp_value file_vars;
 };
 
-void actx_init(struct lisp_actx *ctx, lisp_value file_funcs, lisp_value file_vars);
 void analyse_expr(struct lisp_actx *ctx, lisp_value form);
 void analyse_push_var(struct lisp_actx *ctx, lisp_value sym);
 void analyse_push_pattern(struct lisp_actx *ctx, lisp_value pattern);

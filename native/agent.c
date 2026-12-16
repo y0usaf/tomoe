@@ -176,12 +176,6 @@ void agent_unlease_reason(struct tomoe *s, const char *reason) {
         if (s->agent.leases[i].active) agent_lease_release(&s->agent.leases[i], reason);
 }
 
-void agent_agent_unlease_reason(struct tomoe *s, const char *agent, const char *reason) {
-    if (!s) return;
-    struct agent_lease *lease = agent_lease_for_name(s, agent);
-    if (lease) agent_lease_release(lease, reason);
-}
-
 void agent_unlease(struct tomoe *s) {
     agent_unlease_reason(s, "unlease");
 }

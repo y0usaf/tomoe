@@ -8,9 +8,6 @@
                                       (find character "-_")))
               name)))
 
-(defun patch-directory ()
-  (concatenate 'string (%getenv "XDG_RUNTIME_DIR") "/tomoe-patches"))
-
 (defun write-patch-source (name text)
   "TEXT as the source file of patch NAME, readable only by this session."
   (%write-patch-file name text))

@@ -331,7 +331,6 @@ static uint32_t find_or_add_vmod(struct txkb_keymap *km, const char *name, bool 
     uint32_t idx = (uint32_t)km->num_mods++;
     snprintf(km->mods[idx].name, sizeof(km->mods[idx].name), "%s", name);
     km->mods[idx].mapping = 0;
-    km->mods[idx].is_virtual = true;
     km->mods[idx].explicit_mapping = false;
     return idx;
 }
@@ -2534,7 +2533,6 @@ static struct txkb_keymap *keymap_alloc(void) {
     for (size_t i = 0; i < TXKB_NUM_REAL_MODS; i++) {
         snprintf(km->mods[i].name, sizeof(km->mods[i].name), "%s", real_names[i]);
         km->mods[i].mapping = (1U << i);
-        km->mods[i].is_virtual = false;
     }
     km->num_mods = TXKB_NUM_REAL_MODS;
     return km;

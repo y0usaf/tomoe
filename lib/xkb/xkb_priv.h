@@ -140,7 +140,6 @@ enum txkb_match_op {
 struct txkb_mod {
     char name[64];
     uint32_t mapping;
-    bool is_virtual;
     bool explicit_mapping;
 };
 

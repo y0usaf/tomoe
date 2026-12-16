@@ -244,9 +244,4 @@ struct te_slot_change_state {
     unsigned long axes[TE_NLONGS(ABS_CNT)];
 };
 
-struct te_name_entry {
-    const char *name;
-    unsigned int value;
-};
-
 #endif

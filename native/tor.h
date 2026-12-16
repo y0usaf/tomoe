@@ -47,7 +47,6 @@ typedef enum {
 typedef struct _cairo_half_open_span {
     int32_t x;
     uint8_t coverage;
-    uint8_t inverse;
 } px_half_open_span_t;
 
 typedef struct _cairo_span_renderer px_span_renderer_t;

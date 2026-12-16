@@ -675,7 +675,7 @@ lisp_value eval(lisp_value form)
 
 lisp_value lisp_analyse_and_eval(lisp_value form)
 {
-    lisp_analyse_form(form, NIL_VAL, NIL_VAL);
+    lisp_analyse_form(form);
     return eval(form);
 }
 

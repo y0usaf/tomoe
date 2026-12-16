@@ -30,6 +30,23 @@ void tomoe_log_tend(void);
 const char *tomoe_data_dirs(void);
 
 struct box { int x, y, width, height; };
+static inline bool b_empty(const struct box *b) { return b->width <= 0 || b->height <= 0; }
+static inline bool b_eq(const struct box *a, const struct box *b) {
+    if (b_empty(a) || b_empty(b)) return b_empty(a) && b_empty(b);
+    return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
+}
+static inline bool b_inter(struct box *dst, const struct box *a, const struct box *b) {
+    if (b_empty(a) || b_empty(b)) { *dst = (struct box){0}; return false; }
+    int x1 = a->x > b->x ? a->x : b->x, y1 = a->y > b->y ? a->y : b->y;
+    int x2 = a->x + a->width < b->x + b->width ? a->x + a->width : b->x + b->width;
+    int y2 = a->y + a->height < b->y + b->height ? a->y + a->height : b->y + b->height;
+    if (x2 <= x1 || y2 <= y1) { *dst = (struct box){0}; return false; }
+    *dst = (struct box){ x1, y1, x2 - x1, y2 - y1 };
+    return true;
+}
+static inline struct rect b_rect(const struct box *b) {
+    return (struct rect){ b->x, b->y, b->x + b->width, b->y + b->height };
+}
 struct fbox { double x, y, width, height; };
 enum edges { EDGE_NONE = 0, EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8 };
 bool box_empty(const struct box *box);
@@ -1198,7 +1215,6 @@ struct tomoe {
     size_t activation_token_count;
     struct wl_list activation_pending;
     size_t activation_pending_count;
-    struct wl_listener new_input;
     struct libinput *libinput;
     struct libinput_event *libinput_held;
     struct wl_event_source *libinput_source, *libinput_idle;
@@ -1730,7 +1746,6 @@ void seat_destroy(struct seat *seat);
 struct keymap_slot *input_logical_keymap(struct tomoe *s);
 void agent_unlease(struct tomoe *s);
 void agent_unlease_reason(struct tomoe *s, const char *reason);
-void agent_agent_unlease_reason(struct tomoe *s, const char *agent, const char *reason);
 void agent_window_gone(struct tomoe *s, uint32_t id);
 void agent_human_input(struct tomoe *s);
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface);

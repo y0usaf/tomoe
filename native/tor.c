@@ -462,22 +462,22 @@ static px_status_t blit_a8(struct cell_list *cells, px_span_renderer_t *r,
     for (; c->x < xmax; c = c->next) {
         int x = c->x;
         if (x > prev_x && cover != last_cover) {
-            spans[n++] = (px_half_open_span_t){ prev_x, GRID_AREA_TO_ALPHA(cover), 0 };
+            spans[n++] = (px_half_open_span_t){ prev_x, GRID_AREA_TO_ALPHA(cover) };
             last_cover = cover; last_x = prev_x;
         }
         cover += c->covered_height * GRID_X * 2;
         int16_t area = cover - c->uncovered_area;
         if (area != last_cover) {
-            spans[n++] = (px_half_open_span_t){ x, GRID_AREA_TO_ALPHA(area), 0 };
+            spans[n++] = (px_half_open_span_t){ x, GRID_AREA_TO_ALPHA(area) };
             last_cover = area; last_x = x;
         }
         prev_x = x + 1;
     }
     if (prev_x <= xmax && cover != last_cover) {
-        spans[n++] = (px_half_open_span_t){ prev_x, GRID_AREA_TO_ALPHA(cover), 0 };
+        spans[n++] = (px_half_open_span_t){ prev_x, GRID_AREA_TO_ALPHA(cover) };
         last_cover = cover; last_x = prev_x;
     }
-    if (last_x < xmax && last_cover) spans[n++] = (px_half_open_span_t){ xmax, 0, 0 };
+    if (last_x < xmax && last_cover) spans[n++] = (px_half_open_span_t){ xmax, 0 };
     return r->render_rows(r, y, h, spans, n);
 }
 

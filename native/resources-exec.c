@@ -622,16 +622,6 @@ size_t res_process_reservations(void) {
     return total;
 }
 
-static size_t process_reservations(void) {
-    size_t total = res.lease_count + res.retired_count;
-    for (size_t index = 0; index < res.process_count; index++) {
-        struct res_process *process = &res.processes[index];
-        if (process->kind == PROCESS_SERVICE || process->status == PROCESS_PENDING)
-            total++;
-    }
-    return total;
-}
-
 static bool process_arguments_equal(const struct res_process *process,
         const struct want_process *want) {
     if (process->kind != want->kind) return false;
@@ -746,7 +736,6 @@ void res_processes_apply(struct want_process *wanted, size_t count) {
         }
         process_adopt(&processes[index], want);
         processes[index].status = (once && !due) ? PROCESS_RECORDED : PROCESS_PENDING;
-        processes[index].history_stamp = stamp;
         processes[index].deadline = now;
     }
     for (size_t old = 0; old < res.process_count; old++) {
@@ -1190,7 +1179,7 @@ pv res_spawn(pv plist, bool launch) {
     pv focus;
     if (res_plist_get(plist, "FOCUS", &focus)) process.focus = !pv_nilp(focus);
     if (!launch && !process.focus) process.focus = false;
-    if (process_reservations() + 1 > 128) {
+    if (res_process_reservations() + 1 > 128) {
         process_free(&process);
         pv_error("More than 128 live or reserved managed processes.");
     }
