@@ -843,12 +843,22 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
     int crop_x = 0, crop_y = 0;
     int width = full_width, height = full_height;
     if (crop) {
-        int64_t x0 = ((int64_t)crop[0] * full_width + 500) / 1000;
-        int64_t y0 = ((int64_t)crop[1] * full_height + 500) / 1000;
-        int64_t x1 = (((int64_t)crop[0] + crop[2]) * full_width + 500) / 1000;
-        int64_t y1 = (((int64_t)crop[1] + crop[3]) * full_height + 500) / 1000;
+        int64_t nx0 = crop[0] < 0 ? 0 : crop[0] > 1000 ? 1000 : crop[0];
+        int64_t ny0 = crop[1] < 0 ? 0 : crop[1] > 1000 ? 1000 : crop[1];
+        int64_t nx1 = (int64_t)crop[0] + crop[2];
+        int64_t ny1 = (int64_t)crop[1] + crop[3];
+        if (nx1 < 0) nx1 = 0;
+        if (nx1 > 1000) nx1 = 1000;
+        if (ny1 < 0) ny1 = 0;
+        if (ny1 > 1000) ny1 = 1000;
+        int64_t x0 = (nx0 * (int64_t)full_width + 500) / 1000;
+        int64_t y0 = (ny0 * (int64_t)full_height + 500) / 1000;
+        int64_t x1 = (nx1 * (int64_t)full_width + 500) / 1000;
+        int64_t y1 = (ny1 * (int64_t)full_height + 500) / 1000;
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
+        if (x0 > full_width) x0 = full_width;
+        if (y0 > full_height) y0 = full_height;
         if (x1 > full_width) x1 = full_width;
         if (y1 > full_height) y1 = full_height;
         if (x1 <= x0 || y1 <= y0) pv_error("window %u crop is empty.", window_id);
@@ -857,22 +867,26 @@ pv agent_capture_pv(struct tomoe *s, uint32_t window_id, const char *path, int m
         width = (int)(x1 - x0);
         height = (int)(y1 - y0);
     }
+    if ((uint64_t)width > UINT32_MAX / 4u ||
+            (uint64_t)height > SIZE_MAX / ((uint64_t)width * 4u))
+        pv_error("window %u is too large to capture.", window_id);
     const struct format *format = format_set_get(render_formats(s->renderer),
         DRM_FORMAT_ARGB8888);
     if (!format || !format->len)
         format = format_set_get(render_formats(s->renderer), DRM_FORMAT_XRGB8888);
     if (!format || !format->len) pv_error("no render format for capture.");
-    struct buffer *buffer = render_allocate(s->renderer, full_width, full_height, format);
+    struct buffer *buffer = render_allocate(s->renderer, width, height, format);
     if (!buffer) pv_error("failed to allocate capture buffer.");
-    bool rendered = render_window_buffer(s, window_id, buffer, false, NULL);
+    bool rendered = render_window_buffer_rect(s, window_id, buffer, false, NULL,
+        (struct box){ crop_x, crop_y, width, height });
     struct texture *texture = rendered ? texture_from_buffer(s->renderer, buffer) : NULL;
-    int stride = width * 4;
+    uint32_t stride = (uint32_t)width * 4u;
     uint8_t *pixels = texture ? malloc((size_t)stride * (size_t)height) : NULL;
     bool ok = pixels && texture_read_pixels(texture, &(struct read_options){
         .data = pixels,
         .format = DRM_FORMAT_ABGR8888,
         .stride = stride,
-        .src_box = { crop_x, crop_y, width, height }
+        .src_box = { 0, 0, width, height }
     });
     if (texture) texture_destroy(texture);
     buffer_drop(buffer);

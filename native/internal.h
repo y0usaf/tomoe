@@ -1626,6 +1626,8 @@ void window_foreign_request(struct tomoe *s, uint32_t id, const char *request, i
     struct screen *output);
 bool render_window_buffer(struct tomoe *s, uint32_t id, struct buffer *buffer, bool cursor,
     int *fence);
+bool render_window_buffer_rect(struct tomoe *s, uint32_t id, struct buffer *buffer, bool cursor,
+    int *fence, struct box rect);
 void window_frame_done(struct tomoe *s, uint32_t id, const struct timespec *when);
 bool windows_want_tearing(struct tomoe *s, struct output *o);
 void windows_prepare_presentation(struct tomoe *s, struct presentation *plan);

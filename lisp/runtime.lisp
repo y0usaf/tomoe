@@ -37,7 +37,8 @@ on to it, so a recorded trace can compare an incremental layout with a full one.
         :retired-commands nil :reads-cache nil :layout-memo nil
         :ipc-call nil :ipc-sequence 0 :ipc-published-context nil :ipc-published-announcements nil
         :config-error nil :sources nil :source-packages nil
-        :patches nil :patch-sequence 0 :motion-plan nil :layers-cache nil :keysym-codes nil
+        :patches nil :patch-sequence 0 :lifetime-mounts nil :motion-plan nil
+        :layers-cache nil :keysym-codes nil
         :constructions nil :declarations-cache nil :sorted-cache nil :refused-surfaces nil :runaways nil
         :frame-ms 16 :invocations 0 :layout-rebuilds 0 :layout-reuses 0
         :definitions-generation 0 :package-serial 0 :next-source-id 0 :budget-limits nil
@@ -114,6 +115,7 @@ on to it, so a recorded trace can compare an incremental layout with a full one.
 (defun runtime-source-packages () (%r :source-packages))
 (defun runtime-patches () (%r :patches))
 (defun runtime-patch-sequence () (%r :patch-sequence))
+(defun runtime-lifetime-mounts () (%r :lifetime-mounts))
 (defun runtime-motion-plan () (%r :motion-plan))
 (defun runtime-layers-cache () (%r :layers-cache))
 (defun runtime-declarations-cache () (%r :declarations-cache))
@@ -1556,6 +1558,100 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
         (bump-generation))
     (sweep-source-packages)))
 
+(defun lifetime-session (session)
+  (let ((owner (or session (and (fboundp '%ipc-session) (%ipc-session)))))
+    (unless (and (stringp owner) (plusp (length owner)) (<= (length owner) 63)
+                 (not (find %nul owner)))
+      (error "mount-lifetime requires a bound agent session."))
+    (copy-seq owner)))
+
+(defun forget-lifetime-patch (id)
+  (%r! :lifetime-mounts
+       (remove id (runtime-lifetime-mounts)
+               :key (lambda (entry) (getf entry :id)) :test #'eql)))
+
+(defun lifetime-withdraw (entry)
+  (let* ((patch (find (getf entry :id) (runtime-patches)
+                      :key (lambda (item) (getf item :id))))
+         (extensions (and patch (copy-list (getf patch :extensions))))
+         (failure nil))
+    (when patch
+      (%catch (lambda () (%undo-patch nil (getf patch :id)))
+              (lambda (text) (setf failure text)))
+      (when failure
+        (let ((fallback nil))
+          (%catch
+           (lambda ()
+             (when (find (getf patch :id) (runtime-patches)
+                         :key (lambda (item) (getf item :id)))
+               (when extensions (remove-patch-mounts extensions nil))
+               (unless (later-definition-patch patch)
+                 (dolist (snapshot (getf patch :snapshots))
+                   (restore-patch-definition snapshot)))
+               (%r! :patches (remove patch (runtime-patches) :test #'eq))
+               (sweep-source-packages)
+               (when (getf patch :generated) (ignore-errors (%delete-file (getf patch :file))))
+               (bump-generation)))
+           (lambda (text) (setf fallback text)))
+          (when fallback (setf failure (format nil "~A; ~A" failure fallback))))
+        (record-error (format nil "Lifetime mount ~A could not be withdrawn cleanly: ~A"
+                              (getf entry :name) failure))))
+    (forget-lifetime-patch (getf entry :id))
+    (null failure)))
+
+(defun prune-lifetime-mount (name)
+  (let ((entry (find-if (lambda (item)
+                          (member name (getf item :extensions) :test #'equal))
+                        (runtime-lifetime-mounts))))
+    (when entry
+      (let ((remaining (remove name (getf entry :extensions) :test #'equal)))
+        (if remaining
+            (%r! :lifetime-mounts
+                 (loop for item in (runtime-lifetime-mounts)
+                       collect (if (eql (getf item :id) (getf entry :id))
+                                   (append (%plist-remove :extensions item)
+                                           (list :extensions remaining))
+                                   item)))
+            (lifetime-withdraw entry))))))
+
+(defun mount-lifetime (session &key file forms name)
+  (let ((owner (lifetime-session session)))
+    (when (and (null file) (null forms))
+      (error "mount-lifetime needs :file or :forms."))
+    (when (and file forms)
+      (error "mount-lifetime takes :file or :forms, not both."))
+    (let ((report (apply-patch :file file :forms forms :name name)))
+      (%r! :lifetime-mounts
+           (append (runtime-lifetime-mounts)
+                   (list (list :session owner :id (getf report :id)
+                               :name (getf report :name)
+                               :extensions (copy-list (getf report :extensions))))))
+      (append report (list :session owner)))))
+
+(defun mount-lifetime-command (arguments)
+  (mount-lifetime nil :file (getf arguments :file) :forms (getf arguments :forms)
+                  :name (getf arguments :name)))
+
+(define-host-command "mount-lifetime"
+  :description "Mount an extension source whose effects, hooks and locks end with this session."
+  :arguments '((:file :string :description "A source file.")
+               (:forms :string :description "Lisp forms instead of a file, up to 64 KiB.")
+               (:name :string :description "Mount name, by default patch-N."))
+  :call 'mount-lifetime-command)
+
+(defun TOMOE-SESSION-GONE (session)
+  (let ((*pending-writes* nil)
+        (entries (loop for entry in (reverse (runtime-lifetime-mounts))
+                       when (equal (getf entry :session) session)
+                         collect entry)))
+    (without-deadline
+     (lambda () (dolist (entry entries) (lifetime-withdraw entry))))
+    (%r! :lifetime-mounts
+         (remove-if (lambda (entry) (equal (getf entry :session) session))
+                    (runtime-lifetime-mounts)))
+    (%persist-state)
+    nil))
+
 (defun unmount (name)
   (unless (find name (root-mounts (runtime-mounts)) :test #'equal
                 :key (lambda (m) (spec-name (mounted-spec m))))
@@ -1565,6 +1661,7 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
                          :key (lambda (m) (spec-name (mounted-spec m))))
                  (list :type :unmount :name name) nil)
     (sweep-source-packages))
+  (prune-lifetime-mount name)
   (bump-generation))
 
 (defun record-error (message)
@@ -1880,6 +1977,7 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
                   :managed-processes (%describe :managed-processes)
                   :rule-instances (describe-rule-instances)
                   :patches (describe-patches)
+                  :lifetime-mounts (copy-data (runtime-lifetime-mounts))
                   :extensions
                   (loop for mounted in (root-mounts (runtime-mounts))
                         for spec = (mounted-spec mounted)

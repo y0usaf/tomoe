@@ -264,6 +264,7 @@ compositor as it was and signals its error. Returns a report plist."
       (when extensions (remove-patch-mounts extensions nil))
       (dolist (snapshot (getf patch :snapshots)) (restore-patch-definition snapshot))
       (%r! :patches (remove patch (runtime-patches) :test #'eq))
+      (forget-lifetime-patch (getf patch :id))
       (sweep-source-packages)
       (when (getf patch :generated) (ignore-errors (%delete-file (getf patch :file))))
       (bump-generation)

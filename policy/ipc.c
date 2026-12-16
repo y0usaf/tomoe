@@ -100,6 +100,39 @@ static bool ipc_input_event(const char *name) {
         !strcmp(name, "pointer_button");
 }
 
+static bool ipc_client_wants_input(const struct ipc_client *client) {
+    if (!client->subscribed || client->dead) return false;
+    if (!client->event_count) return true;
+    for (size_t i = 0; i < client->event_count; i++)
+        if (ipc_input_event(client->events[i])) return true;
+    return false;
+}
+
+static void ipc_sync_input_stream(void) {
+    static bool enabled;
+    bool wanted = false;
+    struct ipc_server *server;
+    wl_list_for_each(server, &ipc_servers, link) {
+        struct ipc_client *client;
+        wl_list_for_each(client, &server->clients, link)
+            if (ipc_client_wants_input(client)) {
+                wanted = true;
+                break;
+            }
+        if (wanted) break;
+    }
+    if (wanted) {
+        enabled = true;
+        return;
+    }
+    if (!enabled) return;
+    enabled = false;
+    lisp_value argument = lisp_int(0), result = lisp_nil();
+    char error[256];
+    if (core_call(TPL_PRIM_INPUT_STREAM, 1, &argument, &result, error, sizeof(error)))
+        ipc_log(error);
+}
+
 static void ipc_update_watch(struct ipc_client *client) {
     uint32_t mask = WL_EVENT_READABLE;
     if (client->out_offset < client->out_length) mask |= WL_EVENT_WRITABLE;
@@ -122,6 +155,17 @@ static void ipc_release_session(struct ipc_client *client) {
             session, error);
         ipc_log(message);
     }
+    lisp_value session_value = lisp_cstring(session);
+    char release_error[512];
+    policy_hook_begin(true);
+    if (policy_call(POLICY_HOOK_SESSION, 1, &session_value, &result, release_error,
+            sizeof(release_error))) {
+        char message[600];
+        snprintf(message, sizeof(message), "cannot release mounts of session %s (%s)",
+            session, release_error);
+        ipc_log(message);
+    }
+    policy_hook_end_keep();
     free(session);
 }
 
@@ -151,6 +195,7 @@ static void ipc_kill(struct ipc_client *client) {
     client->in = client->out = NULL;
     client->events = NULL;
     client->event_count = 0;
+    ipc_sync_input_stream();
 }
 
 static void ipc_reap(struct ipc_client *client) {
@@ -508,6 +553,7 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
                     characters++ == IPC_ERROR_CHARACTERS) break;
         }
         failure[end] = '\0';
+        if (subscribing) ipc_sync_input_stream();
         if (has_id) ipc_error_reply(client, id, failure);
         return;
     }
@@ -555,6 +601,7 @@ static void ipc_dispatch(struct ipc_server *server, struct ipc_client *client,
         ipc_apply_subscription(client, result);
         for (size_t i = 0; i < previous_event_count; i++) free(previous_events[i]);
         free(previous_events);
+        ipc_sync_input_stream();
     }
     if (has_id) ipc_reply(client, id, result);
 }

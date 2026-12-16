@@ -300,7 +300,7 @@ tomoe unlease --window 42
 logical width and height, normalized on the server with one rounding rule, so
 coordinates derived from a captured image do not depend on capture scaling.
 `capture --crop X Y W H` selects the same normalized rectangle before
-`--max-dim` downscaling.
+`--max-dim` downscaling, and renders and reads back only that clamped sub-rect.
 
 A persistent JSON connection can bind an owner session with the `agent_session`
 method, optionally naming a client session id. `lease`, `act`, `unlease` and
@@ -314,6 +314,18 @@ A paused lease stays paused until an explicit `act WINDOW resume`. Wire error
 replies carry stable `code` values: `not_leased`, `lease_paused`,
 `unknown_method` and `window_gone`. Lease changes are published as
 `lease_change` events with `agent`, `session`, `paused` and `reason` fields.
+
+A connection bound with `agent_session` can also mount policy whose whole
+lifetime belongs to that session, through the `mount-lifetime` command or
+directly in Lisp with `(mount-lifetime session :forms "...")` or `:file PATH`
+(`session` defaults to the calling bound session). The mounted extensions own
+their effects, bindings, commands, methods, timers, watches and processes like
+any patch. Unmounting the extensions, undoing the patch, or disconnecting the
+session withdraws every one of them, restores the definitions the patch
+replaced, drops its package and generated source, and releases the session's
+leases; a shared mount keeps its definitions until its last extension unmounts.
+The last JSON subscriber of input events also turns the core input stream back
+off when it disconnects.
 
 Raw `zwp_virtual_keyboard` keys are not delivered to applications directly;
 scoped input goes through `lease` and `act` (physical keyboards and uinput

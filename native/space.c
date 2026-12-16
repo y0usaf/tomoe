@@ -1004,6 +1004,45 @@ bool render_presentation(struct output *o, struct screen_state *state,
     return success;
 }
 bool render_output(struct output *o, struct screen_state *state) { return render_presentation(o, state, NULL, NULL); }
+bool render_window_buffer_rect(struct tomoe *s, uint32_t id, struct buffer *buffer, bool cursor,
+        int *fence, struct box rect) {
+    if (fence) *fence = -1;
+    struct presentation_target root = {0};
+    if (!(root.node = window_capture_node(s, id, &root.target))) return false;
+    int full_width = 0, full_height = 0;
+    if (!window_capture_size(s, id, &full_width, &full_height)) return false;
+    int64_t rx0 = rect.x, ry0 = rect.y;
+    int64_t rx1 = (int64_t)rect.x + rect.width, ry1 = (int64_t)rect.y + rect.height;
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 > full_width) rx1 = full_width;
+    if (ry1 > full_height) ry1 = full_height;
+    if (rx1 <= rx0 || ry1 <= ry0 || rx1 - rx0 != buffer->width ||
+            ry1 - ry0 != buffer->height) return false;
+    root.target.offset_x = root.target.offset_y = root.target.drawn_width = root.target.drawn_height = 0;
+    root.target.width = full_width; root.target.height = full_height;
+    root.target.alpha = 1; root.target.visual = (struct visual){ .opacity = 1, .scale = 1 };
+    struct presentation plan = { .view_x = root.target.x + (int)rx0,
+        .view_y = root.target.y + (int)ry0, .view_zoom = 1 };
+    struct pass *pass = render_begin(s->renderer, buffer, NULL, 0);
+    if (!pass) return false;
+    struct frame f = { .server = s, .pass = pass, .buffer = buffer, .width = buffer->width,
+        .height = buffer->height, .transform = WL_OUTPUT_TRANSFORM_NORMAL,
+        .view_x = plan.view_x, .view_y = plan.view_y, .zoom = 1 };
+    pass_add_rect(pass, &(struct rect_options){ .box = { .width = buffer->width, .height = buffer->height },
+        .blend_mode = BLEND_NONE });
+    walk_presentation_root(s, &plan, &root, root.node, 0, 0, render_leaf, &f);
+    if (cursor && s->cursor_image.texture && root.node->enabled) {
+        double x = s->pointer_x, y = s->pointer_y;
+        screen_to_world(s, &x, &y);
+        x -= plan.view_x; y -= plan.view_y;
+        if (x >= 0 && y >= 0 && x < buffer->width && y < buffer->height)
+            draw_cursor(s, &f, x, y, root.target.scale, false);
+    }
+    if (!fence) return pass_submit(pass);
+    *fence = pass_submit_fence(pass);
+    return true;
+}
 bool render_window_buffer(struct tomoe *s, uint32_t id, struct buffer *buffer, bool cursor, int *fence) {
     if (fence) *fence = -1;
     struct presentation_target root = {0};
