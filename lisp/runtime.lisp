@@ -1393,8 +1393,6 @@ native outputs and grab still as committed. Only dispatch counts can differ."
   (let* ((wanted (wanted-resources mounts))
          (refused (%resources-check wanted)))
     (when refused (error "~A" refused))
-    ;; Timers declared :REFRESH resolve against the display rate the context
-    ;; reports, so the bar and HUD step once per refresh of the monitor in use.
     (%r! :frame-ms (frame-period-ms (getf context :outputs)))
     (sync-budgets (getf context :settings))
     (let* ((old (runtime-effective))
