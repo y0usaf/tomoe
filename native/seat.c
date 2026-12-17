@@ -16,6 +16,12 @@ struct seat_client *seat_client_for(struct seat *seat, struct wl_client *client)
 
 static void seat_client_free(struct seat_client *c) {
     struct seat *seat = c->seat;
+    if (seat == seat->server->ai_seat &&
+            (seat->pointer_state.focused_client == c ||
+             seat->keyboard_state.focused_client == c)) {
+        seat->server->agent.ai_window = 0;
+        seat->server->agent.ai_session[0] = 0;
+    }
     if (seat->pointer_state.focused_client == c) {
         seat->pointer_state.focused_client = NULL;
         seat->pointer_state.focused_surface = NULL;
@@ -620,24 +626,34 @@ void seat_keyboard_notify_modifiers(struct seat *seat,
 
 static void keyboard_changed(struct seat *seat) {
     struct seat_client *c;
-    ime_keymap(seat->server);
+    if (seat == seat->server->seat) ime_keymap(seat->server);
     wl_list_for_each(c, &seat->clients, link) {
         struct wl_resource *resource;
         wl_resource_for_each(resource, &c->keyboards) send_keymap(seat, resource);
     }
 }
 
-void seat_keyboard_keymap_changed(struct seat *seat) {
-    keyboard_changed(seat);
-}
-
-void seat_set_keyboard(struct seat *seat, struct keymap_slot *keyboard) {
+static void seat_keyboard_update(struct seat *seat, struct keymap_slot *keyboard) {
     struct seat_keyboard_state *state = &seat->keyboard_state;
     if (state->keyboard == keyboard) return;
     state->keyboard = keyboard;
     if (!keyboard) return;
     keyboard_changed(seat);
     send_modifiers(seat, &keyboard->modifiers);
+}
+
+void seat_keyboard_keymap_changed(struct seat *seat) {
+    keyboard_changed(seat);
+    if (seat == seat->server->seat && seat->server->ai_seat &&
+            seat->server->ai_seat != seat)
+        keyboard_changed(seat->server->ai_seat);
+}
+
+void seat_set_keyboard(struct seat *seat, struct keymap_slot *keyboard) {
+    seat_keyboard_update(seat, keyboard);
+    if (seat == seat->server->seat && seat->server->ai_seat &&
+            seat->server->ai_seat != seat)
+        seat_keyboard_update(seat->server->ai_seat, keyboard);
 }
 
 struct keymap_slot *seat_get_keyboard(struct seat *seat) {

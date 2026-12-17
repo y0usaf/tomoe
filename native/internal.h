@@ -1194,10 +1194,13 @@ struct tomoe {
     int cursor_theme_fd;
     struct wl_event_source *cursor_theme_source;
     struct seat *seat;
+    struct seat *ai_seat;
     struct {
         struct agent_lease leases[TOMOE_AGENT_MAX];
         uint32_t seq;
         uint32_t capture_seq;
+        char ai_session[64];
+        uint32_t ai_window;
     } agent;
     struct wl_event_source *grab_repeat_timer;
     struct keyboard *grab_repeat_kbd;
@@ -1753,6 +1756,7 @@ void agent_human_input(struct tomoe *s);
 void agent_before_human_pointer(struct tomoe *s, struct surface *surface);
 void agent_before_human_keyboard(struct tomoe *s, struct surface *surface);
 void agent_client_gone(struct tomoe *s, struct wl_client *client);
+void agent_ai_reset(struct tomoe *s);
 struct seat_client *seat_client_for(struct seat *seat, struct wl_client *client);
 struct seat_client *seat_client_from_resource(struct wl_resource *resource);
 void seat_set_capabilities(struct seat *seat, uint32_t capabilities);

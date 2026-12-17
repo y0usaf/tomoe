@@ -924,6 +924,35 @@ static pv prim_agent_act(int argc, pv *argv) {
         argc > 11 ? nullable_string(argv[11]) : NULL);
 }
 
+static pv prim_agent_ai_focus(int argc, pv *argv) {
+    return agent_ai_focus_pv(server(), (uint32_t)unsigned_integer(argv[0]),
+        real(argv[1]), real(argv[2]), string(argv[3]));
+}
+
+static pv prim_agent_ai_key(int argc, pv *argv) {
+    return agent_ai_key_pv(server(), (uint32_t)unsigned_integer(argv[0]),
+        string(argv[1]), string(argv[2]));
+}
+
+static pv prim_agent_ai_text(int argc, pv *argv) {
+    return agent_ai_text_pv(server(), (uint32_t)unsigned_integer(argv[0]),
+        string(argv[1]), string(argv[2]));
+}
+
+static pv prim_agent_ai_click(int argc, pv *argv) {
+    return agent_ai_click_pv(server(), (uint32_t)unsigned_integer(argv[0]),
+        real(argv[1]), real(argv[2]), string(argv[3]), (int)integer(argv[4]),
+        string(argv[5]));
+}
+
+static pv prim_agent_ai_clear(int argc, pv *argv) {
+    return agent_ai_clear_pv(server(), argc > 0 ? nullable_string(argv[0]) : NULL);
+}
+
+static pv prim_agent_ai_status(int argc, pv *argv) {
+    return agent_ai_status_pv(server());
+}
+
 static pv prim_capture_window(int argc, pv *argv) {
     int crop[4] = { 0, 0, 0, 0 };
     const int *region = NULL;
@@ -1002,6 +1031,12 @@ static const struct primitive {
     { "%agent-unlease", prim_agent_unlease, 0, 5 },
     { "%agent-status", prim_agent_status, 0, 2 },
     { "%agent-act", prim_agent_act, 10, 12 },
+    { "%agent-ai-focus", prim_agent_ai_focus, 4, 4 },
+    { "%agent-ai-key", prim_agent_ai_key, 3, 3 },
+    { "%agent-ai-text", prim_agent_ai_text, 3, 3 },
+    { "%agent-ai-click", prim_agent_ai_click, 6, 6 },
+    { "%agent-ai-clear", prim_agent_ai_clear, 0, 1 },
+    { "%agent-ai-status", prim_agent_ai_status, 0, 0 },
     { "%capture-window", prim_capture_window, 2, 7 },
     { "%present-apply", prim_present_apply, 0, 0 },
     { "%present-stack", prim_present_stack, 1, 1 },

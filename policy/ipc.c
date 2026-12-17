@@ -155,6 +155,13 @@ static void ipc_release_session(struct ipc_client *client) {
             session, error);
         ipc_log(message);
     }
+    lisp_value ai_args[1] = { lisp_cstring(session) };
+    if (core_call(TPL_PRIM_AGENT_AI_CLEAR, 1, ai_args, &result, error, sizeof(error))) {
+        char message[320];
+        snprintf(message, sizeof(message), "cannot clear seat-ai of session %s (%s)",
+            session, error);
+        ipc_log(message);
+    }
     lisp_value session_value = lisp_cstring(session);
     char release_error[512];
     policy_hook_begin(true);

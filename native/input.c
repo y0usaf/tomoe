@@ -2235,8 +2235,10 @@ void input_modifiers(struct input_device *device, const struct keyboard_modifier
 
 static void capabilities(struct tomoe *s) {
     bool keyboard = s->logical_keyboard != NULL || !wl_list_empty(&s->keyboards);
-    seat_set_capabilities(s->seat, WL_SEAT_CAPABILITY_POINTER |
-        (keyboard ? WL_SEAT_CAPABILITY_KEYBOARD : 0));
+    uint32_t caps = WL_SEAT_CAPABILITY_POINTER |
+        (keyboard ? WL_SEAT_CAPABILITY_KEYBOARD : 0);
+    seat_set_capabilities(s->seat, caps);
+    if (s->ai_seat) seat_set_capabilities(s->ai_seat, caps);
     if (keyboard) update_keyboard_focus(s);
 }
 static void keyboard_latches_finish(struct keyboard *keyboard) {

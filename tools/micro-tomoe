@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+script=$(realpath "$0")
+tomoe_bin=${TOMOE_BIN:-$root/build/tomoe}
+name="micro-$$"
+dir=""
+command=()
+
+usage() {
+	cat <<'EOF'
+usage: tools/micro-tomoe [--tomoe BIN] [--name SOCKET] [--dir DIR] -- COMMAND [ARG...]
+
+Starts a private headless bare Tomoe, waits for it, then runs COMMAND with
+WAYLAND_DISPLAY and TOMOE_SOCKET pointing at it. Outside an existing isolation
+it wraps everything in tools/isolate with a fresh XDG_RUNTIME_DIR.
+EOF
+}
+
+while (($#)); do
+	case $1 in
+	--inside)
+		shift
+		run_inside=1
+		name=$1
+		tomoe_bin=$2
+		shift 2
+		command=("$@")
+		break
+		;;
+	--tomoe)
+		shift
+		tomoe_bin=$1
+		shift
+		;;
+	--name)
+		shift
+		name=$1
+		shift
+		;;
+	--dir)
+		shift
+		dir=$1
+		shift
+		;;
+	--help|-h)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		command=("$@")
+		break
+		;;
+	*)
+		command=("$@")
+		break
+		;;
+	esac
+done
+
+if [[ -n ${TOMOE_ISOLATED:-} && -n ${XDG_RUNTIME_DIR:-} ]]; then
+	run_inside=1
+fi
+
+if [[ -z ${run_inside:-} ]]; then
+	if [[ -z $dir ]]; then
+		dir=$(mktemp -d "${TMPDIR:-/tmp}/tomoe-micro.XXXXXX")
+		cleanup_outer=1
+	else
+		mkdir -p "$dir"
+	fi
+	tomoe_bin=$(realpath "$tomoe_bin")
+	cmd=("$script" --inside "$name" "$tomoe_bin")
+	if ((${#command[@]})); then
+		cmd+=("${command[@]}")
+	fi
+	set +e
+	env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u TOMOE_SOCKET \
+		"$root/tools/isolate" "$dir" "${cmd[@]}"
+	rc=$?
+	set -e
+	if [[ -n ${cleanup_outer:-} ]]; then
+		rm -rf "$dir"
+	fi
+	exit "$rc"
+fi
+
+if [[ $name == tomoe-0 ]]; then
+	printf 'micro-tomoe: refusing the live socket name tomoe-0\n' >&2
+	exit 2
+fi
+if [[ ! -x $tomoe_bin ]]; then
+	printf 'micro-tomoe: tomoe binary is not executable: %s\n' "$tomoe_bin" >&2
+	exit 1
+fi
+if ((${#command[@]} == 0)); then
+	usage >&2
+	exit 2
+fi
+
+runtime=${XDG_RUNTIME_DIR:?}
+log="$runtime/micro-tomoe.$$.log"
+"$tomoe_bin" --socket "$name" --backend headless --bare --no-watch >"$log" 2>&1 &
+pid=$!
+cleanup() {
+	if kill -0 "$pid" 2>/dev/null; then
+		kill -TERM "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	fi
+	rm -f "$log"
+}
+trap cleanup EXIT INT TERM
+
+ready=0
+for _ in $(seq 1 200); do
+	if "$tomoe_bin" --socket "$name" inspect >/dev/null 2>&1; then
+		ready=1
+		break
+	fi
+	kill -0 "$pid" 2>/dev/null || break
+	sleep 0.05
+done
+if ((ready == 0)); then
+	cat "$log" >&2
+	printf 'micro-tomoe: headless instance did not become ready\n' >&2
+	exit 1
+fi
+export WAYLAND_DISPLAY="$name"
+export TOMOE_SOCKET="$runtime/tomoe.$name.sock"
+set +e
+"${command[@]}"
+rc=$?
+set -e
+exit "$rc"

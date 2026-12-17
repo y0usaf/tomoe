@@ -178,7 +178,8 @@ struct tomoe *tomoe_create(const char *socket_name) {
     if (!s->scene || !screens_listen(s)) goto failed;
     if (!create_scene_trees(s)) goto failed;
     s->seat = seat_create(s);
-    if (!s->seat ||
+    s->ai_seat = s->seat ? seat_create_named(s, "seat-ai") : NULL;
+    if (!s->seat || !s->ai_seat ||
             !selection_listen(s) || !activation_listen(s) || !xdg_shell_listen(s) ||
             !layer_shell_listen(s)) goto failed;
     input_listen(s);
@@ -260,6 +261,8 @@ void tomoe_destroy(struct tomoe *s) {
     session_finish(s);
     keyboard_logical_finish(s);
     agent_unlease(s);
+    agent_ai_reset(s);
+    seat_destroy(s->ai_seat);
     seat_destroy(s->seat);
     settings_finish(&s->settings);
     if (s->render_timeline) timeline_unref(s->render_timeline);

@@ -1571,6 +1571,7 @@ evaluates is held to +SOURCE-STEPS+ and every reducer it invokes to its own watc
                :key (lambda (entry) (getf entry :id)) :test #'eql)))
 
 (defun lifetime-withdraw (entry)
+  (when (getf entry :session) (%agent-ai-clear (getf entry :session)))
   (let* ((patch (find (getf entry :id) (runtime-patches)
                       :key (lambda (item) (getf item :id))))
          (extensions (and patch (copy-list (getf patch :extensions))))

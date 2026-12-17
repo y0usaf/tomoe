@@ -220,6 +220,12 @@ enum tpl_class { TPL_SYNC = 0, TPL_PIPE = 1, TPL_PIPE1 = 2, TPL_CHECK = 3 };
     X(AGENT_UNLEASE, "%agent-unlease", 0, 5, TPL_SYNC) \
     X(AGENT_STATUS, "%agent-status", 0, 2, TPL_SYNC) \
     X(AGENT_ACT, "%agent-act", 10, 12, TPL_SYNC) \
+    X(AGENT_AI_FOCUS, "%agent-ai-focus", 4, 4, TPL_SYNC) \
+    X(AGENT_AI_KEY, "%agent-ai-key", 3, 3, TPL_SYNC) \
+    X(AGENT_AI_TEXT, "%agent-ai-text", 3, 3, TPL_SYNC) \
+    X(AGENT_AI_CLICK, "%agent-ai-click", 6, 6, TPL_SYNC) \
+    X(AGENT_AI_CLEAR, "%agent-ai-clear", 0, 1, TPL_SYNC) \
+    X(AGENT_AI_STATUS, "%agent-ai-status", 0, 0, TPL_SYNC) \
     X(CAPTURE_WINDOW, "%capture-window", 2, 7, TPL_SYNC)
 
 enum tpl_prim {

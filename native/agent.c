@@ -182,6 +182,7 @@ void agent_unlease(struct tomoe *s) {
 
 void agent_window_gone(struct tomoe *s, uint32_t id) {
     if (!s) return;
+    if (s->agent.ai_window == id) agent_ai_reset(s);
     struct agent_lease *lease = agent_lease_for_window(s, id);
     if (lease) agent_lease_release(lease, "gone");
 }
@@ -785,6 +786,241 @@ pv agent_act_pv(struct tomoe *s, uint32_t window_id, const char *action,
     out = put(out, "action", pv_cstring(action));
     out = put(out, "agent", pv_cstring(lease->name));
     out = put(out, "mode", pv_cstring(supervised ? "supervised" : "background"));
+    return pv_nreverse(out);
+}
+
+void agent_ai_reset(struct tomoe *s) {
+    if (!s || !s->ai_seat) return;
+    seat_keyboard_clear_focus(s->ai_seat);
+    seat_pointer_clear_focus(s->ai_seat);
+    s->agent.ai_window = 0;
+    s->agent.ai_session[0] = 0;
+}
+
+pv agent_ai_clear_pv(struct tomoe *s, const char *session) {
+    if (!s || !s->ai_seat) return pv_nil();
+    if (session && *session && strcmp(s->agent.ai_session, session)) return pv_nil();
+    agent_ai_reset(s);
+    if (s->display) wl_display_flush_clients(s->display);
+    return pv_nil();
+}
+
+static struct surface *ai_require(struct tomoe *s, uint32_t window_id,
+        const char *session) {
+    if (!s || !s->ai_seat) pv_error("seat-ai is unavailable.");
+    if (lock_shields_input(s)) pv_error("session is locked.");
+    if (!window_id) pv_error("window id is required.");
+    if (!session || !*session) pv_error("agent_session required.");
+    if (s->agent.ai_session[0] && strcmp(s->agent.ai_session, session))
+        pv_error("seat-ai is owned by another agent session.");
+    struct window *w = find_window(s, window_id);
+    struct surface *surface = w ? surface_of(w) : NULL;
+    if (!w || !surface || !surface->resource)
+        pv_error("window_gone: window %u is not mapped.", window_id);
+    struct wl_client *client = surface_client(surface);
+    if (!client || !seat_client_for(s->ai_seat, client))
+        pv_error("window %u has no seat-ai binding.", window_id);
+    return surface;
+}
+
+static void ai_focus_keyboard(struct tomoe *s, uint32_t window_id, struct surface *surface,
+        const char *session) {
+    struct seat *seat = s->ai_seat;
+    if (seat->keyboard_state.focused_surface != surface) {
+        struct keyboard_modifiers zero = { 0 };
+        if (seat->pointer_state.focused_surface &&
+                seat->pointer_state.focused_surface != surface)
+            seat_pointer_clear_focus(seat);
+        seat_keyboard_enter(seat, surface, NULL, 0, &zero);
+    }
+    s->agent.ai_window = window_id;
+    snprintf(s->agent.ai_session, sizeof(s->agent.ai_session), "%s", session);
+}
+
+static void ai_focus_pointer(struct tomoe *s, uint32_t window_id, struct surface *surface,
+        const char *session, double x, double y) {
+    struct seat *seat = s->ai_seat;
+    if (seat->keyboard_state.focused_surface != surface) {
+        struct keyboard_modifiers zero = { 0 };
+        seat_keyboard_enter(seat, surface, NULL, 0, &zero);
+    }
+    if (seat->pointer_state.focused_surface != surface)
+        seat_pointer_enter(seat, surface, x, y);
+    else
+        seat_pointer_send_motion(seat, agent_now_ms(), x, y);
+    seat_pointer_send_frame(seat);
+    s->agent.ai_window = window_id;
+    snprintf(s->agent.ai_session, sizeof(s->agent.ai_session), "%s", session);
+}
+
+static void ai_send_key(struct seat *seat, uint32_t code, uint32_t mod_mask) {
+    uint32_t now = agent_now_ms();
+    struct keyboard_modifiers mods = { .depressed = mod_mask };
+    struct keyboard_modifiers zero = { 0 };
+    if (mod_mask) seat_keyboard_send_modifiers(seat, &mods);
+    seat_keyboard_send_key(seat, now, code, WL_KEYBOARD_KEY_STATE_PRESSED);
+    seat_keyboard_send_key(seat, now + 1, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (mod_mask) seat_keyboard_send_modifiers(seat, &zero);
+}
+
+static void ai_key_chord(struct tomoe *s, struct seat_client *c, const char *key) {
+    if (wl_list_empty(&c->keyboards))
+        pv_error("window has no keyboard on seat-ai.");
+    struct keymap_slot *slot = input_logical_keymap(s);
+    if (!slot || !slot->keymap) pv_error("no active keyboard keymap.");
+    struct txkb_keymap *km = slot->keymap;
+    uint32_t shift_mask = mod_mask_for(km, TXKB_MOD_NAME_SHIFT);
+    if (!key || !*key) pv_error("agent_key requires a key name.");
+    uint32_t mod_mask = 0;
+    const char *p = key;
+    const char *last = key;
+    if (strcmp(key, "+") != 0) {
+        for (const char *plus = strchr(p, '+'); plus; plus = strchr(p, '+')) {
+            size_t len = (size_t)(plus - p);
+            if (len == 0) break;
+            if ((len == 4 && !strncasecmp(p, "ctrl", 4)) ||
+                    (len == 7 && !strncasecmp(p, "control", 7)))
+                mod_mask |= mod_mask_for(km, TXKB_MOD_NAME_CTRL);
+            else if (len == 5 && !strncasecmp(p, "shift", 5))
+                mod_mask |= shift_mask;
+            else if ((len == 3 && !strncasecmp(p, "alt", 3)) ||
+                    (len == 4 && !strncasecmp(p, "mod1", 4)))
+                mod_mask |= mod_mask_for(km, TXKB_MOD_NAME_ALT);
+            else if ((len == 5 && !strncasecmp(p, "super", 5)) ||
+                    (len == 4 && !strncasecmp(p, "logo", 4)) ||
+                    (len == 4 && !strncasecmp(p, "meta", 4)) ||
+                    (len == 4 && !strncasecmp(p, "mod4", 4)))
+                mod_mask |= mod_mask_for(km, TXKB_MOD_NAME_LOGO);
+            else
+                pv_error("unknown modifier in key chord: %s", key);
+            p = plus + 1;
+            last = p;
+        }
+    }
+    txkb_keysym_t sym = resolve_key_token(last);
+    if (sym == TXKB_KEY_NoSymbol) pv_error("unknown keysym: %s", last);
+    uint32_t code = 0;
+    bool need_shift = false;
+    if (!find_keycode_for_sym(km, sym, &code, &need_shift)) {
+        txkb_keysym_t lower = txkb_keysym_to_lower(sym);
+        if (lower != sym && find_keycode_for_sym(km, lower, &code, &need_shift))
+            need_shift = true;
+        else
+            pv_error("keysym not present in active keymap: %s", last);
+    }
+    if (need_shift) mod_mask |= shift_mask;
+    ai_send_key(s->ai_seat, code, mod_mask);
+}
+
+static void ai_text(struct tomoe *s, struct seat_client *c, const char *text) {
+    if (wl_list_empty(&c->keyboards))
+        pv_error("window has no keyboard on seat-ai.");
+    struct keymap_slot *slot = input_logical_keymap(s);
+    if (!slot || !slot->keymap) pv_error("no active keyboard keymap.");
+    struct txkb_keymap *km = slot->keymap;
+    uint32_t shift_mask = mod_mask_for(km, TXKB_MOD_NAME_SHIFT);
+    if (!text) pv_error("agent_text requires text.");
+    const char *cursor = text;
+    uint32_t cp = 0;
+    while (next_utf8(&cursor, &cp)) {
+        if (!cp) continue;
+        txkb_keysym_t sym;
+        if (cp == '\n' || cp == '\r') sym = TXKB_KEY_Return;
+        else if (cp == '\t') sym = txkb_keysym_from_name("Tab", TXKB_KEYSYM_NO_FLAGS);
+        else sym = txkb_utf32_to_keysym(cp);
+        if (sym == TXKB_KEY_NoSymbol) continue;
+        uint32_t code = 0;
+        bool need_shift = false;
+        if (!find_keycode_for_sym(km, sym, &code, &need_shift)) continue;
+        ai_send_key(s->ai_seat, code, need_shift ? shift_mask : 0);
+    }
+}
+
+pv agent_ai_focus_pv(struct tomoe *s, uint32_t window_id, double x, double y,
+        const char *session) {
+    struct surface *surface = ai_require(s, window_id, session);
+    ai_focus_keyboard(s, window_id, surface, session);
+    ai_focus_pointer(s, window_id, surface, session, x, y);
+    wl_display_flush_clients(s->display);
+    pv out = pv_nil();
+    out = put(out, "ok", pv_bool(true));
+    out = put(out, "window", pv_uint(window_id));
+    out = put(out, "action", pv_cstring("focus"));
+    out = put(out, "session", pv_cstring(session));
+    return pv_nreverse(out);
+}
+
+pv agent_ai_key_pv(struct tomoe *s, uint32_t window_id, const char *key,
+        const char *session) {
+    struct surface *surface = ai_require(s, window_id, session);
+    struct seat_client *c = seat_client_for(s->ai_seat, surface_client(surface));
+    if (wl_list_empty(&c->keyboards))
+        pv_error("window %u has no keyboard on seat-ai.", window_id);
+    ai_focus_keyboard(s, window_id, surface, session);
+    ai_key_chord(s, c, key);
+    wl_display_flush_clients(s->display);
+    pv out = pv_nil();
+    out = put(out, "ok", pv_bool(true));
+    out = put(out, "window", pv_uint(window_id));
+    out = put(out, "action", pv_cstring("key"));
+    out = put(out, "session", pv_cstring(session));
+    return pv_nreverse(out);
+}
+
+pv agent_ai_text_pv(struct tomoe *s, uint32_t window_id, const char *text,
+        const char *session) {
+    struct surface *surface = ai_require(s, window_id, session);
+    struct seat_client *c = seat_client_for(s->ai_seat, surface_client(surface));
+    if (wl_list_empty(&c->keyboards))
+        pv_error("window %u has no keyboard on seat-ai.", window_id);
+    ai_focus_keyboard(s, window_id, surface, session);
+    ai_text(s, c, text);
+    wl_display_flush_clients(s->display);
+    pv out = pv_nil();
+    out = put(out, "ok", pv_bool(true));
+    out = put(out, "window", pv_uint(window_id));
+    out = put(out, "action", pv_cstring("text"));
+    out = put(out, "session", pv_cstring(session));
+    return pv_nreverse(out);
+}
+
+pv agent_ai_click_pv(struct tomoe *s, uint32_t window_id, double x, double y,
+        const char *button, int count, const char *session) {
+    struct surface *surface = ai_require(s, window_id, session);
+    struct seat_client *c = seat_client_for(s->ai_seat, surface_client(surface));
+    if (wl_list_empty(&c->pointers))
+        pv_error("window %u has no pointer on seat-ai.", window_id);
+    ai_focus_keyboard(s, window_id, surface, session);
+    ai_focus_pointer(s, window_id, surface, session, x, y);
+    uint32_t code = parse_button(button);
+    int clicks = count > 0 ? count : 1;
+    if (clicks > 4) clicks = 4;
+    uint32_t now = agent_now_ms();
+    for (int i = 0; i < clicks; i++) {
+        uint32_t t0 = now + (uint32_t)(i * 2);
+        uint32_t t1 = t0 + 1;
+        seat_pointer_send_button(s->ai_seat, t0, code, WL_POINTER_BUTTON_STATE_PRESSED);
+        seat_pointer_send_frame(s->ai_seat);
+        seat_pointer_send_button(s->ai_seat, t1, code, WL_POINTER_BUTTON_STATE_RELEASED);
+        seat_pointer_send_frame(s->ai_seat);
+    }
+    wl_display_flush_clients(s->display);
+    pv out = pv_nil();
+    out = put(out, "ok", pv_bool(true));
+    out = put(out, "window", pv_uint(window_id));
+    out = put(out, "action", pv_cstring("click"));
+    out = put(out, "session", pv_cstring(session));
+    return pv_nreverse(out);
+}
+
+pv agent_ai_status_pv(struct tomoe *s) {
+    pv out = pv_nil();
+    out = put(out, "window", pv_uint(s ? s->agent.ai_window : 0));
+    out = put(out, "session", pv_cstring(s ? s->agent.ai_session : ""));
+    out = put(out, "keyboard", pv_bool(s && s->ai_seat &&
+        s->ai_seat->keyboard_state.focused_surface != NULL));
+    out = put(out, "pointer", pv_bool(s && s->ai_seat &&
+        s->ai_seat->pointer_state.focused_surface != NULL));
     return pv_nreverse(out);
 }
 

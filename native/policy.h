@@ -197,6 +197,16 @@ pv agent_act_pv(struct tomoe *server, uint32_t window_id, const char *action,
         int count, const char *text, const char *key, const char *agent, const char *session);
 pv agent_capture_pv(struct tomoe *server, uint32_t window_id, const char *path, int max_dim,
         const int crop[4]);
+pv agent_ai_focus_pv(struct tomoe *server, uint32_t window_id, double x, double y,
+        const char *session);
+pv agent_ai_key_pv(struct tomoe *server, uint32_t window_id, const char *key,
+        const char *session);
+pv agent_ai_text_pv(struct tomoe *server, uint32_t window_id, const char *text,
+        const char *session);
+pv agent_ai_click_pv(struct tomoe *server, uint32_t window_id, double x, double y,
+        const char *button, int count, const char *session);
+pv agent_ai_clear_pv(struct tomoe *server, const char *session);
+pv agent_ai_status_pv(struct tomoe *server);
 pv resources_describe(struct tomoe *server, const char *kind);
 
 void loop_request_fail(const char *reason);

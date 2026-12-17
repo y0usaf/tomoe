@@ -315,6 +315,16 @@ replies carry stable `code` values: `not_leased`, `lease_paused`,
 `unknown_method` and `window_gone`. Lease changes are published as
 `lease_change` events with `agent`, `session`, `paused` and `reason` fields.
 
+A second native Wayland seat named `seat-ai` sits beside the user `seat0`
+with its own keyboard and pointer focus. A connection bound with `agent_session`
+drives it with `agent_focus`, `agent_key`, `agent_text`, `agent_click`,
+`agent_clear` and `agent_status`; every action names its target `window` and
+changes only `seat-ai`. Window B can receive `seat-ai` focus, keys, text and
+pointer input while `seat0` keeps Window A focused and its active workspace,
+view and scroll position unchanged. Closing the bound connection, withdrawing
+its lifetime mount or clearing the session sends `seat-ai` leave events and
+leaves its focus empty.
+
 A connection bound with `agent_session` can also mount policy whose whole
 lifetime belongs to that session, through the `mount-lifetime` command or
 directly in Lisp with `(mount-lifetime session :forms "...")` or `:file PATH`
@@ -850,12 +860,15 @@ nix flake check    # builds the package; there is no test suite
 nix run .#bench    # Tomoe, sway, niri and Hyprland on one vkms output, as JSON
 bench/speedlab.sh REV                        # instructions, memory and output equivalence vs the reference
 tools/isolate DIR COMMAND                    # run anything that must not reach your desktop
+tools/micro-tomoe -- COMMAND                 # private headless bare Tomoe around COMMAND
+tools/e2e-dual-seat.sh                       # isolated headless seat0/seat-ai E2E check
 nix develop -c sh -c 'make -j && build/tomoe --backend nested'  # run from source
 ```
 
-Tomoe has no committed tests. A change is checked when it is made, against the
-build before it, on a private instance or on the desktop, and the check is not
-kept; a change that breaks something is fixed or reverted.
+Tomoe has no unit test suite. A change is checked when it is made, against the
+build before it, on a private instance or on the desktop; `tools/e2e-dual-seat.sh`
+keeps the isolated headless seat0/seat-ai check, and `tools/micro-tomoe` starts a
+private headless bare compositor around a command.
 
 `nix run .#bench` measures rather than asserts. It boots every compositor that runs in the VM on the same
 vkms output at the same mode, drives them all with the neutral
