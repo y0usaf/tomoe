@@ -1156,8 +1156,8 @@ struct window *xdg_toplevel_created(struct tomoe *s, struct xdg_toplevel *xdg) {
     listen(&w->request_minimize, &xdg->events.request_minimize, window_minimize);
     return w;
 }
-void window_external_activate(struct window *w) {
-    if (w->mapped) request_event(w, "activate", -1, NULL, 0);
+void window_external_activate(struct window *w, bool activate) {
+    if (w->mapped) request_event(w, activate ? "activate" : "urgent", -1, NULL, 0);
 }
 static void popup_unconstrain(struct popup *p) {
     struct target *target = target_for_tree(p->tree->parent);

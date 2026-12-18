@@ -535,6 +535,7 @@ void seat_keyboard_enter(struct seat *seat, struct surface *surface, const uint3
     if (c) {
         struct wl_array array = { .size = count * sizeof(keys[0]), .alloc = 0, .data = (void *)keys };
         uint32_t serial = wl_display_next_serial(seat->server->display);
+        state->enter_serial = serial;
         wl_resource_for_each(resource, &c->keyboards)
             wl_keyboard_send_enter(resource, serial, surface->resource, &array);
     }

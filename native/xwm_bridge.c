@@ -916,7 +916,8 @@ static void handle_message(struct xwm_bridge *b, const struct xwm_hdr *hdr,
             w->toplevel->requested.maximized = want;
             wl_signal_emit_mutable(&w->toplevel->events.request_maximize, NULL);
         } else if (msg.kind == XWM_STATE_REQ_ACTIVATE) {
-            if (w->window) window_external_activate(w->window);
+            if (w->window) window_external_activate(w->window,
+                msg.action == 2 || b->server->settings.honor_invalid_serial);
         } else if (msg.kind == XWM_STATE_REQ_MINIMIZE) {
             wl_signal_emit_mutable(&w->toplevel->events.request_minimize, NULL);
         } else if (msg.kind == XWM_STATE_REQ_CLOSE) {

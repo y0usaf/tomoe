@@ -1132,6 +1132,7 @@ struct seat_keyboard_state {
     struct surface *focused_surface;
     struct seat_keyboard_grab *grab, default_grab;
     struct wl_listener surface_destroy;
+    uint32_t enter_serial;
 };
 struct selection_slot {
     struct source *source;
@@ -1225,8 +1226,6 @@ struct tomoe {
 
     uint32_t next_id, focused, grab_id;
     uint64_t next_binding_id, next_device_id, next_output_id;
-    uint32_t latest_keyboard_enter_serial, latest_pointer_enter_serial;
-    bool have_keyboard_enter_serial, have_pointer_enter_serial;
     int grab_mode;
     double grab_x, grab_y;
     double pointer_x, pointer_y;
@@ -1439,7 +1438,7 @@ struct window *xdg_toplevel_created(struct tomoe *s, struct xdg_toplevel *toplev
 bool window_attach_surface(struct window *w, struct surface *surface);
 void window_external_mapped(struct window *w);
 void window_client_resized(struct window *w);
-void window_external_activate(struct window *w);
+void window_external_activate(struct window *w, bool activate);
 void xdg_popup_created(struct tomoe *s, struct xdg_popup *popup);
 enum { LAYER_STATE_SIZE = 1, LAYER_STATE_ANCHOR = 2, LAYER_STATE_ZONE = 4, LAYER_STATE_MARGIN = 8,
     LAYER_STATE_KEYBOARD = 16, LAYER_STATE_LAYER = 32 };

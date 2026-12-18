@@ -918,13 +918,8 @@ static void keyboard_enter(struct tomoe *s, struct surface *surface) {
     uint32_t keys[TOMOE_KEYCODE_COUNT];
     size_t count = keyboard_pressed(s, keys);
     struct keyboard_modifiers empty = {0};
-    struct surface *old_surface = s->seat->keyboard_state.focused_surface;
     seat_keyboard_notify_enter(s->seat, surface, keys, count,
         keyboard ? &keyboard->modifiers : &empty);
-    if (old_surface != s->seat->keyboard_state.focused_surface) {
-        s->latest_keyboard_enter_serial = wl_display_get_serial(s->display);
-        s->have_keyboard_enter_serial = true;
-    }
     constraint_refresh(s);
 }
 void update_keyboard_focus(struct tomoe *s) {
@@ -1358,10 +1353,6 @@ static void pointer_motion(struct tomoe *s, uint32_t time, bool moved) {
         struct surface *old_surface = s->seat->pointer_state.focused_surface;
         if (old_surface != surface && !s->seat->drag) pointer_release_client_buttons(s, time);
         seat_pointer_notify_enter(s->seat, surface, sx, sy);
-        if (old_surface != s->seat->pointer_state.focused_surface) {
-            s->latest_pointer_enter_serial = wl_display_get_serial(s->display);
-            s->have_pointer_enter_serial = true;
-        }
         seat_pointer_notify_motion(s->seat, time, sx, sy);
         constraint_focus(s, surface, sx, sy);
     } else {

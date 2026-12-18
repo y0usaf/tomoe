@@ -269,6 +269,26 @@ Declare :RULES in the calling extension's context dependencies."
     (copy-data (getf (find id (context snapshot :rules)
                           :key (lambda (record) (getf record :id))) :properties))))
 
+(defun %activation-mode (value)
+  (when (or (symbolp value) (stringp value))
+    (find (%lower value) '(:allow :same-workspace :urgent :deny) :key #'%lower :test #'equal)))
+
+(defun activation-mode (snapshot event)
+  "How a window policy answers EVENT, a :REQUEST whose :REQUEST is :ACTIVATE or
+:URGENT. :ALLOW shows the window's workspace and focuses it, :SAME-WORKSPACE
+focuses it only on the active workspace and marks it urgent elsewhere, :URGENT
+marks it, :DENY ignores it. A window rule property :ACTIVATE naming a mode decides
+both requests; otherwise :ACTIVATE follows the :EXTERNAL-ACTIVATE setting and
+:URGENT marks. Declare :RULES and :SETTINGS."
+  (let* ((entry (assoc "activate" (rules-for snapshot (getf event :id))
+                       :test (lambda (name key)
+                               (and (or (symbolp key) (stringp key)) (equal name (%lower key))))))
+         (rule (and entry (%activation-mode (cdr entry)))))
+    (cond (rule)
+          ((eq (getf event :request) :activate)
+           (or (%activation-mode (setting snapshot :external-activate)) :allow))
+          ((eq (getf event :request) :urgent) :urgent))))
+
 (defun window-geometry (snapshot window)
   "Read a visible window's physical rectangle, or NIL if hidden/unknown.
 Declare :WINDOW-GEOMETRY. Size comes from committed client geometry; location,
@@ -782,7 +802,8 @@ restores the preceding owner, or the session defaults (25 Hz, 600 ms)."
                (:source-kb (:integer 1 16384) 1024)
                (:patch-kb (:integer 1 16384) 1024)))
     (:force-server-side-decorations :boolean nil)
-    (:honor-xdg-activation-with-invalid-serial :boolean nil))
+    (:honor-xdg-activation-with-invalid-serial :boolean nil)
+    (:external-activate (:member :allow :same-workspace :urgent :deny) :allow))
   "Compositor settings: (key type default). A :group type holds its own table.
 This table is the only place a settings default is written: the native side
 stores no default of its own and takes every value, named by a config or not,

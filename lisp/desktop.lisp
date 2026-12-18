@@ -83,6 +83,8 @@
   (list (define-command "focus-window"
           :description "Focus a window, switching to its workspace."
           :arguments '((:window :window :description "Window to focus.")))
+        (define-command "focus-urgent"
+          :description "Focus the window that most recently asked for attention.")
         (define-command "focus-next-window"
           :description "Focus the next window on the active workspace.")
         (define-command "focus-previous-window"
@@ -148,6 +150,7 @@
                                (getf state :boxes)))
          (stack (remove-if-not (lambda (id) (member id ids)) (getf state :stacking)))
          (visible (remove-if-not (lambda (id) (member id ids)) (getf state :visible)))
+         (urgent (remove-if-not (lambda (id) (member id ids)) (getf state :urgent)))
          (focused (getf state :focused))
          (type (getf event :type))
          (geometry-key (list outputs workareas gap count))
@@ -337,6 +340,7 @@
                 (id (getf arguments :window)))
            (cond
              ((equal name "focus-window") (reveal id))
+             ((equal name "focus-urgent") (when urgent (reveal (first urgent))))
              ((equal name "focus-next-window") (cycle-focus 1))
              ((equal name "focus-previous-window") (cycle-focus -1))
              ((equal name "close-window") (push (close-window id) commands))
@@ -359,10 +363,13 @@
                     (set-fullscreen id nil)))
                (:unfullscreen (set-fullscreen id nil))
                (:close (push (close-window id) commands))
-               (:activate
-                (loop for wins in workspaces for number from 1
-                      when (member id wins) do (switch-workspace number) (return))
-                (focus-id id)))))))
+               ((:activate :urgent)
+                (case (activation-mode snapshot event)
+                  (:allow (reveal id))
+                  (:same-workspace
+                   (if (member id (shown-in active)) (focus-id id) (pushnew id urgent)))
+                  (:urgent (pushnew id urgent)))))))))
+      (setf urgent (remove focused urgent))
       (let ((effects (list (motion-contract :hover t))))
         (dolist (id ids)
           (let ((box (or (full-box id) (window-box id)))
@@ -390,12 +397,13 @@
                           (invoke "move-window-to-workspace" :workspace number)
                           :description (when (= number 1) "Move Window to Workspace 1-9")) effects))
         (push (publish-state :wm-state
-                             (list :active active :workspaces
+                             (list :active active :urgent urgent :workspaces
                                    (loop for wins in workspaces for number from 1
                                          collect (list :id number :windows (length wins)))))
               effects)
         (let ((value (json-object
                       (cons "active" active)
+                      (cons "urgent" (apply #'json-array urgent))
                       (cons "workspaces"
                             (apply #'json-array
                                    (loop for wins in workspaces for number from 1
@@ -404,7 +412,7 @@
           (push (serve-state "wm_state" value) effects)
           (push (announce "wm_state" value) effects))
         (values (list :active active :workspaces workspaces :fullscreen full
-                      :focused focused :ids ids :boxes boxes :stacking stack
+                      :focused focused :urgent urgent :ids ids :boxes boxes :stacking stack
                       :visible visible :geometry-key geometry-key :hidden hidden)
                 (nreverse effects) commands)))))
 

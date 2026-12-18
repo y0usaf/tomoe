@@ -14,7 +14,7 @@ struct token {
     char name[33];
     uint64_t deadline_msec;
     uint32_t serial;
-    bool serial_bearing, committed, issued, accepted, activate;
+    bool serial_bearing, committed, issued, activate;
 };
 
 struct pending_request {
@@ -54,11 +54,19 @@ static bool serial_at_least(uint32_t serial, uint32_t latest) {
     return (uint32_t)(serial - latest) < (UINT32_C(1) << 31);
 }
 
-static bool fresh_serial(struct tomoe *s, uint32_t serial) {
-    return (s->have_keyboard_enter_serial &&
-            serial_at_least(serial, s->latest_keyboard_enter_serial)) ||
-        (s->have_pointer_enter_serial &&
-            serial_at_least(serial, s->latest_pointer_enter_serial));
+static bool focused_serial(struct tomoe *s, struct wl_client *client, uint32_t serial) {
+    struct seat *seat = s->seat;
+    if (!seat || !client || !serial_at_least(wl_display_get_serial(s->display), serial))
+        return false;
+    struct seat_keyboard_state *keyboard = &seat->keyboard_state;
+    if (keyboard->focused_client && keyboard->focused_client->client == client &&
+            serial_at_least(serial, keyboard->enter_serial))
+        return true;
+    struct seat_pointer_state *pointer = &seat->pointer_state;
+    return pointer->focused_client && pointer->focused_client->client == client &&
+        pointer->grab_serial != pointer->enter_serial &&
+        serial_at_least(pointer->grab_serial, pointer->enter_serial) &&
+        serial_at_least(serial, pointer->grab_serial);
 }
 
 static void token_destroy(struct token *token) {
@@ -95,9 +103,9 @@ static struct token *token_create(struct tomoe *s) {
 static void token_commit(struct token *token) {
     struct tomoe *s = token->server;
     token->committed = true;
-    token->activate = token->issued || token->serial_bearing;
-    token->accepted = !token->serial_bearing || s->settings.honor_invalid_serial ||
-        fresh_serial(s, token->serial);
+    token->activate = token->issued || (token->serial_bearing &&
+        (s->settings.honor_invalid_serial || (token->resource &&
+            focused_serial(s, wl_resource_get_client(token->resource), token->serial))));
     token->deadline_msec = activation_deadline();
 }
 
@@ -153,11 +161,16 @@ static void activate(struct wl_client *client, struct wl_resource *resource,
     struct token *token, *found = NULL;
     wl_list_for_each(token, &s->activation_tokens, link)
         if (token->committed && !strcmp(token->name, name)) found = token;
-    if (!found) return;
-    bool accepted = found->accepted, activate = found->activate;
-    uint64_t deadline = found->deadline_msec;
-    token_destroy(found);
-    if (!accepted || deadline_expired(deadline) || lock_shields_input(s)) return;
+    bool activate = false;
+    uint64_t deadline = activation_deadline();
+    if (found) {
+        if (!deadline_expired(found->deadline_msec)) {
+            activate = found->activate;
+            deadline = found->deadline_msec;
+        }
+        token_destroy(found);
+    }
+    if (lock_shields_input(s)) return;
     uint32_t id = find_window_id_for_surface(s, surface);
     if (id && window_surface_mapped(s, surface)) {
         emit_request(s, id, activate);

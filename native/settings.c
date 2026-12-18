@@ -76,7 +76,7 @@ static const char *const policy_keys[] = {
     "scale", "focus-follows-mouse", "watchdog-ms",
 };
 
-static const char *const policy_text_keys[] = { "mod" };
+static const char *const policy_text_keys[] = { "mod", "external-activate" };
 
 static int budget_key(const char *key, double value) {
     static const char prefix[] = "budgets-";

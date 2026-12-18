@@ -1094,7 +1094,8 @@ static void handle_client_message(struct xwm *x, const unsigned char *pkt) {
         request_state(w, data[0], data[1]);
         request_state(w, data[0], data[2]);
     } else if (type == lookup_atom(x, A_NET_ACTIVE_WINDOW)) {
-        struct xwm_msg_state_req msg = { .xid = xid, .kind = XWM_STATE_REQ_ACTIVATE };
+        struct xwm_msg_state_req msg = { .xid = xid, .kind = XWM_STATE_REQ_ACTIVATE,
+            .action = data[0] <= 2 ? (uint8_t)data[0] : 0 };
         sidecar_send(x->sc, XWM_EVT_WINDOW_STATE_REQ, &msg, sizeof(msg), -1);
     } else if (type == lookup_atom(x, A_NET_CLOSE_WINDOW)) {
         struct xwm_msg_state_req msg = { .xid = xid, .kind = XWM_STATE_REQ_CLOSE };
