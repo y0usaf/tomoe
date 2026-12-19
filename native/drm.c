@@ -692,23 +692,99 @@ char *drm_format_name(uint32_t format) {
     return text;
 }
 
+static bool node_index(const char *name, const char *prefix, unsigned long *index) {
+    size_t length = strlen(prefix);
+    if (strncmp(name, prefix, length) || name[length] < '0' || name[length] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(name + length, &end, 10);
+    if (errno || !end || *end) return false;
+    *index = value;
+    return true;
+}
+
+static bool card_boot_vga(unsigned long index) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/drm/card%lu/device/boot_vga", index);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[8] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return n > 0 && buf[0] == '1';
+}
+
+static bool card_has_connected(unsigned long index) {
+    char dir_path[128], card_prefix[32];
+    snprintf(dir_path, sizeof(dir_path), "/sys/class/drm/card%lu", index);
+    int prefix_len = snprintf(card_prefix, sizeof(card_prefix), "card%lu-", index);
+    if (prefix_len < 0) return false;
+    DIR *dir = opendir(dir_path);
+    if (!dir) return false;
+    bool connected = false;
+    struct dirent *entry;
+    while (!connected && (entry = readdir(dir))) {
+        if (strncmp(entry->d_name, card_prefix, (size_t)prefix_len)) continue;
+        char status_path[PATH_MAX];
+        if (snprintf(status_path, sizeof(status_path), "%s/%s/status", dir_path, entry->d_name) >=
+                (int)sizeof(status_path))
+            continue;
+        int fd = open(status_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[32] = {0};
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n >= 9 && !strncmp(buf, "connected", 9) &&
+                (buf[9] == '\n' || buf[9] == '\0'))
+            connected = true;
+    }
+    closedir(dir);
+    return connected;
+}
+
 static char *node_scan(const char *prefix) {
     DIR *directory = opendir("/dev/dri");
     if (!directory) return NULL;
-    size_t length = strlen(prefix);
+    unsigned long best = ULONG_MAX;
     char *node = NULL;
     struct dirent *entry;
-    while (!node && (entry = readdir(directory))) {
-        if (strncmp(entry->d_name, prefix, length) ||
-                entry->d_name[length] < '0' || entry->d_name[length] > '9') continue;
-        if (asprintf(&node, "/dev/dri/%s", entry->d_name) < 0) node = NULL;
+    while ((entry = readdir(directory))) {
+        unsigned long index = 0;
+        if (!node_index(entry->d_name, prefix, &index)) continue;
+        if (!node || index < best) {
+            char *next = NULL;
+            if (asprintf(&next, "/dev/dri/%s", entry->d_name) < 0) continue;
+            free(node);
+            node = next;
+            best = index;
+        }
     }
     closedir(directory);
     return node;
 }
 
 char *drm_primary_node(void) {
-    return node_scan("card");
+    DIR *directory = opendir("/dev/dri");
+    if (!directory) return NULL;
+    int best_score = -1;
+    unsigned long best_index = ULONG_MAX;
+    char *node = NULL;
+    struct dirent *entry;
+    while ((entry = readdir(directory))) {
+        unsigned long index = 0;
+        if (!node_index(entry->d_name, "card", &index)) continue;
+        int score = (card_has_connected(index) ? 2 : 0) + (card_boot_vga(index) ? 1 : 0);
+        if (!node || score > best_score || (score == best_score && index < best_index)) {
+            char *next = NULL;
+            if (asprintf(&next, "/dev/dri/%s", entry->d_name) < 0) continue;
+            free(node);
+            node = next;
+            best_score = score;
+            best_index = index;
+        }
+    }
+    closedir(directory);
+    return node;
 }
 
 char *drm_first_render_node(void) {

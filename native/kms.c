@@ -1835,10 +1835,28 @@ static void non_desktop_add(struct kms *kms, struct drm_connector *info, const s
     drm_lease_on_connector_add(kms->server, &nd->base);
 }
 
+static bool edid_is_non_desktop(const uint8_t *edid, size_t len) {
+    static const uint8_t header[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+    if (!edid || len < 18 || memcmp(edid, header, sizeof(header)) != 0) return false;
+    uint16_t mfg = ((uint16_t)edid[8] << 8) | edid[9];
+    uint16_t prod = (uint16_t)edid[10] | ((uint16_t)edid[11] << 8);
+    return mfg == 0x42d2 && prod == 0x1019;
+}
+
+static bool connector_is_non_desktop(int fd, const struct props *props) {
+    if (props->value[PROP_NON_DESKTOP] != 0) return true;
+    struct drm_blob *edid = props->value[PROP_EDID] ?
+        drm_blob_get(fd, (uint32_t)props->value[PROP_EDID]) : NULL;
+    if (!edid) return false;
+    bool result = edid_is_non_desktop(edid->data, edid->length);
+    drm_blob_free(edid);
+    return result;
+}
+
 static void connector_add(struct kms *kms, struct drm_connector *info) {
     struct props props = {0};
     props_read(kms->fd, info->id, DRM_MODE_OBJECT_CONNECTOR, &props);
-    if (props.value[PROP_NON_DESKTOP]) {
+    if (connector_is_non_desktop(kms->fd, &props)) {
         non_desktop_add(kms, info, &props);
         return;
     }
@@ -1937,7 +1955,7 @@ static bool scan_connectors(struct kms *kms) {
         if (!gone) props_read(kms->fd, nd->base.id, DRM_MODE_OBJECT_CONNECTOR, &nd->props);
         uint64_t sum = gone ? 0 : edid_sum(kms->fd, &nd->props);
         bool changed = sum && sum != nd->edid_sum;
-        if (!gone && !changed && nd->props.value[PROP_NON_DESKTOP]) continue;
+        if (!gone && !changed && connector_is_non_desktop(kms->fd, &nd->props)) continue;
         tomoe_log(LOG_WARNING, "tomoe: non-desktop connector %s removed: %s", nd->base.name,
             gone ? "the connector reports it is disconnected" : changed ? "the EDID changed" :
             "it is a desktop connector now");
