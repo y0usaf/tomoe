@@ -141,6 +141,9 @@ struct tomoe *tomoe_create(const char *socket_name) {
     wl_list_init(&s->idle_notifications);
     wl_list_init(&s->idle_inhibitors);
     wl_list_init(&s->gammas);
+    wl_list_init(&s->drm_lease_devices);
+    wl_list_init(&s->drm_lease_offers);
+    wl_list_init(&s->drm_leases);
     timing_init();
     wl_list_init(&s->powers);
     wl_list_init(&s->power_off_names);

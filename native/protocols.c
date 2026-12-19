@@ -14,7 +14,7 @@ bool protocols_listen(struct tomoe *s) {
             !security_listen(s) || !ime_listen(s) || !input_method_listen(s) ||
             !shortcuts_listen(s) || !output_management_listen(s) ||
             !alpha_modifier_listen(s) || !content_type_listen(s) ||
-            !system_bell_listen(s)) return false;
+            !system_bell_listen(s) || !drm_lease_listen(s)) return false;
     s->drag_icon.kind = TARGET_ICON;
     return true;
 }

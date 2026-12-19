@@ -47,6 +47,7 @@ PROTOCOLS = \
 	$(WP)/staging/ext-session-lock/ext-session-lock-v1.xml \
 	$(WP)/staging/xdg-activation/xdg-activation-v1.xml \
 	$(WP)/staging/tearing-control/tearing-control-v1.xml \
+	$(WP)/staging/drm-lease/drm-lease-v1.xml \
 	$(WP)/staging/ext-background-effect/ext-background-effect-v1.xml \
 	$(WP)/staging/ext-data-control/ext-data-control-v1.xml \
 	$(WP)/staging/pointer-warp/pointer-warp-v1.xml \

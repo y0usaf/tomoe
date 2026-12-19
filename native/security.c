@@ -57,6 +57,7 @@ static bool global_filter(const struct wl_client *client, const struct wl_global
         "zwlr_data_control_manager_v1", "ext_data_control_manager_v1",
         "ext_session_lock_manager_v1", "zwlr_layer_shell_v1",
         "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
+        "wp_drm_lease_device_v1",
     };
     for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
         if (strcmp(name, denied[i]) == 0) return false;

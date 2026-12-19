@@ -48,7 +48,7 @@ struct crtc {
     struct connector *owner;
     uint32_t mode_blob, gamma_blob, degamma_blob, ctm_blob;
     drm_mode_info mode;
-    bool active;
+    bool active, leased;
     size_t gamma_size, degamma_size;
 };
 
@@ -94,6 +94,13 @@ struct connector {
     struct wl_list link;
 };
 
+struct non_desktop {
+    struct lease_connector base;
+    struct props props;
+    struct crtc *crtc, *kernel_crtc;
+    uint64_t edid_sum;
+};
+
 struct plan;
 struct kms {
     struct tomoe *server;
@@ -111,7 +118,7 @@ struct kms {
     size_t lut_capacity;
     struct plane *planes;
     size_t plane_count;
-    struct wl_list connectors, fbs;
+    struct wl_list connectors, fbs, non_desktop;
     struct screen_impl impl;
     struct plan *plans;
     size_t plans_capacity;
@@ -269,20 +276,21 @@ static char *edid_string(const uint8_t *text) {
     return buffer[0] ? strdup(buffer) : NULL;
 }
 
-static void parse_edid(struct screen *screen, const uint8_t *edid, size_t size) {
+static void parse_edid(char **make_out, char **model, char **serial, const uint8_t *edid,
+        size_t size) {
     if (size < 128) return;
     char make[4] = { (char)('A' + ((edid[8] >> 2) & 0x1f) - 1),
         (char)('A' + (((edid[8] & 0x3) << 3) | (edid[9] >> 5)) - 1),
         (char)('A' + (edid[9] & 0x1f) - 1), 0 };
-    screen->make = strdup(make);
+    *make_out = strdup(make);
     for (int i = 0; i < 4; i++) {
         const uint8_t *d = edid + 54 + i * 18;
         if (d[0] || d[1]) continue;
-        if (d[3] == 0xfc && !screen->model) screen->model = edid_string(d + 5);
-        if (d[3] == 0xff && !screen->serial) screen->serial = edid_string(d + 5);
+        if (d[3] == 0xfc && !*model) *model = edid_string(d + 5);
+        if (d[3] == 0xff && !*serial) *serial = edid_string(d + 5);
     }
-    if (!screen->model && asprintf(&screen->model, "0x%04X", edid[10] | edid[11] << 8) < 0)
-        screen->model = NULL;
+    if (!*model && asprintf(model, "0x%04X", edid[10] | edid[11] << 8) < 0)
+        *model = NULL;
 }
 
 static void add_format(void *data, uint32_t format, uint64_t modifier) {
@@ -376,13 +384,15 @@ static bool read_resources(struct kms *kms) {
 
 static struct crtc *pick_crtc_excluding(struct connector *c, uint64_t claimed) {
     if (c->crtc) return c->crtc;
-    if (c->kernel_crtc && !c->kernel_crtc->owner && c->kernel_crtc->primary) {
+    if (c->kernel_crtc && !c->kernel_crtc->owner && !c->kernel_crtc->leased &&
+            c->kernel_crtc->primary) {
         size_t idx = (size_t)(c->kernel_crtc - c->kms->crtcs);
         if (idx >= 64 || !(claimed & (1ULL << idx))) return c->kernel_crtc;
     }
     for (size_t i = 0; i < c->kms->crtc_count; i++) {
         struct crtc *crtc = &c->kms->crtcs[i];
-        if ((i < 64 && (claimed & (1ULL << i))) || crtc->owner || !crtc->primary) continue;
+        if ((i < 64 && (claimed & (1ULL << i))) || crtc->owner || crtc->leased || !crtc->primary)
+            continue;
         if (c->possible_crtcs & (1u << i)) return crtc;
     }
     return NULL;
@@ -1643,16 +1653,200 @@ static struct connector *connector_find(struct kms *kms, uint32_t id) {
     return NULL;
 }
 
+static struct non_desktop *non_desktop_find(struct kms *kms, uint32_t id) {
+    struct non_desktop *nd;
+    wl_list_for_each(nd, &kms->non_desktop, base.link) if (nd->base.id == id) return nd;
+    return NULL;
+}
+
+static void connector_name(char *out, size_t size, const struct drm_connector *info) {
+    const char *type = drm_connector_type_name(info->type);
+    snprintf(out, size, "%s-%u", type ? type : "Unknown", info->type_id);
+}
+
+static uint32_t connector_crtcs(struct kms *kms, const struct drm_connector *info,
+        struct crtc **kernel_crtc) {
+    uint32_t possible = 0;
+    for (int i = 0; i < info->count_encoders; i++) {
+        struct drm_encoder *encoder = drm_encoder_get(kms->fd, info->encoders[i]);
+        if (encoder) possible |= encoder->possible_crtcs;
+        for (size_t j = 0; encoder && info->encoders[i] == info->encoder_id && j < kms->crtc_count; j++)
+            if (kms->crtcs[j].id == encoder->crtc_id) *kernel_crtc = &kms->crtcs[j];
+        drm_encoder_free(encoder);
+    }
+    return possible;
+}
+
+static void lease_disable(struct kms *kms, struct non_desktop *nd) {
+    struct crtc *crtc = nd->crtc;
+    int ret = 0;
+    if (kms->atomic) {
+        struct drm_atomic req;
+        drm_atomic_init(&req);
+        bool ok = drm_atomic_add(&req, nd->base.id, nd->props.id[PROP_CRTC_ID], 0) &&
+            drm_atomic_add(&req, crtc->id, crtc->props.id[PROP_ACTIVE], 0) &&
+            drm_atomic_add(&req, crtc->id, crtc->props.id[PROP_MODE_ID], 0);
+        struct plane *planes[2] = { crtc->primary, crtc->cursor };
+        for (size_t i = 0; ok && i < 2; i++)
+            ok = !planes[i] || (drm_atomic_add(&req, planes[i]->id, planes[i]->props.id[PROP_FB_ID], 0) &&
+                drm_atomic_add(&req, planes[i]->id, planes[i]->props.id[PROP_CRTC_ID], 0));
+        ret = ok ? drm_atomic_commit(kms->fd, &req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) : -ENOMEM;
+        drm_atomic_finish(&req);
+    } else if (!drm_set_crtc(kms->fd, crtc->id, 0, 0, 0, NULL, 0, NULL)) {
+        ret = -EIO;
+    }
+    crtc->active = false;
+    if (ret)
+        tomoe_log(LOG_INFO, "tomoe: kms %s could not be turned off after its lease: %s",
+            nd->base.name, strerror(-ret));
+}
+
+bool kms_lease_revoke(struct kms *kms, uint32_t lessee_id) {
+    if (!lessee_id) return false;
+    int ret = drm_revoke_lease(kms->fd, lessee_id);
+    if (ret && ret != -ENOENT)
+        tomoe_log(LOG_ERROR, "tomoe: DRM lease %u could not be revoked: %s", lessee_id,
+            strerror(-ret));
+    struct non_desktop *nd;
+    wl_list_for_each(nd, &kms->non_desktop, base.link) {
+        if (!nd->base.leased || nd->base.lessee_id != lessee_id) continue;
+        lease_disable(kms, nd);
+        nd->crtc->leased = false;
+        nd->crtc = NULL;
+        nd->base.leased = false;
+        nd->base.lessee_id = 0;
+        tomoe_log(LOG_WARNING, "tomoe: non-desktop connector %s lease %u ended", nd->base.name,
+            lessee_id);
+    }
+    return !ret || ret == -ENOENT;
+}
+
+static bool crtc_awaited(struct kms *kms, const struct crtc *crtc) {
+    struct connector *c;
+    wl_list_for_each(c, &kms->connectors, link) if (!c->crtc && c->kernel_crtc == crtc) return true;
+    return false;
+}
+
+static struct crtc *lease_crtc(struct kms *kms, const struct non_desktop *nd, uint32_t claimed) {
+    struct crtc *found = NULL;
+    for (size_t i = 0; i < kms->crtc_count && i < 32; i++) {
+        struct crtc *crtc = &kms->crtcs[i];
+        if (!(nd->base.possible_crtcs & (1u << i)) || (claimed & (1u << i)) || crtc->owner ||
+                crtc->leased || !crtc->primary) continue;
+        if (crtc == nd->kernel_crtc) return crtc;
+        if (!found || (crtc_awaited(kms, found) && !crtc_awaited(kms, crtc))) found = crtc;
+    }
+    return found;
+}
+
+bool kms_lease_create(struct kms *kms, const uint32_t *conn_ids, size_t n_conns,
+        int *lease_fd_out, uint32_t *lessee_id_out, uint32_t *crtc_ids_out, size_t *n_crtcs_out) {
+    *lease_fd_out = -1;
+    *lessee_id_out = 0;
+    *n_crtcs_out = 0;
+    if (!n_conns || n_conns > KMS_LEASE_CONNECTORS || !session_active(kms->server)) return false;
+    struct non_desktop *picked[KMS_LEASE_CONNECTORS];
+    struct crtc *crtcs[KMS_LEASE_CONNECTORS];
+    uint32_t objects[KMS_LEASE_CONNECTORS * 4], count = 0, claimed = 0;
+    for (size_t i = 0; i < n_conns; i++) {
+        struct non_desktop *nd = non_desktop_find(kms, conn_ids[i]);
+        for (size_t j = 0; nd && j < i; j++) if (picked[j] == nd) nd = NULL;
+        struct crtc *crtc = nd && nd->base.connected && !nd->base.leased ?
+            lease_crtc(kms, nd, claimed) : NULL;
+        if (!crtc) {
+            tomoe_log(LOG_WARNING, "tomoe: DRM lease refused: connector %u is %s", conn_ids[i],
+                !nd ? "not offered" : nd->base.leased || !nd->base.connected ? "not available" :
+                "without a free CRTC");
+            return false;
+        }
+        claimed |= 1u << (crtc - kms->crtcs);
+        picked[i] = nd;
+        crtcs[i] = crtc;
+        objects[count++] = nd->base.id;
+        objects[count++] = crtc->id;
+        objects[count++] = crtc->primary->id;
+        if (crtc->cursor) objects[count++] = crtc->cursor->id;
+    }
+    uint32_t lessee = 0;
+    int fd = drm_create_lease(kms->fd, objects, count, &lessee);
+    if (fd < 0) {
+        tomoe_log(LOG_ERROR, "tomoe: DRM lease of %zu connectors failed: %s", n_conns,
+            strerror(-fd));
+        return false;
+    }
+    for (size_t i = 0; i < n_conns; i++) {
+        picked[i]->base.leased = true;
+        picked[i]->base.lessee_id = lessee;
+        picked[i]->crtc = crtcs[i];
+        crtcs[i]->leased = true;
+        crtc_ids_out[i] = crtcs[i]->id;
+        tomoe_log(LOG_WARNING, "tomoe: non-desktop connector %s leased as %u with CRTC %u, "
+            "primary plane %u%s", picked[i]->base.name, lessee, crtcs[i]->id,
+            crtcs[i]->primary->id, crtcs[i]->cursor ? " and its cursor plane" : "");
+    }
+    *lease_fd_out = fd;
+    *lessee_id_out = lessee;
+    *n_crtcs_out = n_conns;
+    return true;
+}
+
+struct wl_list *kms_lease_connectors(struct kms *kms) {
+    return &kms->non_desktop;
+}
+
+int kms_lease_drm_fd(struct kms *kms) {
+    return drm_open_non_master(kms->fd);
+}
+
+static void non_desktop_destroy(struct kms *kms, struct non_desktop *nd) {
+    nd->base.connected = false;
+    drm_lease_on_connector_remove(kms->server, &nd->base);
+    if (nd->base.leased) kms_lease_revoke(kms, nd->base.lessee_id);
+    wl_list_remove(&nd->base.link);
+    free(nd->base.make);
+    free(nd->base.model);
+    free(nd->base.serial);
+    free(nd->base.description);
+    free(nd);
+}
+
+static void non_desktop_add(struct kms *kms, struct drm_connector *info, const struct props *props) {
+    struct non_desktop *nd = calloc(1, sizeof(*nd));
+    if (!nd) return;
+    nd->base.id = info->id;
+    nd->props = *props;
+    connector_name(nd->base.name, sizeof(nd->base.name), info);
+    nd->base.possible_crtcs = connector_crtcs(kms, info, &nd->kernel_crtc);
+    struct drm_blob *edid = props->value[PROP_EDID] ?
+        drm_blob_get(kms->fd, (uint32_t)props->value[PROP_EDID]) : NULL;
+    if (edid) parse_edid(&nd->base.make, &nd->base.model, &nd->base.serial, edid->data,
+        edid->length);
+    drm_blob_free(edid);
+    nd->edid_sum = edid_sum(kms->fd, &nd->props);
+    if (asprintf(&nd->base.description, "%s %s %s (%s)", nd->base.make ? nd->base.make : "Unknown",
+            nd->base.model ? nd->base.model : "Unknown",
+            nd->base.serial ? nd->base.serial : "Unknown", nd->base.name) < 0)
+        nd->base.description = NULL;
+    nd->base.connected = true;
+    wl_list_insert(kms->non_desktop.prev, &nd->base.link);
+    tomoe_log(LOG_WARNING, "tomoe: non-desktop connector %s (%s) kept for DRM leases, %d modes",
+        nd->base.name, nd->base.description ? nd->base.description : nd->base.name,
+        info->count_modes);
+    drm_lease_on_connector_add(kms->server, &nd->base);
+}
+
 static void connector_add(struct kms *kms, struct drm_connector *info) {
+    struct props props = {0};
+    props_read(kms->fd, info->id, DRM_MODE_OBJECT_CONNECTOR, &props);
+    if (props.value[PROP_NON_DESKTOP]) {
+        non_desktop_add(kms, info, &props);
+        return;
+    }
     struct connector *c = calloc(1, sizeof(*c));
     if (!c) return;
     c->kms = kms;
     c->id = info->id;
-    props_read(kms->fd, c->id, DRM_MODE_OBJECT_CONNECTOR, &c->props);
-    if (c->props.value[PROP_NON_DESKTOP]) {
-        free(c);
-        return;
-    }
+    c->props = props;
     c->wake_timer = wl_event_loop_add_timer(wl_display_get_event_loop(kms->server->display),
         wake_fire, c);
     c->flip_timer = wl_event_loop_add_timer(wl_display_get_event_loop(kms->server->display),
@@ -1660,23 +1854,17 @@ static void connector_add(struct kms *kms, struct drm_connector *info) {
     ns_timer_init(&c->cursor_timer, wl_display_get_event_loop(kms->server->display), cursor_fire, c);
     c->cursor_shown = -1;
     char name[64];
-    const char *type = drm_connector_type_name(info->type);
-    snprintf(name, sizeof(name), "%s-%u", type ? type : "Unknown", info->type_id);
+    connector_name(name, sizeof(name), info);
     screen_init(&c->screen, kms->server, &kms->impl, SCREEN_DRM, name);
     c->screen.suspended = !session_active(kms->server);
     c->screen.phys_width = (int32_t)info->mm_width;
     c->screen.phys_height = (int32_t)info->mm_height;
     c->screen.adaptive_sync_supported = c->props.value[PROP_VRR_CAPABLE] != 0;
-    for (int i = 0; i < info->count_encoders; i++) {
-        struct drm_encoder *encoder = drm_encoder_get(kms->fd, info->encoders[i]);
-        if (encoder) c->possible_crtcs |= encoder->possible_crtcs;
-        for (size_t j = 0; encoder && info->encoders[i] == info->encoder_id && j < kms->crtc_count; j++)
-            if (kms->crtcs[j].id == encoder->crtc_id) c->kernel_crtc = &kms->crtcs[j];
-        drm_encoder_free(encoder);
-    }
+    c->possible_crtcs = connector_crtcs(kms, info, &c->kernel_crtc);
     struct drm_blob *edid = c->props.value[PROP_EDID] ?
         drm_blob_get(kms->fd, (uint32_t)c->props.value[PROP_EDID]) : NULL;
-    if (edid) parse_edid(&c->screen, edid->data, edid->length);
+    if (edid) parse_edid(&c->screen.make, &c->screen.model, &c->screen.serial, edid->data,
+        edid->length);
     drm_blob_free(edid);
     c->edid_sum = edid_sum(kms->fd, &c->props);
     screen_describe(&c->screen);
@@ -1741,8 +1929,23 @@ static bool scan_connectors(struct kms *kms) {
         c->screen.frame_pending = false;
         screen_schedule_frame(&c->screen);
     }
+    struct non_desktop *nd, *nd_next;
+    wl_list_for_each_safe(nd, nd_next, &kms->non_desktop, base.link) {
+        struct drm_connector *info = drm_connector_get(kms->fd, nd->base.id, true);
+        bool gone = !info || info->connection != DRM_MODE_CONNECTED;
+        drm_connector_free(info);
+        if (!gone) props_read(kms->fd, nd->base.id, DRM_MODE_OBJECT_CONNECTOR, &nd->props);
+        uint64_t sum = gone ? 0 : edid_sum(kms->fd, &nd->props);
+        bool changed = sum && sum != nd->edid_sum;
+        if (!gone && !changed && nd->props.value[PROP_NON_DESKTOP]) continue;
+        tomoe_log(LOG_WARNING, "tomoe: non-desktop connector %s removed: %s", nd->base.name,
+            gone ? "the connector reports it is disconnected" : changed ? "the EDID changed" :
+            "it is a desktop connector now");
+        non_desktop_destroy(kms, nd);
+    }
     for (int i = 0; i < res->count_connectors; i++) {
-        if (connector_find(kms, res->connectors[i])) continue;
+        if (connector_find(kms, res->connectors[i]) || non_desktop_find(kms, res->connectors[i]))
+            continue;
         struct drm_connector *info = drm_connector_get(kms->fd, res->connectors[i], true);
         if (info && info->connection == DRM_MODE_CONNECTED && info->count_modes)
             connector_add(kms, info);
@@ -1816,6 +2019,7 @@ int kms_create(struct tomoe *s) {
     kms->monitor_fd = -1;
     wl_list_init(&kms->connectors);
     wl_list_init(&kms->fbs);
+    wl_list_init(&kms->non_desktop);
     drm_atomic_init(&kms->req);
     s->kms = kms;
     kms->fd = session_open(s, path, &kms->device);
@@ -1884,6 +2088,11 @@ void kms_pause(struct tomoe *s) {
         ns_timer_arm(&c->cursor_timer, 0);
         cursor_settle(c, false);
     }
+    struct non_desktop *nd;
+    wl_list_for_each(nd, &kms->non_desktop, base.link) {
+        drm_lease_on_connector_remove(s, &nd->base);
+        if (nd->base.leased) kms_lease_revoke(kms, nd->base.lessee_id);
+    }
 }
 
 static struct crtc *kernel_crtc_for(struct connector *c) {
@@ -1913,6 +2122,8 @@ void kms_resume(struct tomoe *s) {
     scan_connectors(kms);
     struct connector *c;
     wl_list_for_each(c, &kms->connectors, link) c->screen.suspended = false;
+    struct non_desktop *nd;
+    wl_list_for_each(nd, &kms->non_desktop, base.link) drm_lease_on_connector_add(s, &nd->base);
     wl_list_for_each(c, &kms->connectors, link) {
         if (!c->screen.enabled) continue;
         c->screen.frame_pending = false;
@@ -1937,6 +2148,8 @@ void kms_destroy(struct tomoe *s) {
     if (!kms) return;
     struct connector *c, *next;
     wl_list_for_each_safe(c, next, &kms->connectors, link) screen_destroy(&c->screen);
+    struct non_desktop *nd, *nd_next;
+    wl_list_for_each_safe(nd, nd_next, &kms->non_desktop, base.link) non_desktop_destroy(kms, nd);
     while (!wl_list_empty(&kms->fbs)) {
         struct buffer *buffer = wl_container_of(kms->fbs.next, buffer, kms_fb.link);
         fb_destroy(&buffer->kms_fb.addon);

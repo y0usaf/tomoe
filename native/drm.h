@@ -145,6 +145,9 @@ bool drm_syncobj_timeline_signal(int fd, uint32_t handle, uint64_t point);
 
 bool drm_client_cap(int fd, uint64_t capability, uint64_t value);
 bool drm_cap(int fd, uint64_t capability, uint64_t *value);
+int drm_create_lease(int fd, const uint32_t *objects, uint32_t count, uint32_t *lessee_id);
+int drm_revoke_lease(int fd, uint32_t lessee_id);
+int drm_open_non_master(int fd);
 
 bool drm_set_crtc(int fd, uint32_t crtc, uint32_t fb, int32_t x, int32_t y,
     const uint32_t *connectors, uint32_t count, const drm_mode_info *mode);

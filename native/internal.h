@@ -1314,6 +1314,7 @@ struct tomoe {
     bool idle_inhibited;
     struct wl_list tearings;
     struct wl_list gammas, decorations, powers, power_off_names;
+    struct wl_list drm_lease_devices, drm_lease_offers, drm_leases;
     struct popup_grab *popup_grab;
     struct constraint *active_constraint;
     struct wl_list foreigns, foreign_managers, foreign_lists;
@@ -1913,6 +1914,22 @@ void kms_start(struct tomoe *s);
 void kms_pause(struct tomoe *s);
 void kms_resume(struct tomoe *s);
 void kms_destroy(struct tomoe *s);
+enum { KMS_LEASE_CONNECTORS = 8 };
+struct lease_connector {
+    struct wl_list link;
+    uint32_t id, possible_crtcs, lessee_id;
+    char name[64];
+    char *make, *model, *serial, *description;
+    bool connected, leased;
+};
+struct wl_list *kms_lease_connectors(struct kms *kms);
+int kms_lease_drm_fd(struct kms *kms);
+bool kms_lease_create(struct kms *kms, const uint32_t *conn_ids, size_t n_conns,
+    int *lease_fd_out, uint32_t *lessee_id_out, uint32_t *crtc_ids_out, size_t *n_crtcs_out);
+bool kms_lease_revoke(struct kms *kms, uint32_t lessee_id);
+bool drm_lease_listen(struct tomoe *s);
+void drm_lease_on_connector_add(struct tomoe *s, const struct lease_connector *connector);
+void drm_lease_on_connector_remove(struct tomoe *s, const struct lease_connector *connector);
 int nested_create(struct tomoe *s);
 bool nested_start(struct tomoe *s);
 void nested_finish(struct tomoe *s);

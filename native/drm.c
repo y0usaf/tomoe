@@ -1,6 +1,7 @@
 #include "drm.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -462,6 +463,34 @@ bool drm_cap(int fd, uint64_t capability, uint64_t *value) {
     if (drm_ioctl(fd, DRM_IOCTL_GET_CAP, &args)) return false;
     *value = args.value;
     return true;
+}
+
+int drm_create_lease(int fd, const uint32_t *objects, uint32_t count, uint32_t *lessee_id) {
+    struct drm_mode_create_lease args = { .object_ids = pointer_of(objects),
+        .object_count = count, .flags = O_CLOEXEC };
+    int ret = drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_LEASE, &args);
+    if (ret) return ret;
+    *lessee_id = args.lessee_id;
+    return (int)args.fd;
+}
+
+int drm_revoke_lease(int fd, uint32_t lessee_id) {
+    struct drm_mode_revoke_lease args = { .lessee_id = lessee_id };
+    return drm_ioctl(fd, DRM_IOCTL_MODE_REVOKE_LEASE, &args);
+}
+
+int drm_open_non_master(int fd) {
+    char *path = drm_device_node(fd);
+    int opened = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    free(path);
+    if (opened < 0) return -1;
+    struct drm_auth auth = {0};
+    if (drm_ioctl(opened, DRM_IOCTL_AUTH_MAGIC, &auth) != -EACCES &&
+            drm_ioctl(opened, DRM_IOCTL_DROP_MASTER, NULL)) {
+        close(opened);
+        return -1;
+    }
+    return opened;
 }
 
 bool drm_set_crtc(int fd, uint32_t crtc, uint32_t fb, int32_t x, int32_t y,
